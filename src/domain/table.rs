@@ -136,10 +136,6 @@ impl TableData {
         row.values[self.key_index()].clone().unwrap_or_default()
     }
 
-    pub fn column_index(&self, name: &str) -> Option<usize> {
-        self.columns.iter().position(|c| c.name == name)
-    }
-
     pub fn row_by_key(&self, key: &str) -> Option<&Row> {
         self.rows.iter().find(|r| self.key_of(r) == key)
     }

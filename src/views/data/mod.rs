@@ -126,10 +126,6 @@ impl DataView {
         self.reload(cx);
     }
 
-    pub fn pending_count(&self) -> usize {
-        self.changes.pending_count()
-    }
-
     // ------------------------------------------------------------ loading
 
     fn query(&self) -> TableQuery {
@@ -162,9 +158,11 @@ impl DataView {
         self.loading = true;
         let (table, query) = (self.table.clone(), self.query());
         backend::spawn(cx, move |b| b.fetch_table(&table, &query), |this, result, cx| {
-            this.loading = false;
             match result {
+                // A page for a table the user has since left: ignore it.
+                Ok(data) if data.table != this.table => return,
                 Ok(data) => {
+                    this.loading = false;
                     this.load_error = None;
                     if this.selected.is_none() {
                         this.selected = data.rows.first().map(|r| data.key_of(r));
@@ -173,6 +171,7 @@ impl DataView {
                     this.load_references(cx);
                 }
                 Err(e) => {
+                    this.loading = false;
                     this.data = None;
                     this.load_error = Some(format!("{e:#}"));
                 }
@@ -557,7 +556,9 @@ fn bytes(n: u64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    // Import by name: `super::*` would bring in GPUI's `test` macro
+    // (through `gpui_kit::*`), which shadows the standard `#[test]`.
+    use super::{bytes, thousands};
 
     #[test]
     fn formats_numbers() {
