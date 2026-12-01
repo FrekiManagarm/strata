@@ -1,6 +1,9 @@
 //! Small building blocks shared by every screen.
-
-use std::ops::Range;
+//!
+//! Plain functions returning GPUI elements, styled with the Strata tokens.
+//! Interactive pieces (buttons, inputs, switches, editors) come from
+//! gpui-kit; what gpui-kit does not provide in the design's exact shape
+//! (segmented controls, row icon buttons, dialogs) is built here.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -8,7 +11,7 @@ use gpui_kit::component::{Icon, Sizable};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::theme::*;
+use super::theme::*;
 
 pub fn icon(name: IconName, size: f32, color: u32) -> Icon {
     Icon::new(name).size(px(size)).text_color(c(color))
@@ -207,47 +210,4 @@ pub fn notice(bg: u32, border: Option<u32>) -> Div {
         Some(b) => d.border_1().border_color(ca(b)),
         None => d,
     }
-}
-
-const SQL_KEYWORDS: &[&str] = &[
-    "SELECT", "FROM", "WHERE", "ORDER", "BY", "LIMIT", "AND", "OR", "IN", "IS", "NULL", "NOT",
-    "UPDATE", "SET", "DELETE", "INSERT", "INTO", "BEGIN", "COMMIT", "GROUP", "AS", "ASC", "DESC",
-    "LIKE", "NULLS", "FIRST", "FILTER",
-];
-
-/// SQL with keywords tinted in the accent color.
-pub fn sql_text(sql: impl Into<SharedString>) -> StyledText {
-    let sql: SharedString = sql.into();
-    let mut ranges: Vec<(Range<usize>, HighlightStyle)> = vec![];
-    let bytes = sql.as_bytes();
-    let mut i = 0;
-    let mut in_str = false;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            in_str = !in_str;
-            i += 1;
-            continue;
-        }
-        if !in_str && b.is_ascii_alphabetic() {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &sql[start..i];
-            let prev_dot = start > 0 && bytes[start - 1] == b'.';
-            if !prev_dot && SQL_KEYWORDS.contains(&word) {
-                ranges.push((
-                    start..i,
-                    HighlightStyle {
-                        color: Some(c(ACCENT2)),
-                        ..Default::default()
-                    },
-                ));
-            }
-            continue;
-        }
-        i += 1;
-    }
-    StyledText::new(sql).with_highlights(ranges)
 }

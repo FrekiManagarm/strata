@@ -1,0 +1,147 @@
+//! The boundary between the UI and the databases.
+//!
+//! Views never talk to a database directly: they call the [`Backend`] trait.
+//! [`MockBackend`] implements it with in-memory fixtures so the whole app runs
+//! without a server; a Postgres implementation will plug in behind the same
+//! trait without touching the views.
+//!
+//! ## Threading
+//!
+//! Methods are **blocking** and must never run on the UI thread. Views call
+//! them through [`spawn`], which runs the call on GPUI's background executor
+//! and hands the result back to the view on the UI thread. Blocking calls keep
+//! implementations simple (a sync driver, a pool, or `block_on` over an async
+//! one all fit) and keep async runtimes out of the views.
+
+mod fixtures;
+mod mock;
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use gpui_kit::{App, AppContext, Context, Global};
+
+use crate::domain::agent::{Access, AgentSession, Resolution};
+use crate::domain::catalog::CatalogNode;
+use crate::domain::changeset::ChangeSet;
+use crate::domain::connection::{ConnectionConfig, Environment, ServerInfo};
+use crate::domain::console::QueryOutcome;
+use crate::domain::query::{Filter, TableQuery};
+use crate::domain::table::{Reference, RowKey, TableData, TableRef};
+use crate::domain::vectors::{NeighborQuery, VectorSearch};
+
+pub use mock::MockBackend;
+
+/// A saved query shown in the console's history.
+#[derive(Clone, Debug)]
+pub struct HistoryEntry {
+    pub id: String,
+    pub title: String,
+    pub sql: String,
+    /// When it ran and how it went, e.g. `2 min ago · 6 rows · 14 ms`.
+    pub detail: String,
+    pub status: HistoryStatus,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HistoryStatus {
+    Ok,
+    Failed,
+    /// A write that was turned into a draft.
+    Drafted,
+}
+
+/// What Apply would also affect, computed before the user confirms.
+#[derive(Clone, Debug, Default)]
+pub struct ApplyPreview {
+    /// Per deleted row: side effects such as `ON DELETE CASCADE`.
+    pub warnings: Vec<(RowKey, String)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ApplyReport {
+    pub updated: usize,
+    pub deleted: usize,
+}
+
+/// A connection the agents panel can grant access to.
+#[derive(Clone, Debug)]
+pub struct AgentAccessEntry {
+    pub connection: String,
+    pub environment: Environment,
+    pub access: Access,
+}
+
+/// Everything the UI needs from the data layer. See the module docs for the
+/// threading contract.
+pub trait Backend: Send + Sync + 'static {
+    // ---- explorer
+    /// The explorer tree for every saved connection.
+    fn catalog(&self) -> Result<Vec<CatalogNode>>;
+
+    // ---- data viewer
+    /// Filters worth offering as chips for `table`.
+    fn suggested_filters(&self, table: &TableRef) -> Vec<Filter>;
+    /// One page of `table` for `query`.
+    fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData>;
+    /// Rows in other tables pointing at the row `key` of `table`.
+    fn references(&self, table: &TableRef, key: &str) -> Result<Vec<Reference>>;
+    /// Side effects of applying `changes`, for the confirmation dialog.
+    fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview>;
+    /// Run `changes` in one transaction.
+    fn apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyReport>;
+
+    // ---- SQL console
+    /// Run one statement. Writes are intercepted and become drafts.
+    fn run_sql(&self, sql: &str) -> Result<QueryOutcome>;
+    fn query_history(&self) -> Vec<HistoryEntry>;
+    fn saved_queries(&self) -> Vec<String>;
+
+    // ---- connections
+    fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo>;
+    /// Persist the connection (password to the system keychain).
+    fn save_connection(&self, config: &ConnectionConfig) -> Result<()>;
+
+    // ---- agents (MCP)
+    fn agent_sessions(&self) -> Result<Vec<AgentSession>>;
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()>;
+    fn agent_access(&self) -> Vec<AgentAccessEntry>;
+    fn set_agent_access(&self, connection: &str, access: Access) -> Result<()>;
+
+    // ---- vectors
+    fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch>;
+}
+
+/// The app-wide backend, installed once at startup.
+pub struct BackendHandle(pub Arc<dyn Backend>);
+
+impl Global for BackendHandle {}
+
+/// Install `backend` for the whole app.
+pub fn install(backend: impl Backend, cx: &mut App) {
+    cx.set_global(BackendHandle(Arc::new(backend)));
+}
+
+/// The installed backend.
+pub fn get(cx: &App) -> Arc<dyn Backend> {
+    cx.global::<BackendHandle>().0.clone()
+}
+
+/// Run `call` on the background executor, then `done` on the UI thread with
+/// the view and the result. Dropped silently if the view is gone by then.
+pub fn spawn<V, T>(
+    cx: &mut Context<V>,
+    call: impl FnOnce(&dyn Backend) -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut Context<V>) + 'static,
+) where
+    V: 'static,
+    T: Send + 'static,
+{
+    let backend = get(cx);
+    let task = cx.background_spawn(async move { call(backend.as_ref()) });
+    cx.spawn(async move |this, cx| {
+        let result = task.await;
+        this.update(cx, |view, cx| done(view, result, cx)).ok();
+    })
+    .detach();
+}

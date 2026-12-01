@@ -1,0 +1,168 @@
+//! Connection settings and the environment safety model.
+
+/// Which kind of database a connection talks to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Engine {
+    Postgres,
+    MySql,
+    Sqlite,
+    Qdrant,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 4] = [Engine::Postgres, Engine::MySql, Engine::Sqlite, Engine::Qdrant];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Engine::Postgres => "PostgreSQL",
+            Engine::MySql => "MySQL",
+            Engine::Sqlite => "SQLite",
+            Engine::Qdrant => "Qdrant",
+        }
+    }
+
+    /// Only PostgreSQL ships in the first beta.
+    pub fn available(self) -> bool {
+        self == Engine::Postgres
+    }
+}
+
+/// Every connection carries an environment, which decides how careful
+/// Strata is with it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Environment {
+    Local,
+    Staging,
+    Prod,
+}
+
+impl Environment {
+    pub const ALL: [Environment; 3] = [Environment::Local, Environment::Staging, Environment::Prod];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Environment::Local => "Local",
+            Environment::Staging => "Staging",
+            Environment::Prod => "Prod",
+        }
+    }
+
+    /// Lower-case tag shown next to connection names.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Environment::Local => "local",
+            Environment::Staging => "staging",
+            Environment::Prod => "prod",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            Environment::Local => "Your machine. Anything goes, always as a draft.",
+            Environment::Staging => "Shared with the team. Orange banner.",
+            Environment::Prod => "Read-only by default, extra confirmation, never writable by agents.",
+        }
+    }
+
+    /// Prod connections are always read-only from Strata's own UI.
+    pub fn forces_read_only(self) -> bool {
+        self == Environment::Prod
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SshTunnel {
+    pub host: String,
+    pub user: String,
+    pub key_path: String,
+}
+
+#[derive(Clone, Debug)]
+pub struct ConnectionConfig {
+    pub engine: Engine,
+    pub name: String,
+    pub host: String,
+    pub port: String,
+    pub database: String,
+    pub user: String,
+    /// Kept in memory only until it is handed to the system keychain.
+    pub password: String,
+    pub environment: Environment,
+    pub read_only: bool,
+    pub ssh: Option<SshTunnel>,
+}
+
+/// The fields a `postgres://` URL fills in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedUrl {
+    pub user: String,
+    pub password: String,
+    pub host: String,
+    pub port: String,
+    pub database: String,
+}
+
+/// Parse `postgres://user:password@host:port/db?params`.
+/// Returns `None` when the URL is not in that shape.
+pub fn parse_url(url: &str) -> Option<ParsedUrl> {
+    let url = url.trim();
+    let rest = url
+        .strip_prefix("postgresql://")
+        .or_else(|| url.strip_prefix("postgres://"))?;
+    let (auth, host_part) = rest.rsplit_once('@')?;
+    let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
+    let (host_port, db_part) = host_part.split_once('/')?;
+    let (host, port) = host_port.split_once(':').unwrap_or((host_port, "5432"));
+    let database = db_part.split('?').next().unwrap_or(db_part);
+    if user.is_empty() || host.is_empty() || database.is_empty() {
+        return None;
+    }
+    Some(ParsedUrl {
+        user: user.into(),
+        password: password.into(),
+        host: host.into(),
+        port: port.into(),
+        database: database.into(),
+    })
+}
+
+/// What a successful connection test reports.
+#[derive(Clone, Debug)]
+pub struct ServerInfo {
+    pub version: String,
+    pub public_tables: u32,
+    pub latency_ms: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_full_url() {
+        let p = parse_url("postgres://bob:s3cret@db.local:6543/app?sslmode=require").unwrap();
+        assert_eq!(
+            p,
+            ParsedUrl {
+                user: "bob".into(),
+                password: "s3cret".into(),
+                host: "db.local".into(),
+                port: "6543".into(),
+                database: "app".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn defaults_port_and_password() {
+        let p = parse_url("postgresql://bob@localhost/app").unwrap();
+        assert_eq!(p.port, "5432");
+        assert_eq!(p.password, "");
+    }
+
+    #[test]
+    fn rejects_other_shapes() {
+        assert!(parse_url("mysql://a@b/c").is_none());
+        assert!(parse_url("postgres://localhost/app").is_none());
+    }
+}

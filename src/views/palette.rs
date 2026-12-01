@@ -1,160 +1,245 @@
-//! ⌘K command palette.
+//! ⌘K command palette: jump to a table or column, run an action or a recent
+//! query. Items are built when the palette opens, from the catalog and the
+//! query history; picking one emits a [`PaletteAction`] for the workspace.
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::{PaletteState, StrataApp, View};
-use crate::theme::*;
+use crate::app::Route;
+use crate::backend;
+use crate::domain::catalog::{self, CatalogNode};
+use crate::domain::table::TableRef;
 use crate::ui::*;
 
+/// What picking an item asks the workspace to do.
+#[derive(Clone, Debug)]
+pub enum PaletteAction {
+    OpenTable { table: TableRef, vector: bool },
+    Navigate(Route),
+    NewConnection,
+    /// Load this SQL in the console and run it.
+    RunQuery(String),
+    RefreshSchema,
+}
+
+pub enum PaletteEvent {
+    Run(PaletteAction),
+    Dismiss,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Group {
+    Tables,
+    Columns,
+    Actions,
+    Recent,
+}
+
+impl Group {
+    const ORDER: [Group; 4] = [Group::Tables, Group::Columns, Group::Actions, Group::Recent];
+
+    fn label(self) -> &'static str {
+        match self {
+            Group::Tables => "Tables",
+            Group::Columns => "Columns",
+            Group::Actions => "Actions",
+            Group::Recent => "Recent",
+        }
+    }
+}
+
 struct Item {
-    group: &'static str,
-    label: &'static str,
-    hint: &'static str,
-    icon: &'static str,
-    icon_color: u32,
+    group: Group,
+    label: String,
+    hint: String,
+    /// One-character glyph in front of the label.
+    glyph: &'static str,
+    glyph_color: u32,
+    /// Label in the mono font (table and column names).
     mono: bool,
-    kbd: &'static str,
+    shortcut: &'static str,
+    action: PaletteAction,
 }
 
-const fn it(group: &'static str, label: &'static str, hint: &'static str, icon: &'static str, icon_color: u32, mono: bool, kbd: &'static str) -> Item {
-    Item { group, label, hint, icon, icon_color, mono, kbd }
+pub struct CommandPalette {
+    query: Entity<InputState>,
+    items: Vec<Item>,
+    /// Highlighted row among the visible items.
+    index: usize,
+    _subscriptions: Vec<Subscription>,
 }
 
-const ITEMS: [Item; 16] = [
-    it("Tables", "users", "1.2M rows · public", "T", MUTED, true, ""),
-    it("Tables", "orders", "4.8M rows · public", "T", MUTED, true, ""),
-    it("Tables", "invoices", "3.1M rows · public", "T", MUTED, true, ""),
-    it("Tables", "sessions", "18M rows · public", "T", MUTED, true, ""),
-    it("Tables", "documents", "12,480 rows · vectors", "T", PURPLE, true, ""),
-    it("Columns", "users.email", "text · unique", "C", ACCENT2, true, ""),
-    it("Columns", "users.last_seen_at", "timestamptz · indexed", "C", ACCENT2, true, ""),
-    it("Columns", "orders.user_id", "int8 → users.id", "C", ACCENT2, true, ""),
-    it("Columns", "sessions.user_agent", "text", "C", ACCENT2, true, ""),
-    it("Actions", "New SQL query", "Console", "›", SUBTLE, false, "⌘N"),
-    it("Actions", "New connection", "Connections", "+", SUBTLE, false, ""),
-    it("Actions", "Agent review", "3 pending", "›", SUBTLE, false, ""),
-    it("Actions", "Refresh schema", "localhost", "↻", SUBTLE, false, "⌘R"),
-    it("Actions", "Switch to light theme", "Appearance", "◐", SUBTLE, false, ""),
-    it("Recent", "MRR by month", "2 min ago", "⌁", SUBTLE, false, ""),
-    it("Recent", "Inactive paying accounts", "1 h ago", "⌁", SUBTLE, false, ""),
-];
+impl EventEmitter<PaletteEvent> for CommandPalette {}
 
-const GROUPS: [&str; 4] = ["Tables", "Columns", "Actions", "Recent"];
-
-/// Items matching the query, in display order.
-fn hits(q: &str) -> Vec<&'static Item> {
-    let q = q.trim().to_lowercase();
-    GROUPS
-        .iter()
-        .flat_map(|g| ITEMS.iter().filter(move |i| i.group == *g))
-        .filter(|i| {
-            if q.is_empty() {
-                i.group != "Columns"
-            } else {
-                format!("{} {}", i.label, i.hint).to_lowercase().contains(&q)
-            }
-        })
-        .collect()
-}
-
-impl StrataApp {
-    pub fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let query = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Table, column, action…")
-                .default_value("us")
-        });
-        let subs = vec![cx.subscribe_in(&query, window, |this, _, ev: &InputEvent, window, cx| {
-            match ev {
-                InputEvent::Change => {
-                    if let Some(p) = this.palette.as_mut() {
-                        p.index = 0;
-                    }
-                }
-                InputEvent::PressEnter { .. } => this.palette_open_selected(window, cx),
+impl CommandPalette {
+    pub fn new(catalog: Vec<CatalogNode>, pending_agents: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Table, column, action…"));
+        let subscriptions = vec![cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
+            match event {
+                InputEvent::Change => this.index = 0,
+                InputEvent::PressEnter { .. } => this.pick_highlighted(cx),
                 _ => {}
             }
             cx.notify();
         })];
         query.update(cx, |s, cx| s.focus(window, cx));
-        self.palette = Some(PaletteState { query, index: 0, _subs: subs });
-        cx.notify();
-    }
 
-    fn palette_open_selected(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = &self.palette else { return };
-        let list = hits(&p.query.read(cx).value());
-        let Some(item) = list.get(p.index.min(list.len().saturating_sub(1))) else { return };
-        self.palette_run(item.label, window, cx);
-    }
+        let mut items = static_items(&catalog, pending_agents);
+        // Recent queries arrive from the backend.
+        backend::spawn(cx, |b| b.query_history(), |this: &mut Self, history, cx| {
+            this.items.extend(history.into_iter().filter(|h| h.sql.trim_start().to_uppercase().starts_with("SELECT ")).map(
+                |h| Item {
+                    group: Group::Recent,
+                    label: h.title,
+                    hint: h.detail.split(" · ").next().unwrap_or_default().to_string(),
+                    glyph: "⌁",
+                    glyph_color: SUBTLE,
+                    mono: false,
+                    shortcut: "",
+                    action: PaletteAction::RunQuery(h.sql),
+                },
+            ));
+            cx.notify();
+        });
+        items.sort_by_key(|i| Group::ORDER.iter().position(|g| *g == i.group));
 
-    fn palette_run(&mut self, label: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.palette = None;
-        window.focus(&self.focus, cx);
-        match label {
-            "documents" => self.view = View::Vectors,
-            "New SQL query" | "MRR by month" | "Inactive paying accounts" => {
-                self.view = View::Console;
-                let preset = match label {
-                    "MRR by month" => Some(0),
-                    "Inactive paying accounts" => Some(1),
-                    _ => None,
-                };
-                if let Some(i) = preset {
-                    let p = &crate::data::PRESETS[i];
-                    self.console.editor.update(cx, |e, cx| e.set_value(p.sql, window, cx));
-                    self.console.hist = p.id;
-                    self.run_query(cx);
-                }
-            }
-            "New connection" => self.open_connection(window, cx),
-            "Agent review" => self.view = View::Agents,
-            "Switch to light theme" | "Refresh schema" => {}
-            _ => self.view = View::Data,
+        Self {
+            query,
+            items,
+            index: 0,
+            _subscriptions: subscriptions,
         }
-        cx.notify();
     }
 
-    fn palette_key(&mut self, ev: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = self.palette.as_mut() else { return };
-        let n = hits(&p.query.read(cx).value()).len();
-        match ev.keystroke.key.as_str() {
-            "down" => {
-                p.index = (p.index + 1).min(n.saturating_sub(1));
-                cx.stop_propagation();
-            }
-            "up" => {
-                p.index = p.index.saturating_sub(1);
-                cx.stop_propagation();
-            }
+    /// Items matching the query, in display order. Columns only show up
+    /// once the user types something.
+    fn visible(&self, cx: &App) -> Vec<&Item> {
+        let q = self.query.read(cx).value().trim().to_lowercase();
+        Group::ORDER
+            .iter()
+            .flat_map(|g| self.items.iter().filter(move |i| i.group == *g))
+            .filter(|i| {
+                if q.is_empty() {
+                    i.group != Group::Columns
+                } else {
+                    format!("{} {}", i.label, i.hint).to_lowercase().contains(&q)
+                }
+            })
+            .collect()
+    }
+
+    fn pick_highlighted(&mut self, cx: &mut Context<Self>) {
+        let visible = self.visible(cx);
+        if let Some(item) = visible.get(self.index.min(visible.len().saturating_sub(1))) {
+            cx.emit(PaletteEvent::Run(item.action.clone()));
+        }
+    }
+
+    /// Arrow keys move the highlight (caught before the input sees them).
+    fn on_key(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        let count = self.visible(cx).len();
+        match event.keystroke.key.as_str() {
+            "down" => self.index = (self.index + 1).min(count.saturating_sub(1)),
+            "up" => self.index = self.index.saturating_sub(1),
             _ => return,
         }
+        cx.stop_propagation();
         cx.notify();
     }
+}
 
-    pub fn render_palette(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = self.palette.as_ref().unwrap();
-        let q = p.query.read(cx).value();
-        let list = hits(&q);
-        let idx = p.index.min(list.len().saturating_sub(1));
+/// Tables and columns from the catalog, plus the fixed actions.
+fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Item> {
+    let mut items = vec![];
+    for t in catalog::tables(catalog_nodes) {
+        items.push(Item {
+            group: Group::Tables,
+            label: t.table.name.clone(),
+            hint: if t.node.meta.is_empty() {
+                t.table.schema.clone()
+            } else {
+                format!("{} rows · {}", t.node.meta, t.table.schema)
+            },
+            glyph: "T",
+            glyph_color: if t.vector { PURPLE } else { MUTED },
+            mono: true,
+            shortcut: "",
+            action: PaletteAction::OpenTable {
+                table: t.table.clone(),
+                vector: t.vector,
+            },
+        });
+    }
+    for col in catalog::columns(catalog_nodes) {
+        items.push(Item {
+            group: Group::Columns,
+            label: format!("{}.{}", col.table.name, col.node.label),
+            hint: col.node.meta.clone(),
+            glyph: "C",
+            glyph_color: ACCENT2,
+            mono: true,
+            shortcut: "",
+            action: PaletteAction::OpenTable {
+                table: col.table.clone(),
+                vector: false,
+            },
+        });
+    }
+    let action = |label: &str, hint: String, glyph, shortcut, action| Item {
+        group: Group::Actions,
+        label: label.into(),
+        hint,
+        glyph,
+        glyph_color: SUBTLE,
+        mono: false,
+        shortcut,
+        action,
+    };
+    items.extend([
+        action("New SQL query", "Console".into(), "›", "", PaletteAction::Navigate(Route::Console)),
+        action("New connection", "Connections".into(), "+", "", PaletteAction::NewConnection),
+        action(
+            "Agent review",
+            format!("{pending_agents} pending"),
+            "›",
+            "",
+            PaletteAction::Navigate(Route::Agents),
+        ),
+        action("Refresh schema", "Explorer".into(), "↻", "", PaletteAction::RefreshSchema),
+    ]);
+    items
+}
+
+impl Render for CommandPalette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.query.read(cx).value();
+        let visible = self.visible(cx);
+        let highlighted = self.index.min(visible.len().saturating_sub(1));
 
         let mut rows: Vec<AnyElement> = vec![];
         let mut n = 0;
-        for g in GROUPS {
-            let items: Vec<&&Item> = list.iter().filter(|i| i.group == g).collect();
-            if items.is_empty() {
+        for group in Group::ORDER {
+            let in_group: Vec<&&Item> = visible.iter().filter(|i| i.group == group).collect();
+            if in_group.is_empty() {
                 continue;
             }
-            rows.push(div().px(px(10.)).pt(px(10.)).pb(px(4.)).child(text(g, 11.5, SUBTLE)).into_any_element());
-            for item in items {
-                let on = n == idx;
-                let label = item.label;
+            rows.push(
+                div()
+                    .px(px(10.))
+                    .pt(px(10.))
+                    .pb(px(4.))
+                    .child(text(group.label(), 11.5, SUBTLE))
+                    .into_any_element(),
+            );
+            for item in in_group {
+                let on = n == highlighted;
+                let action = item.action.clone();
                 rows.push(
                     div()
-                        .id(SharedString::from(format!("pal-{label}")))
+                        .id(SharedString::from(format!("pal-{n}")))
                         .flex()
                         .items_center()
                         .gap(px(10.))
@@ -171,25 +256,25 @@ impl StrataApp {
                                 .flex()
                                 .justify_center()
                                 .text_size(px(11.))
-                                .text_color(c(item.icon_color))
-                                .child(item.icon),
+                                .text_color(c(item.glyph_color))
+                                .child(item.glyph),
                         )
                         .child(
                             div()
                                 .when(item.mono, |d| d.font_family(mono()))
                                 .text_size(px(12.5))
                                 .text_color(c(STRONG))
-                                .child(item.label),
+                                .child(item.label.clone()),
                         )
-                        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(c(SUBTLE)).child(item.hint))
-                        .child(div().ml_auto().child(mono_text(item.kbd, 11., DIM)))
-                        .on_click(cx.listener(move |this, _, window, cx| this.palette_run(label, window, cx)))
+                        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(c(SUBTLE)).child(item.hint.clone()))
+                        .child(div().ml_auto().child(mono_text(item.shortcut, 11., DIM)))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaletteEvent::Run(action.clone()))))
                         .into_any_element(),
                 );
                 n += 1;
             }
         }
-        let empty = list.is_empty();
+        let empty = visible.is_empty();
 
         backdrop("palette-backdrop", 0x99)
             .flex()
@@ -197,11 +282,7 @@ impl StrataApp {
             .items_start()
             .pt(px(96.))
             .px(px(24.))
-            .on_click(cx.listener(|this, _, window, cx| {
-                this.palette = None;
-                window.focus(&this.focus, cx);
-                cx.notify();
-            }))
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(PaletteEvent::Dismiss)))
             .child(
                 div()
                     .id("palette")
@@ -213,7 +294,8 @@ impl StrataApp {
                     .bg(c(MODAL))
                     .shadow_2xl()
                     .overflow_hidden()
-                    .capture_key_down(cx.listener(Self::palette_key))
+                    .capture_key_down(cx.listener(Self::on_key))
+                    // Clicks inside the card must not reach the backdrop.
                     .on_click(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
@@ -224,14 +306,8 @@ impl StrataApp {
                             .h(px(52.))
                             .border_b_1()
                             .border_color(c(BORDER))
-                            .child(icon(gpui_kit::assets::IconName::Search, 15., SUBTLE))
-                            .child(
-                                div().flex_1().child(
-                                    Input::new(&p.query)
-                                        .appearance(false)
-                                        .text_size(px(15.)),
-                                ),
-                            )
+                            .child(icon(IconName::Search, 15., SUBTLE))
+                            .child(div().flex_1().child(Input::new(&self.query).appearance(false).text_size(px(15.))))
                             .child(text("Esc", 11., SUBTLE)),
                     )
                     .child(
@@ -249,7 +325,7 @@ impl StrataApp {
                                         .flex()
                                         .justify_center()
                                         .text_color(c(SUBTLE))
-                                        .child(format!("Nothing for “{q}”. Try a table or column name.")),
+                                        .child(format!("Nothing for “{query}”. Try a table or column name.")),
                                 )
                             }),
                     )

@@ -1,14 +1,23 @@
 //! Strata: a native Postgres client where agents propose and you approve.
+//!
+//! Layers, from the inside out (see `ARCHITECTURE.md`):
+//!
+//! - [`domain`]: plain Rust model and rules (tables, drafts, SQL, agents…)
+//! - [`backend`]: the `Backend` trait the UI calls, and its mock implementation
+//! - [`ui`]: design tokens and shared components
+//! - [`views`]: one GPUI entity per screen
+//! - [`app`]: the window (routing, overlays, shortcuts, sidebar)
 
 mod app;
-mod data;
-mod theme;
+mod backend;
+mod domain;
 mod ui;
 mod views;
 
 use gpui_kit::*;
 
-use crate::app::StrataApp;
+use crate::app::Workspace;
+use crate::backend::MockBackend;
 
 gpui_kit::actions!(strata, [Quit]);
 
@@ -17,7 +26,9 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
-            theme::install(cx);
+            ui::theme::install(cx);
+            // Swap for a real implementation once the Postgres driver lands.
+            backend::install(MockBackend::new(), cx);
 
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
@@ -34,10 +45,8 @@ fn main() {
                 window_min_size: Some(size(px(1100.), px(640.))),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| StrataApp::new(window, cx))
-            })
-            .expect("failed to open the Strata window");
+            gpui_kit::open_window(options, cx, |window, cx| cx.new(|cx| Workspace::new(window, cx)))
+                .expect("failed to open the Strata window");
             cx.activate(true);
         });
 }

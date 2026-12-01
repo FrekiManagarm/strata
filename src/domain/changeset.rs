@@ -1,0 +1,241 @@
+//! Draft changes to one table, waiting for the user to hit Apply.
+//!
+//! Strata never writes as you type: edits and deletes accumulate here, are
+//! shown in the grid (underlined / struck through), and are sent to the
+//! backend in one transaction when the user confirms.
+
+use std::collections::BTreeMap;
+
+use super::sql;
+use super::table::{Column, Row, RowKey, TableRef, Value};
+
+#[derive(Clone, Debug, Default)]
+pub struct ChangeSet {
+    /// New values per row, keyed by column name. Only cells that differ from
+    /// the stored row are kept.
+    edits: BTreeMap<RowKey, BTreeMap<String, Value>>,
+    /// Rows to delete, in the order the user marked them.
+    deletes: Vec<RowKey>,
+}
+
+/// One pending statement, as listed in the Apply dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RowChange {
+    Update {
+        key: RowKey,
+        /// `(column, new value)` in table column order.
+        cells: Vec<(String, Value)>,
+    },
+    Delete {
+        key: RowKey,
+    },
+}
+
+impl ChangeSet {
+    pub fn is_empty(&self) -> bool {
+        self.edits.is_empty() && self.deletes.is_empty()
+    }
+
+    /// Number of statements Apply would run.
+    pub fn pending_count(&self) -> usize {
+        self.update_count() + self.deletes.len()
+    }
+
+    /// Updates that will run (an edited row that is also deleted only deletes).
+    pub fn update_count(&self) -> usize {
+        self.edits.keys().filter(|k| !self.is_deleted(k)).count()
+    }
+
+    pub fn delete_count(&self) -> usize {
+        self.deletes.len()
+    }
+
+    pub fn is_deleted(&self, key: &str) -> bool {
+        self.deletes.iter().any(|k| k == key)
+    }
+
+    pub fn deleted_keys(&self) -> &[RowKey] {
+        &self.deletes
+    }
+
+    /// Mark a row for deletion, or restore it if it already was.
+    pub fn toggle_delete(&mut self, key: &str) {
+        if let Some(i) = self.deletes.iter().position(|k| k == key) {
+            self.deletes.remove(i);
+        } else {
+            self.deletes.push(key.to_string());
+        }
+    }
+
+    /// Record the user's draft for one row.
+    ///
+    /// `draft` holds the values from the inspector; cells equal to `stored`
+    /// (the row as in the database) are dropped, so reverting a field by hand
+    /// removes it from the changeset.
+    pub fn stage_row(
+        &mut self,
+        key: &str,
+        draft: impl IntoIterator<Item = (String, Value)>,
+        stored: &Row,
+        columns: &[Column],
+    ) {
+        let mut cells = self.edits.remove(key).unwrap_or_default();
+        for (name, value) in draft {
+            let Some(i) = columns.iter().position(|c| c.name == name) else {
+                continue;
+            };
+            if stored.values[i] == value {
+                cells.remove(&name);
+            } else {
+                cells.insert(name, value);
+            }
+        }
+        if !cells.is_empty() {
+            self.edits.insert(key.to_string(), cells);
+        }
+    }
+
+    /// Overlay the draft on `row` and return the indices of edited columns.
+    pub fn apply_to(&self, key: &str, row: &mut Row, columns: &[Column]) -> Vec<usize> {
+        let Some(cells) = self.edits.get(key) else {
+            return vec![];
+        };
+        let mut edited = vec![];
+        for (i, col) in columns.iter().enumerate() {
+            if let Some(v) = cells.get(&col.name) {
+                row.values[i] = v.clone();
+                edited.push(i);
+            }
+        }
+        edited
+    }
+
+    /// Pending statements: updates first, then deletes.
+    pub fn changes(&self, columns: &[Column]) -> Vec<RowChange> {
+        let mut out = vec![];
+        for (key, cells) in &self.edits {
+            if self.is_deleted(key) {
+                continue;
+            }
+            let cells = columns
+                .iter()
+                .filter_map(|c| cells.get(&c.name).map(|v| (c.name.clone(), v.clone())))
+                .collect();
+            out.push(RowChange::Update {
+                key: key.clone(),
+                cells,
+            });
+        }
+        for key in &self.deletes {
+            out.push(RowChange::Delete { key: key.clone() });
+        }
+        out
+    }
+
+    /// The statements Apply will run, for display.
+    pub fn to_sql(&self, table: &TableRef, columns: &[Column], key_column: &Column) -> Vec<String> {
+        let key_lit = |k: &str| sql::literal(key_column, &Some(k.to_string()));
+        self.changes(columns)
+            .into_iter()
+            .map(|change| match change {
+                RowChange::Update { key, cells } => {
+                    let set: Vec<String> = cells
+                        .iter()
+                        .map(|(name, v)| {
+                            let col = columns.iter().find(|c| &c.name == name).unwrap();
+                            format!("{name} = {}", sql::literal(col, v))
+                        })
+                        .collect();
+                    format!(
+                        "UPDATE {table} SET {} WHERE {} = {};",
+                        set.join(", "),
+                        key_column.name,
+                        key_lit(&key)
+                    )
+                }
+                RowChange::Delete { key } => {
+                    format!("DELETE FROM {table} WHERE {} = {};", key_column.name, key_lit(&key))
+                }
+            })
+            .collect()
+    }
+
+    pub fn clear(&mut self) {
+        self.edits.clear();
+        self.deletes.clear();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::table::ColumnKind;
+
+    fn columns() -> Vec<Column> {
+        vec![
+            Column::new("id", "int8", ColumnKind::Number).primary_key(),
+            Column::new("plan", "plan_t", ColumnKind::Text).editable(),
+            Column::new("mrr", "int4", ColumnKind::Number).editable(),
+        ]
+    }
+
+    fn row(id: &str, plan: &str, mrr: &str) -> Row {
+        Row {
+            values: vec![Some(id.into()), Some(plan.into()), Some(mrr.into())],
+        }
+    }
+
+    #[test]
+    fn staging_drops_unchanged_cells() {
+        let cols = columns();
+        let stored = row("1", "pro", "2900");
+        let mut cs = ChangeSet::default();
+        cs.stage_row(
+            "1",
+            [("plan".into(), Some("team".into())), ("mrr".into(), Some("2900".into()))],
+            &stored,
+            &cols,
+        );
+        assert_eq!(cs.pending_count(), 1);
+        let mut shown = stored.clone();
+        assert_eq!(cs.apply_to("1", &mut shown, &cols), vec![1]);
+        assert_eq!(shown.values[1].as_deref(), Some("team"));
+
+        // Reverting the value by hand empties the changeset.
+        cs.stage_row("1", [("plan".into(), Some("pro".into()))], &stored, &cols);
+        assert!(cs.is_empty());
+    }
+
+    #[test]
+    fn delete_wins_over_update() {
+        let cols = columns();
+        let mut cs = ChangeSet::default();
+        cs.stage_row("1", [("plan".into(), Some("team".into()))], &row("1", "pro", "0"), &cols);
+        cs.toggle_delete("1");
+        assert_eq!(cs.update_count(), 0);
+        assert_eq!(cs.pending_count(), 1);
+        cs.toggle_delete("1");
+        assert_eq!(cs.update_count(), 1);
+    }
+
+    #[test]
+    fn generates_sql_in_column_order() {
+        let cols = columns();
+        let mut cs = ChangeSet::default();
+        cs.stage_row(
+            "7",
+            [("mrr".into(), Some("100".into())), ("plan".into(), Some("team".into()))],
+            &row("7", "pro", "0"),
+            &cols,
+        );
+        cs.toggle_delete("9");
+        let sql = cs.to_sql(&TableRef::new("public", "users"), &cols, &cols[0]);
+        assert_eq!(
+            sql,
+            vec![
+                "UPDATE public.users SET plan = 'team', mrr = 100 WHERE id = 7;",
+                "DELETE FROM public.users WHERE id = 9;",
+            ]
+        );
+    }
+}

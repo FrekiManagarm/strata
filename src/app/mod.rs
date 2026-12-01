@@ -1,0 +1,276 @@
+//! The application window.
+//!
+//! [`Workspace`] is the root view. It owns one entity per screen and the
+//! sidebar, shows the active screen, hosts the overlays (palette, connection
+//! dialog, apply confirmation) and routes keyboard [`Command`]s.
+//!
+//! Screens never reach into each other: they emit events, and the workspace
+//! reacts (navigate, open a dialog, refresh the sidebar…). That keeps every
+//! screen self-contained and the wiring in one readable place.
+
+pub mod keymap;
+pub mod sidebar;
+
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::ui::*;
+use crate::views::agents::{AgentsEvent, AgentsView};
+use crate::views::connection::{ConnectionDialog, ConnectionEvent};
+use crate::views::console::{ConsoleEvent, ConsoleView};
+use crate::views::data::apply_dialog::{ApplyDialog, ApplyDialogEvent};
+use crate::views::data::{DataEvent, DataView};
+use crate::views::palette::{CommandPalette, PaletteAction, PaletteEvent};
+use crate::views::vectors::{VectorsEvent, VectorsView};
+use crate::views::CommandTarget;
+use keymap::{Command, command_for};
+use sidebar::{Sidebar, SidebarEvent};
+
+/// The main screens.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Route {
+    Data,
+    Console,
+    Agents,
+    Vectors,
+}
+
+/// At most one overlay is open at a time.
+enum Overlay {
+    Palette(Entity<CommandPalette>),
+    Connection(Entity<ConnectionDialog>),
+    Apply(Entity<ApplyDialog>),
+}
+
+pub struct Workspace {
+    focus: FocusHandle,
+    route: Route,
+    sidebar: Entity<Sidebar>,
+    data: Entity<DataView>,
+    console: Entity<ConsoleView>,
+    agents: Entity<AgentsView>,
+    vectors: Entity<VectorsView>,
+    overlay: Option<Overlay>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Workspace {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let data = cx.new(|cx| DataView::new(window, cx));
+        let console = cx.new(|cx| ConsoleView::new(window, cx));
+        let agents = cx.new(|cx| AgentsView::new(window, cx));
+        let vectors = cx.new(|cx| VectorsView::new(window, cx));
+
+        let subscriptions = vec![
+            cx.subscribe_in(&sidebar, window, Self::on_sidebar),
+            cx.subscribe_in(&data, window, Self::on_data),
+            cx.subscribe_in(&console, window, Self::on_console),
+            cx.subscribe_in(&agents, window, Self::on_agents),
+            cx.subscribe_in(&vectors, window, Self::on_vectors),
+        ];
+
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
+
+        Self {
+            focus,
+            route: Route::Data,
+            sidebar,
+            data,
+            console,
+            agents,
+            vectors,
+            overlay: None,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    // ------------------------------------------------------------ routing
+
+    fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        self.route = route;
+        self.sidebar.update(cx, |s, cx| s.set_route(route, cx));
+        cx.notify();
+    }
+
+    fn close_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.overlay = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = self.sidebar.read(cx).catalog().to_vec();
+        let pending = self.agents.read(cx).pending_count();
+        let palette = cx.new(|cx| CommandPalette::new(catalog, pending, window, cx));
+        cx.subscribe_in(&palette, window, Self::on_palette).detach();
+        self.overlay = Some(Overlay::Palette(palette));
+        cx.notify();
+    }
+
+    fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let dialog = cx.new(|cx| ConnectionDialog::new(window, cx));
+        cx.subscribe_in(&dialog, window, Self::on_connection).detach();
+        self.overlay = Some(Overlay::Connection(dialog));
+        cx.notify();
+    }
+
+    fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(request) = self.data.read(cx).apply_request() else {
+            return;
+        };
+        let dialog = cx.new(|cx| ApplyDialog::new(request, cx));
+        cx.subscribe_in(&dialog, window, Self::on_apply).detach();
+        self.overlay = Some(Overlay::Apply(dialog));
+        cx.notify();
+    }
+
+    // ------------------------------------------------------------ keyboard
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(command) = command_for(&event.keystroke) else {
+            return;
+        };
+        let handled = match command {
+            Command::TogglePalette => {
+                if matches!(self.overlay, Some(Overlay::Palette(_))) {
+                    self.close_overlay(window, cx);
+                } else {
+                    self.open_palette(window, cx);
+                }
+                true
+            }
+            Command::Dismiss if self.overlay.is_some() => {
+                self.close_overlay(window, cx);
+                true
+            }
+            // Other commands go to the active screen, never under an overlay.
+            _ if self.overlay.is_some() => false,
+            _ => match self.route {
+                Route::Data => self.data.update(cx, |v, cx| v.handle_command(command, window, cx)),
+                Route::Console => self.console.update(cx, |v, cx| v.handle_command(command, window, cx)),
+                Route::Agents => self.agents.update(cx, |v, cx| v.handle_command(command, window, cx)),
+                Route::Vectors => self.vectors.update(cx, |v, cx| v.handle_command(command, window, cx)),
+            },
+        };
+        if handled {
+            cx.stop_propagation();
+        }
+    }
+
+    // ------------------------------------------------------------ events
+
+    fn on_sidebar(&mut self, _: &Entity<Sidebar>, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            SidebarEvent::Navigate(route) => self.navigate(*route, cx),
+            SidebarEvent::OpenTable { table, vector } => {
+                if *vector {
+                    self.vectors.update(cx, |v, cx| v.open_table(table.clone(), cx));
+                    self.navigate(Route::Vectors, cx);
+                } else {
+                    self.data.update(cx, |v, cx| v.open_table(table.clone(), cx));
+                    self.navigate(Route::Data, cx);
+                }
+            }
+            SidebarEvent::NewConnection => self.open_connection(window, cx),
+            SidebarEvent::OpenPalette => self.open_palette(window, cx),
+        }
+    }
+
+    fn on_data(&mut self, _: &Entity<DataView>, event: &DataEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            DataEvent::Navigate(route) => self.navigate(*route, cx),
+            DataEvent::ConfirmApply => self.open_apply(window, cx),
+        }
+    }
+
+    fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ConsoleEvent::Navigate(route) => self.navigate(*route, cx),
+        }
+    }
+
+    fn on_agents(&mut self, _: &Entity<AgentsView>, event: &AgentsEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            AgentsEvent::PendingChanged(n) => {
+                let n = *n;
+                self.sidebar.update(cx, |s, cx| s.set_pending_agents(n, cx));
+            }
+        }
+    }
+
+    fn on_vectors(&mut self, _: &Entity<VectorsView>, event: &VectorsEvent, _: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            VectorsEvent::Navigate(route) => self.navigate(*route, cx),
+        }
+    }
+
+    fn on_palette(&mut self, _: &Entity<CommandPalette>, event: &PaletteEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let PaletteEvent::Run(action) = event else {
+            self.close_overlay(window, cx);
+            return;
+        };
+        self.close_overlay(window, cx);
+        match action.clone() {
+            PaletteAction::OpenTable { table, vector } => {
+                self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx)
+            }
+            PaletteAction::Navigate(route) => self.navigate(route, cx),
+            PaletteAction::NewConnection => self.open_connection(window, cx),
+            PaletteAction::RunQuery(sql) => {
+                self.console.update(cx, |v, cx| v.load_and_run(&sql, window, cx));
+                self.navigate(Route::Console, cx);
+            }
+            PaletteAction::RefreshSchema => self.sidebar.update(cx, |s, cx| s.reload(cx)),
+        }
+    }
+
+    fn on_connection(&mut self, _: &Entity<ConnectionDialog>, event: &ConnectionEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            ConnectionEvent::Saved => {
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.agents.update(cx, |a, cx| a.reload(cx));
+            }
+            ConnectionEvent::Dismiss => self.close_overlay(window, cx),
+        }
+    }
+
+    fn on_apply(&mut self, _: &Entity<ApplyDialog>, event: &ApplyDialogEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if let ApplyDialogEvent::Confirm = event {
+            self.data.update(cx, |v, cx| v.apply(cx));
+        }
+        self.close_overlay(window, cx);
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let screen: AnyView = match self.route {
+            Route::Data => self.data.clone().into(),
+            Route::Console => self.console.clone().into(),
+            Route::Agents => self.agents.clone().into(),
+            Route::Vectors => self.vectors.clone().into(),
+        };
+        let overlay: Option<AnyView> = self.overlay.as_ref().map(|o| match o {
+            Overlay::Palette(e) => e.clone().into(),
+            Overlay::Connection(e) => e.clone().into(),
+            Overlay::Apply(e) => e.clone().into(),
+        });
+
+        div()
+            .id("workspace")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .bg(c(BG))
+            .text_color(c(TEXT))
+            .font_family(sans())
+            .text_size(px(13.))
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(self.sidebar.clone())
+            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(screen))
+            .children(overlay)
+    }
+}

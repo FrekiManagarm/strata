@@ -1,9 +1,16 @@
 //! Strata design tokens, taken from the app screens of the design canvas.
+//!
+//! Colors are `0xRRGGBB` constants turned into GPUI colors with [`c`] (or
+//! [`ca`] for `0xRRGGBBAA`). Semantic helpers at the bottom map domain values
+//! (environments, agents, sources) to colors so that mapping lives in one place.
 
 use std::sync::OnceLock;
 
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
+
+use crate::domain::agent::AgentKind;
+use crate::domain::connection::Environment;
 
 // Surfaces
 pub const BG: u32 = 0x08090A;
@@ -147,4 +154,34 @@ pub fn install(cx: &mut App) {
         k.success = c(GREEN);
         k.warning = c(ORANGE);
     });
+}
+
+// ---------------------------------------------------------------- semantics
+
+/// Color of an environment tag (local green, staging orange, prod red).
+pub fn env_color(env: Environment) -> u32 {
+    match env {
+        Environment::Local => GREEN,
+        Environment::Staging => ORANGE,
+        Environment::Prod => RED,
+    }
+}
+
+/// Background of an agent's initials badge.
+pub fn agent_tint(agent: AgentKind) -> u32 {
+    match agent {
+        AgentKind::ClaudeCode => 0x5A3B2E,
+        AgentKind::Codex => 0x2F4A45,
+        AgentKind::Cursor => 0x3A3F6B,
+    }
+}
+
+/// Color of a document source in the vector projection.
+pub fn source_color(source: &str) -> u32 {
+    match source {
+        "faq_v1" => YELLOW,
+        "faq_v2" => ACCENT2,
+        "cgv_2026" => GREEN,
+        _ => SUBTLE,
+    }
 }

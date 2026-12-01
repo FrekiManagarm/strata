@@ -1,0 +1,419 @@
+//! An in-memory [`Backend`] serving the design's fixtures.
+//!
+//! It behaves like a server would where it matters for the UI: filters and
+//! sorting are applied, Apply really changes the stored rows, writes from the
+//! console are intercepted, and slow calls sleep to make loading states
+//! visible. Only `public.users` and `public.documents` have data.
+
+use std::sync::Mutex;
+use std::thread::sleep;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+
+use super::fixtures::{self, UserFixture};
+use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry};
+use crate::domain::agent::{Access, AgentSession, Resolution, SessionStatus};
+use crate::domain::catalog::{CatalogNode, NodeKind};
+use crate::domain::changeset::{ChangeSet, RowChange};
+use crate::domain::connection::{ConnectionConfig, Environment, ServerInfo};
+use crate::domain::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
+use crate::domain::query::{Filter, TableQuery};
+use crate::domain::sql::{self, StatementKind};
+use crate::domain::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
+use crate::domain::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
+
+/// Mutable state behind the mock, as a server would hold it.
+struct State {
+    users: Vec<UserFixture>,
+    catalog: Vec<CatalogNode>,
+    sessions: Vec<AgentSession>,
+    access: Vec<AgentAccessEntry>,
+}
+
+pub struct MockBackend {
+    state: Mutex<State>,
+}
+
+impl MockBackend {
+    pub fn new() -> Self {
+        let access = vec![
+            ("localhost", Environment::Local, Access::Draft),
+            ("staging", Environment::Staging, Access::Read),
+            ("prod-eu", Environment::Prod, Access::Read),
+        ]
+        .into_iter()
+        .map(|(c, environment, access)| AgentAccessEntry {
+            connection: c.into(),
+            environment,
+            access,
+        })
+        .collect();
+        Self {
+            state: Mutex::new(State {
+                users: fixtures::users(),
+                catalog: fixtures::catalog(),
+                sessions: fixtures::sessions(),
+                access,
+            }),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, State> {
+        self.state.lock().expect("mock state poisoned")
+    }
+}
+
+/// Error for tables the mock has no rows for.
+fn no_data(table: &TableRef) -> anyhow::Error {
+    anyhow!("The mock backend only has data for public.users. Connect a real database to open {table}.")
+}
+
+/// How the mock evaluates the filters it suggests (a server would run SQL).
+fn filter_matches(filter: &Filter, row: &Row, cols: &[Column]) -> bool {
+    let get = |name: &str| row.values[cols.iter().position(|c| c.name == name).unwrap()].as_deref();
+    match filter.id.as_str() {
+        "plan_paid" => get("plan") != Some("free"),
+        "seen_null" => get("last_seen_at").is_none(),
+        "country_fr" => get("country") == Some("FR"),
+        "mrr_100" => get("mrr_cents").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) >= 10000,
+        _ => true,
+    }
+}
+
+impl Backend for MockBackend {
+    fn catalog(&self) -> Result<Vec<CatalogNode>> {
+        Ok(self.state().catalog.clone())
+    }
+
+    fn suggested_filters(&self, table: &TableRef) -> Vec<Filter> {
+        if *table != fixtures::users_table() {
+            return vec![];
+        }
+        vec![
+            Filter::new("plan_paid", "plan IN ('pro', 'team')"),
+            Filter::new("seen_null", "last_seen_at IS NULL"),
+            Filter::new("country_fr", "country = 'FR'"),
+            Filter::new("mrr_100", "mrr_cents >= 10000"),
+        ]
+    }
+
+    fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
+        if *table != fixtures::users_table() {
+            return Err(no_data(table));
+        }
+        let columns = fixtures::users_columns();
+        let mut rows: Vec<Row> = self
+            .state()
+            .users
+            .iter()
+            .map(|u| u.row.clone())
+            .filter(|r| query.filters.iter().all(|f| filter_matches(f, r, &columns)))
+            .collect();
+        if let Some(sort) = &query.sort {
+            let i = columns.iter().position(|c| c.name == sort.column).unwrap_or(0);
+            let numeric = columns[i].is_number();
+            rows.sort_by(|a, b| {
+                use std::cmp::Ordering::*;
+                // NULLs sort last in both directions, like `NULLS LAST`.
+                match (&a.values[i], &b.values[i]) {
+                    (None, None) => Equal,
+                    (None, _) => Greater,
+                    (_, None) => Less,
+                    (Some(x), Some(y)) => {
+                        let o = if numeric {
+                            x.parse::<i64>().unwrap_or(0).cmp(&y.parse::<i64>().unwrap_or(0))
+                        } else {
+                            x.cmp(y)
+                        };
+                        if sort.descending { o.reverse() } else { o }
+                    }
+                }
+            });
+        }
+        rows.truncate(query.limit);
+        Ok(TableData {
+            table: table.clone(),
+            columns,
+            rows,
+            stats: TableStats {
+                row_estimate: 1_248_903,
+                size_bytes: 412 * 1024 * 1024,
+            },
+            elapsed_ms: 18,
+        })
+    }
+
+    fn references(&self, table: &TableRef, key: &str) -> Result<Vec<Reference>> {
+        if *table != fixtures::users_table() {
+            return Ok(vec![]);
+        }
+        let state = self.state();
+        let user = state
+            .users
+            .iter()
+            .find(|u| u.row.values[0].as_deref() == Some(key))
+            .ok_or_else(|| anyhow!("no row with id = {key}"))?;
+        Ok(vec![
+            Reference {
+                source: "orders.user_id".into(),
+                count: user.orders,
+            },
+            Reference {
+                source: "sessions.user_id".into(),
+                count: user.sessions,
+            },
+        ])
+    }
+
+    fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview> {
+        if *table != fixtures::users_table() {
+            return Err(no_data(table));
+        }
+        let state = self.state();
+        let warnings = changes
+            .deleted_keys()
+            .iter()
+            .filter_map(|key| {
+                let user = state.users.iter().find(|u| u.row.values[0].as_deref() == Some(key))?;
+                (user.orders > 0).then(|| {
+                    (
+                        key.clone(),
+                        format!("{} linked row(s) in orders will also be deleted (ON DELETE CASCADE)", user.orders),
+                    )
+                })
+            })
+            .collect();
+        Ok(ApplyPreview { warnings })
+    }
+
+    fn apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyReport> {
+        if *table != fixtures::users_table() {
+            return Err(no_data(table));
+        }
+        let columns = fixtures::users_columns();
+        let mut state = self.state();
+        let (mut updated, mut deleted) = (0, 0);
+        for change in changes.changes(&columns) {
+            match change {
+                RowChange::Update { key, cells } => {
+                    if let Some(u) = state.users.iter_mut().find(|u| u.row.values[0].as_deref() == Some(&key)) {
+                        for (name, value) in cells {
+                            let i = columns.iter().position(|c| c.name == name).unwrap();
+                            u.row.values[i] = value;
+                        }
+                        updated += 1;
+                    }
+                }
+                RowChange::Delete { key } => {
+                    let before = state.users.len();
+                    state.users.retain(|u| u.row.values[0].as_deref() != Some(&key));
+                    deleted += before - state.users.len();
+                }
+            }
+        }
+        Ok(ApplyReport { updated, deleted })
+    }
+
+    fn run_sql(&self, statement: &str) -> Result<QueryOutcome> {
+        sleep(Duration::from_millis(550));
+        let upper = statement.trim().to_uppercase();
+        if sql::classify(statement) == StatementKind::Write {
+            return Ok(QueryOutcome::Intercepted {
+                table: fixtures::users_table(),
+                affected: 4,
+            });
+        }
+        if upper.starts_with("SELEC ") || upper.starts_with("SELEC\n") {
+            let first_line = statement.lines().next().unwrap_or_default();
+            return Ok(QueryOutcome::Failed(QueryError {
+                message: "syntax error at or near \"SELEC\"".into(),
+                line: Some(1),
+                context: format!("LINE 1: {first_line}\n        ^"),
+                suggestion: Some(("SELEC".into(), "SELECT".into())),
+                elapsed_ms: 2,
+            }));
+        }
+        let node = |n: &str, d: &str, t: f64, costly: bool| PlanNode {
+            node: n.into(),
+            detail: d.into(),
+            time_ms: t,
+            costly,
+        };
+        let text = |v: &str| Some(v.to_string());
+        if upper.contains("DATE_TRUNC") {
+            let rows = [
+                ("2026-11-01", "412", "18,940"),
+                ("2026-10-01", "398", "18,120"),
+                ("2026-09-01", "371", "16,870"),
+                ("2026-08-01", "352", "15,990"),
+                ("2026-07-01", "340", "15,210"),
+                ("2026-06-01", "318", "14,380"),
+            ];
+            return Ok(QueryOutcome::Rows(ResultSet {
+                columns: vec![
+                    Column::new("month", "timestamptz", ColumnKind::Timestamp),
+                    Column::new("paying", "int8", ColumnKind::Number),
+                    Column::new("mrr_eur", "numeric", ColumnKind::Number),
+                ],
+                rows: rows
+                    .iter()
+                    .map(|(m, p, e)| Row {
+                        values: vec![Some(format!("{m} 00:00:00+01")), text(p), text(e)],
+                    })
+                    .collect(),
+                elapsed_ms: 14,
+                plan: vec![
+                    node("Limit", "rows=6", 0.04, false),
+                    node("Sort", "Sort Key: (date_trunc(...)) DESC", 0.11, false),
+                    node("HashAggregate", "Group Key: date_trunc(...)", 12.6, false),
+                    node("Seq Scan", "on users", 9.8, true),
+                ],
+                plan_note: Some(
+                    "Sequential scan over 1.2M rows: an index on created_at would speed this query up.".into(),
+                ),
+            }));
+        }
+        // Anything else answers with the "inactive paying accounts" result.
+        let rows = [
+            ("100228", "ines@example.com", "team", None),
+            ("100236", "nina@example.com", "pro", None),
+            ("100231", "paul@example.com", "pro", Some("2026-10-12 18:04:51+01")),
+            ("100225", "karim@example.com", "team", Some("2026-10-21 09:42:10+01")),
+        ];
+        Ok(QueryOutcome::Rows(ResultSet {
+            columns: vec![
+                Column::new("id", "int8", ColumnKind::Number),
+                Column::new("email", "text", ColumnKind::Text),
+                Column::new("plan", "plan_t", ColumnKind::Text),
+                Column::new("last_seen_at", "timestamptz", ColumnKind::Timestamp),
+            ],
+            rows: rows
+                .iter()
+                .map(|(i, e, p, s)| Row {
+                    values: vec![text(i), text(e), text(p), s.map(String::from)],
+                })
+                .collect(),
+            elapsed_ms: 9,
+            plan: vec![
+                node("Sort", "Sort Key: last_seen_at NULLS FIRST", 0.02, false),
+                node("Index Scan", "using users_last_seen_idx on users", 3.1, false),
+            ],
+            plan_note: Some("Uses the users_last_seen_idx index. Nothing to optimize.".into()),
+        }))
+    }
+
+    fn query_history(&self) -> Vec<HistoryEntry> {
+        fixtures::history()
+    }
+
+    fn saved_queries(&self) -> Vec<String> {
+        vec!["mrr_by_month.sql".into(), "inactive_users.sql".into()]
+    }
+
+    fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
+        sleep(Duration::from_millis(700));
+        if config.password.is_empty() {
+            bail!("FATAL: password authentication failed for user \"{}\"", config.user);
+        }
+        Ok(ServerInfo {
+            version: "PostgreSQL 17.2".into(),
+            public_tables: 6,
+            latency_ms: 38,
+        })
+    }
+
+    fn save_connection(&self, config: &ConnectionConfig) -> Result<()> {
+        let mut state = self.state();
+        let env = config.environment;
+        state.catalog.push(
+            CatalogNode::new(format!("c:{}", config.name), config.name.clone(), NodeKind::Connection(env))
+                .meta(env.tag())
+                .children(vec![CatalogNode::new(
+                    format!("d:{}:{}", config.name, config.database),
+                    config.database.clone(),
+                    NodeKind::Database,
+                )]),
+        );
+        state.access.push(AgentAccessEntry {
+            connection: config.name.clone(),
+            environment: env,
+            access: Access::Read,
+        });
+        Ok(())
+    }
+
+    fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
+        Ok(self.state().sessions.clone())
+    }
+
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()> {
+        let mut state = self.state();
+        let session = state
+            .sessions
+            .iter_mut()
+            .find(|s| s.id == session_id)
+            .ok_or_else(|| anyhow!("unknown session {session_id}"))?;
+        session.status = match resolution {
+            Resolution::Apply(ids) if ids.is_empty() => bail!("nothing selected to apply"),
+            Resolution::Apply(_) => SessionStatus::Applied,
+            Resolution::Reject(message) => SessionStatus::Rejected(message),
+        };
+        Ok(())
+    }
+
+    fn agent_access(&self) -> Vec<AgentAccessEntry> {
+        self.state().access.clone()
+    }
+
+    fn set_agent_access(&self, connection: &str, access: Access) -> Result<()> {
+        let mut state = self.state();
+        let entry = state
+            .access
+            .iter_mut()
+            .find(|e| e.connection == connection)
+            .ok_or_else(|| anyhow!("unknown connection {connection}"))?;
+        if !access.allowed_on(entry.environment) {
+            bail!("{} access is never available on a prod database", access.label());
+        }
+        entry.access = access;
+        Ok(())
+    }
+
+    fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
+        if *table != fixtures::documents_table() {
+            return Err(no_data(table));
+        }
+        sleep(Duration::from_millis(250));
+        // Scores in each metric's unit, derived from the stored cosine values.
+        let score = |similarity: f32| match query.metric {
+            Metric::Cosine => similarity,
+            Metric::L2 => 1.4 - (similarity - 0.11),
+            Metric::InnerProduct => similarity + 0.03,
+        };
+        let neighbors = fixtures::DOCS
+            .iter()
+            .filter(|d| !query.excluded_sources.iter().any(|s| s == d.source))
+            .take(query.k)
+            .map(|d| Chunk {
+                id: d.id.into(),
+                title: d.title.into(),
+                source: d.source.into(),
+                score: score(d.similarity),
+                tokens: d.tokens,
+                x: d.x,
+                y: d.y,
+                outdated: fixtures::OUTDATED_SOURCES
+                    .iter()
+                    .find(|(s, _)| *s == d.source)
+                    .map(|(_, year)| year.to_string()),
+                text: d.text.into(),
+            })
+            .collect();
+        Ok(VectorSearch {
+            neighbors,
+            cloud: fixtures::cloud(query.projection == Projection::Umap),
+            query_point: (55., 44.),
+        })
+    }
+}
