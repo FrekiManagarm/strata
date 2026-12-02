@@ -1,0 +1,9 @@
+[package]
+name = "strata-drafts"
+description = "Turns SQL into drafts: statement analysis with the real Postgres parser, and the parameterized statements Apply runs."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+strata-core.workspace = true
+pg_query.workspace = true

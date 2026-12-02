@@ -1,0 +1,67 @@
+//! Opening sessions: TLS, timeouts and the read-only default.
+
+use std::time::{Duration, Instant};
+
+use rustls::ClientConfig;
+use rustls_platform_verifier::ConfigVerifierExt;
+use strata_core::connection::ServerInfo;
+use tokio_postgres::config::SslMode;
+use tokio_postgres::{Client, Config};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+use crate::{ConnectParams, Result};
+
+/// Open a session. TLS is used when the server offers it (`sslmode=prefer`),
+/// with certificates checked against the system trust store.
+pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
+    let mut config = Config::new();
+    config
+        .host(&params.host)
+        .port(params.port)
+        .dbname(&params.database)
+        .user(&params.user)
+        .password(password)
+        .application_name("strata")
+        .connect_timeout(Duration::from_secs(8))
+        .ssl_mode(SslMode::Prefer);
+    let tls = MakeRustlsConnect::new(ClientConfig::with_platform_verifier()?);
+    let (client, connection) = config.connect(tls).await?;
+    // The connection object does the actual I/O; it lives on the runtime
+    // until the client is dropped or the server goes away.
+    let name = params.name.clone();
+    tokio::spawn(async move {
+        if let Err(e) = connection.await {
+            tracing::warn!(connection = %name, "session closed: {e}");
+        }
+    });
+    // Anything not explicitly started as READ WRITE is read-only. Set after
+    // connecting rather than as a startup option, which poolers such as
+    // PgBouncer reject.
+    let mut setup = "SET default_transaction_read_only = on; SET idle_in_transaction_session_timeout = '60s';".to_string();
+    // Enforced by the server for every statement of the session, Apply
+    // included (a timeout there rolls the whole transaction back).
+    if let Some(secs) = params.statement_timeout_secs.filter(|s| *s > 0) {
+        setup.push_str(&format!(" SET statement_timeout = '{secs}s';"));
+    }
+    client.batch_execute(&setup).await?;
+    Ok(client)
+}
+
+/// Connect once and describe the server, for the connection dialog.
+pub async fn test(params: &ConnectParams, password: &str) -> Result<ServerInfo> {
+    let client = connect(params, password).await?;
+    let started = Instant::now();
+    let version: String = client.query_one("SHOW server_version", &[]).await?.get(0);
+    let latency_ms = started.elapsed().as_millis() as u64;
+    let public_tables: i64 = client
+        .query_one("SELECT count(*) FROM pg_catalog.pg_tables WHERE schemaname = 'public'", &[])
+        .await?
+        .get(0);
+    // `17.2 (Debian 17.2-1.pgdg120+1)` → `PostgreSQL 17.2`
+    let short = version.split_whitespace().next().unwrap_or(&version);
+    Ok(ServerInfo {
+        version: format!("PostgreSQL {short}"),
+        public_tables: public_tables as u32,
+        latency_ms,
+    })
+}

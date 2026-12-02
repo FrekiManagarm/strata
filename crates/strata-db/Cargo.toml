@@ -1,0 +1,20 @@
+[package]
+name = "strata-db"
+description = "Postgres driver for Strata: a dedicated tokio runtime, introspection, reads in read-only transactions, Apply in one transaction."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+strata-core.workspace = true
+strata-drafts.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+tokio.workspace = true
+tokio-postgres.workspace = true
+futures-util.workspace = true
+tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
+
+[dev-dependencies]
+tokio.workspace = true

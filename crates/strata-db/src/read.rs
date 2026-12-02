@@ -1,0 +1,293 @@
+//! Reads: the data grid's pages and the SQL console.
+//!
+//! Values travel as text: the column types come from preparing the
+//! statement, the values from the simple-query protocol, already formatted
+//! by Postgres. No per-type decoding in Rust, and every type (enums,
+//! extensions, `interval`…) displays the way psql would show it.
+
+use std::collections::BTreeSet;
+use std::time::Instant;
+
+use strata_core::changeset::{DraftAction, DraftProposal, DraftRow};
+use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::query::TableQuery;
+use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats};
+use strata_drafts::{Analysis, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
+use tokio_postgres::error::ErrorPosition;
+use tokio_postgres::types::Kind;
+use tokio_postgres::{Client, GenericClient, SimpleQueryMessage};
+
+use crate::introspect::{resolve_table, table_columns};
+use crate::{Error, Result};
+
+/// Most rows the console shows for one statement.
+const CONSOLE_ROWS: usize = 1_000;
+
+/// Run `sql` with the simple-query protocol and collect its rows as text.
+async fn text_rows(client: &impl GenericClient, sql: &str) -> Result<Vec<Row>> {
+    Ok(client
+        .simple_query(sql)
+        .await?
+        .into_iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => Some(Row {
+                values: (0..r.len()).map(|i| r.get(i).map(String::from)).collect(),
+            }),
+            _ => None,
+        })
+        .collect())
+}
+
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQuery) -> Result<TableData> {
+    let columns = table_columns(client, table).await?;
+    // Filters are SQL typed by people: make sure the whole thing is still a
+    // single read before it goes anywhere near the server.
+    let sql = match analyze(&query.to_sql(table)) {
+        Ok(Analysis::Read { sql, .. }) => sql,
+        Ok(Analysis::Refused(why)) => return Err(Error::Refused(why)),
+        Ok(Analysis::Write(_)) | Err(_) => {
+            return Err(Error::Refused("The filters don't form a valid read query. Nothing was run.".into()));
+        }
+    };
+    let started = Instant::now();
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let rows = text_rows(&tx, &sql).await?;
+    let elapsed_ms = ms(started);
+    let stats = tx
+        .query_opt(
+            "SELECT greatest(c.reltuples, 0)::float8, pg_total_relation_size(c.oid)
+             FROM pg_class c WHERE c.oid = to_regclass($1)",
+            &[&table.sql()],
+        )
+        .await?
+        .map(|r| TableStats {
+            row_estimate: r.get::<_, f64>(0) as u64,
+            size_bytes: r.get::<_, i64>(1) as u64,
+        })
+        .unwrap_or_default();
+    tx.rollback().await?;
+    Ok(TableData {
+        table: table.clone(),
+        columns,
+        rows,
+        stats,
+        elapsed_ms,
+    })
+}
+
+/// How the console labels and aligns a result column.
+fn result_column(c: &tokio_postgres::Column) -> Column {
+    let ty = c.type_();
+    let (name, kind) = match ty.kind() {
+        Kind::Enum(labels) => (ty.name().to_string(), ColumnKind::Enum(labels.clone())),
+        Kind::Array(member) => (format!("{}[]", member.name()), ColumnKind::Text),
+        _ => {
+            let kind = match ty.name() {
+                "int2" | "int4" | "int8" | "numeric" | "float4" | "float8" | "oid" | "money" => ColumnKind::Number,
+                "json" | "jsonb" => ColumnKind::Json,
+                "date" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" => ColumnKind::Timestamp,
+                _ => ColumnKind::Text,
+            };
+            (ty.name().to_string(), kind)
+        }
+    };
+    Column::new(c.name(), name, kind)
+}
+
+/// psql's `LINE n: …` and caret under the 1-based character `position`.
+fn caret(sql: &str, position: usize) -> (Option<u32>, String) {
+    let mut offset = 0;
+    for (n, line) in sql.lines().enumerate() {
+        let len = line.chars().count();
+        if position <= offset + len + 1 {
+            let prefix = format!("LINE {}: ", n + 1);
+            let column = position.saturating_sub(offset + 1);
+            let pad = " ".repeat(prefix.len() + column);
+            return (Some(n as u32 + 1), format!("{prefix}{line}\n{pad}^"));
+        }
+        offset += len + 1;
+    }
+    (None, String::new())
+}
+
+fn failure(message: impl Into<String>, elapsed_ms: u64) -> QueryOutcome {
+    QueryOutcome::Failed(QueryError {
+        message: message.into(),
+        line: None,
+        context: String::new(),
+        suggestion: None,
+        elapsed_ms,
+    })
+}
+
+/// A server error as the console shows it. `positioned_in` is the text the
+/// error position refers to, if it is the user's own statement.
+fn server_failure(e: Error, positioned_in: Option<&str>, elapsed_ms: u64) -> Result<QueryOutcome> {
+    let Error::Postgres(pg) = &e else { return Err(e) };
+    let Some(db) = pg.as_db_error() else { return Err(e) };
+    let mut message = db.message().to_string();
+    if let Some(hint) = db.hint() {
+        message.push_str(&format!("\nHINT: {hint}"));
+    }
+    let (line, context) = match (db.position(), positioned_in) {
+        (Some(ErrorPosition::Original(pos)), Some(sql)) => caret(sql, *pos as usize),
+        _ => (None, String::new()),
+    };
+    Ok(QueryOutcome::Failed(QueryError {
+        message,
+        line,
+        context,
+        suggestion: None,
+        elapsed_ms,
+    }))
+}
+
+/// One statement from the console.
+pub async fn run_sql(client: &mut Client, connection: &str, sql: &str) -> Result<QueryOutcome> {
+    let started = Instant::now();
+    match analyze(sql) {
+        // Not valid SQL for the parser: ask the server where it breaks.
+        // Preparing a statement never executes it.
+        Err(parse_error) => {
+            let text = sql.trim().trim_end_matches(';').trim();
+            match client.prepare(text).await {
+                Err(e) => server_failure(e.into(), Some(text), ms(started)),
+                Ok(_) => Ok(failure(
+                    format!("Strata couldn't analyze this statement ({parse_error}). Nothing was run."),
+                    ms(started),
+                )),
+            }
+        }
+        Ok(Analysis::Refused(why)) => Ok(failure(why, ms(started))),
+        Ok(Analysis::Read { sql, cursor }) => match read(client, &sql, cursor, started).await {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => server_failure(e, Some(&sql), ms(started)),
+        },
+        Ok(Analysis::Write(plan)) => match draft(client, connection, &plan, started).await {
+            Ok(outcome) => Ok(outcome),
+            // The position would point into the preview query, not the
+            // user's statement: drop it.
+            Err(e) => server_failure(e, None, ms(started)),
+        },
+    }
+}
+
+/// Run a read in a `READ ONLY` transaction that is always rolled back.
+async fn read(client: &mut Client, sql: &str, cursor: bool, started: Instant) -> Result<QueryOutcome> {
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let result = async {
+        let prepared = tx.prepare(sql).await?;
+        let columns: Vec<Column> = prepared.columns().iter().map(result_column).collect();
+        let rows = if cursor {
+            // A cursor fetches the first rows without materializing a huge
+            // result on either side.
+            tx.batch_execute(&format!("DECLARE strata_console NO SCROLL CURSOR FOR {sql}")).await?;
+            text_rows(&tx, &format!("FETCH FORWARD {CONSOLE_ROWS} FROM strata_console")).await?
+        } else {
+            let mut rows = text_rows(&tx, sql).await?;
+            rows.truncate(CONSOLE_ROWS);
+            rows
+        };
+        Ok::<_, Error>((columns, rows))
+    }
+    .await;
+    let _ = tx.rollback().await;
+    let (columns, rows) = result?;
+    let note = (rows.len() == CONSOLE_ROWS).then(|| format!("Showing the first {CONSOLE_ROWS} rows."));
+    Ok(QueryOutcome::Rows(ResultSet {
+        columns,
+        rows,
+        elapsed_ms: ms(started),
+        plan: vec![],
+        plan_note: note,
+    }))
+}
+
+/// Turn an `UPDATE` or `DELETE` into a draft: read the rows it would touch
+/// (and, for updates, the new values computed by the server) without
+/// changing anything.
+async fn draft(client: &mut Client, connection: &str, plan: &WritePlan, started: Instant) -> Result<QueryOutcome> {
+    let table = match resolve_table(client, &plan.relation, connection).await {
+        Ok(t) => t,
+        Err(Error::Refused(why)) => return Ok(failure(why, ms(started))),
+        Err(e) => return Err(e),
+    };
+    let columns = table_columns(client, &table).await?;
+    let pk: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].primary_key).collect();
+    let [key] = pk.as_slice() else {
+        return Ok(failure(
+            format!("{table} needs a single-column primary key for its rows to become a draft. Nothing was run."),
+            ms(started),
+        ));
+    };
+    for name in &plan.set_columns {
+        let Some(column) = columns.iter().find(|c| &c.name == name) else {
+            return Ok(failure(format!("column \"{name}\" of relation {table} does not exist"), ms(started)));
+        };
+        if column.primary_key {
+            return Ok(failure("Changing a primary key can't become a draft yet. Nothing was run.", ms(started)));
+        }
+        if !column.editable {
+            return Ok(failure(format!("Column {name} can't be edited (generated or identity). Nothing was run."), ms(started)));
+        }
+    }
+
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let rows = text_rows(&tx, &plan.preview_sql).await;
+    let _ = tx.rollback().await;
+    let rows = rows?;
+    if rows.len() > MAX_DRAFT_ROWS {
+        return Ok(failure(
+            format!("This would change more than {MAX_DRAFT_ROWS} rows, too many to review as a draft. Narrow the WHERE clause. Nothing was run."),
+            ms(started),
+        ));
+    }
+
+    let n = columns.len();
+    let mut seen = BTreeSet::new();
+    let mut draft_rows = vec![];
+    for row in rows {
+        if row.values.len() != n + plan.set_columns.len() {
+            return Err(Error::Refused("The preview returned an unexpected shape. Nothing was run.".into()));
+        }
+        // An UPDATE … FROM join can match a row several times; Postgres
+        // updates it once.
+        if !seen.insert(row.values[*key].clone()) {
+            continue;
+        }
+        let stored = Row { values: row.values[..n].to_vec() };
+        let action = match plan.kind {
+            WriteKind::Delete => DraftAction::Delete,
+            WriteKind::Update => DraftAction::Update(
+                plan.set_columns.iter().cloned().zip(row.values[n..].iter().cloned()).collect(),
+            ),
+        };
+        draft_rows.push(DraftRow { stored, action });
+    }
+    Ok(QueryOutcome::Intercepted {
+        table: table.clone(),
+        affected: draft_rows.len() as u64,
+        draft: DraftProposal {
+            table,
+            columns,
+            rows: draft_rows,
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::caret;
+
+    #[test]
+    fn caret_points_at_the_error() {
+        assert_eq!(caret("SELEC email FROM users", 1), (Some(1), "LINE 1: SELEC email FROM users\n        ^".into()));
+        let (line, context) = caret("SELECT id\nFROM userz", 16);
+        assert_eq!(line, Some(2));
+        assert_eq!(context, "LINE 2: FROM userz\n             ^");
+    }
+}

@@ -1,0 +1,234 @@
+//! The Postgres driver.
+//!
+//! [`Db`] owns a small tokio runtime (its own threads, named `strata-db`)
+//! and one connection per saved connection, opened on first use. Its methods
+//! are **blocking**: each one sends a future to the runtime and waits for the
+//! answer on a oneshot channel. Callers (the app's backend) already run off
+//! the UI thread, so the UI never sees async code.
+//!
+//! ## Safety layers
+//!
+//! 1. Every session starts with `default_transaction_read_only = on`.
+//! 2. Reads run inside `BEGIN READ ONLY … ROLLBACK`, after `strata-drafts`
+//!    checked they are a single read statement.
+//! 3. The only `READ WRITE` transaction is [`Db::apply`], which runs the
+//!    reviewed draft as parameterized statements and rolls back if any of
+//!    them doesn't touch exactly one row.
+
+mod connect;
+mod error;
+mod introspect;
+mod password;
+mod read;
+mod write;
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use strata_core::catalog::CatalogNode;
+use strata_core::changeset::ChangeSet;
+use strata_core::connection::ServerInfo;
+use strata_core::console::QueryOutcome;
+use strata_core::query::TableQuery;
+use strata_core::table::{Reference, RowKey, TableData, TableRef};
+use tokio::runtime::Runtime;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_postgres::Client;
+
+pub use error::{Error, Result};
+
+/// Everything needed to open a session.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectParams {
+    /// Name of the saved connection; sessions are cached under it.
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub database: String,
+    pub user: String,
+    pub password: Secret,
+    /// Server-side `statement_timeout` for the session. `None`: no limit.
+    pub statement_timeout_secs: Option<u64>,
+}
+
+/// Where the password comes from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Secret {
+    Plain(String),
+    /// Printed by a shell command, run when a session opens. Its output is
+    /// reused for `ttl_secs` (0: run it at every login), in memory only.
+    Command { command: String, ttl_secs: u64 },
+}
+
+/// Passwords printed by commands, per connection name, with when they
+/// were obtained.
+type PasswordCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
+
+/// The password for `params`, running its command if needed.
+async fn resolve_password(params: &ConnectParams, cache: &PasswordCache) -> Result<String> {
+    match &params.password {
+        Secret::Plain(p) => Ok(p.clone()),
+        Secret::Command { command, ttl_secs } => {
+            if *ttl_secs > 0
+                && let Some((p, at)) = cache.lock().unwrap().get(&params.name)
+                && at.elapsed() < Duration::from_secs(*ttl_secs)
+            {
+                return Ok(p.clone());
+            }
+            let p = password::run(command, &params.host, params.port, &params.user).await?;
+            cache.lock().unwrap().insert(params.name.clone(), (p.clone(), Instant::now()));
+            Ok(p)
+        }
+    }
+}
+
+/// A session: one client, used by one operation at a time so that
+/// transactions never interleave.
+type Session = Arc<AsyncMutex<Client>>;
+
+pub struct Db {
+    runtime: Runtime,
+    sessions: Arc<Mutex<HashMap<String, (ConnectParams, Session)>>>,
+    passwords: PasswordCache,
+}
+
+impl Db {
+    pub fn new() -> Result<Self> {
+        // rustls needs one process-wide crypto provider. Two get compiled in
+        // (aws-lc-rs and ring, via different dependencies), so pick one
+        // explicitly instead of letting rustls panic. `Err` means a provider
+        // is already installed, which is fine.
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("strata-db")
+            .enable_all()
+            .build()
+            .map_err(|e| Error::Refused(format!("couldn't start the database thread: {e}")))?;
+        Ok(Self {
+            runtime,
+            sessions: Arc::default(),
+            passwords: Arc::default(),
+        })
+    }
+
+    /// Run `fut` on the database runtime and wait for its output.
+    fn run<T: Send + 'static>(&self, fut: impl Future<Output = Result<T>> + Send + 'static) -> Result<T> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.runtime.spawn(async move {
+            let _ = tx.send(fut.await);
+        });
+        rx.blocking_recv().map_err(|_| Error::Stopped)?
+    }
+
+    /// The cached session for `params`, (re)connecting when it is missing,
+    /// closed, or its settings changed.
+    fn session(&self, params: &ConnectParams) -> impl Future<Output = Result<Session>> + Send + 'static {
+        let sessions = self.sessions.clone();
+        let passwords = self.passwords.clone();
+        let params = params.clone();
+        async move {
+            let cached = sessions.lock().unwrap().get(&params.name).cloned();
+            if let Some((p, session)) = cached
+                && p == params
+                && !session.lock().await.is_closed()
+            {
+                return Ok(session);
+            }
+            let password = resolve_password(&params, &passwords).await?;
+            let client = connect::connect(&params, &password).await?;
+            let session: Session = Arc::new(AsyncMutex::new(client));
+            sessions.lock().unwrap().insert(params.name.clone(), (params, session.clone()));
+            Ok(session)
+        }
+    }
+
+    /// Drop the cached session and password of `name` (after its settings
+    /// changed).
+    pub fn forget(&self, name: &str) {
+        self.sessions.lock().unwrap().remove(name);
+        self.passwords.lock().unwrap().remove(name);
+    }
+
+    /// Open a fresh connection (not cached) and report on the server. A
+    /// password command always runs.
+    pub fn test(&self, params: &ConnectParams) -> Result<ServerInfo> {
+        let params = params.clone();
+        self.run(async move {
+            let password = resolve_password(&params, &PasswordCache::default()).await?;
+            connect::test(&params, &password).await
+        })
+    }
+
+    /// The explorer subtree of one connection: its database, schemas,
+    /// tables and views with their columns, keys and indexes.
+    pub fn catalog(&self, params: &ConnectParams) -> Result<Vec<CatalogNode>> {
+        let session = self.session(params);
+        let (name, database) = (params.name.clone(), params.database.clone());
+        self.run(async move {
+            let session = session.await?;
+            let client = session.lock().await;
+            introspect::catalog(&client, &name, &database).await
+        })
+    }
+
+    /// One page of `table`.
+    pub fn fetch_table(&self, params: &ConnectParams, table: &TableRef, query: &TableQuery) -> Result<TableData> {
+        let session = self.session(params);
+        let (table, query) = (table.clone(), query.clone());
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            read::fetch_table(&mut client, &table, &query).await
+        })
+    }
+
+    /// Rows of other tables pointing at the row `key` of `table`.
+    pub fn references(&self, params: &ConnectParams, table: &TableRef, key: &str) -> Result<Vec<Reference>> {
+        let session = self.session(params);
+        let (table, key) = (table.clone(), key.to_string());
+        self.run(async move {
+            let session = session.await?;
+            let client = session.lock().await;
+            introspect::references(&client, &table, &key).await
+        })
+    }
+
+    /// Side effects of deleting the rows in `changes` (cascades, rows that
+    /// would block the delete…), per row.
+    pub fn preview_apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<Vec<(RowKey, String)>> {
+        let session = self.session(params);
+        let (table, changes) = (table.clone(), changes.clone());
+        self.run(async move {
+            let session = session.await?;
+            let client = session.lock().await;
+            introspect::delete_effects(&client, &table, changes.deleted_keys()).await
+        })
+    }
+
+    /// Run `changes` in one `READ WRITE` transaction. Returns
+    /// `(updated, deleted)`.
+    pub fn apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<(usize, usize)> {
+        let session = self.session(params);
+        let (table, changes) = (table.clone(), changes.clone());
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            write::apply(&mut client, &table, &changes).await
+        })
+    }
+
+    /// Run one statement from the SQL console. Reads return rows; `UPDATE`
+    /// and `DELETE` come back as a draft; everything else is refused.
+    pub fn run_sql(&self, params: &ConnectParams, sql: &str) -> Result<QueryOutcome> {
+        let session = self.session(params);
+        let (connection, sql) = (params.name.clone(), sql.to_string());
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            read::run_sql(&mut client, &connection, &sql).await
+        })
+    }
+}

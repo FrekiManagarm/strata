@@ -1,0 +1,9 @@
+[package]
+name = "strata-core"
+description = "Strata's domain model: tables, drafts, connections. No UI, no I/O."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+serde_json.workspace = true
+url.workspace = true

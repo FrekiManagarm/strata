@@ -1,0 +1,428 @@
+//! Turns SQL into drafts, never into writes.
+//!
+//! - [`analyze`] reads a statement with the real Postgres parser
+//!   (`pg_query`) and decides what Strata may do with it: run it as a read,
+//!   turn it into a draft, or refuse it.
+//! - [`apply_statements`] turns a reviewed [`ChangeSet`] into the
+//!   parameterized statements the Apply transaction runs.
+//!
+//! Nothing here touches a database: `strata-db` executes what this crate
+//! produces.
+
+use pg_query::NodeEnum;
+use pg_query::protobuf::{self, Node};
+use strata_core::changeset::{ChangeSet, RowChange};
+use strata_core::sql::ident;
+use strata_core::table::{Column, TableRef};
+
+/// Most rows a console write may turn into a draft.
+pub const MAX_DRAFT_ROWS: usize = 5_000;
+
+/// What Strata may do with a statement.
+#[derive(Debug, PartialEq)]
+pub enum Analysis {
+    /// A read. `sql` is the statement alone (no trailing `;`), safe to wrap
+    /// in `DECLARE … CURSOR FOR` when `cursor` is true (plain `SELECT`s).
+    Read { sql: String, cursor: bool },
+    /// An `UPDATE` or `DELETE`: it becomes a draft, see [`WritePlan`].
+    Write(WritePlan),
+    /// Anything else. Nothing runs; the message says why.
+    Refused(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub enum WriteKind {
+    Update,
+    Delete,
+}
+
+/// How to turn a write into a draft: run [`WritePlan::preview_sql`], a
+/// `SELECT` over the same rows, and read what the write would do.
+#[derive(Debug, PartialEq)]
+pub struct WritePlan {
+    pub kind: WriteKind,
+    /// The target table as written (`users`, `public.users`), quoted for
+    /// SQL; the driver resolves it with `to_regclass`.
+    pub relation: String,
+    /// Columns an `UPDATE` sets, in `SET` order.
+    pub set_columns: Vec<String>,
+    /// Returns every column of the target row (`t.*`, in table order), then
+    /// one column per entry of `set_columns` holding the new value. Capped
+    /// at `MAX_DRAFT_ROWS + 1` rows so the caller can detect overflow.
+    pub preview_sql: String,
+}
+
+/// Classify `sql`. `Err` carries the parser's message when the text isn't
+/// valid SQL; the caller can ask the server for the error position.
+pub fn analyze(sql: &str) -> Result<Analysis, String> {
+    let parsed = pg_query::parse(sql, 0).map_err(|e| e.to_string())?;
+    let stmts = &parsed.protobuf.stmts;
+    let raw = match stmts.as_slice() {
+        [] => return Ok(Analysis::Refused("Nothing to run.".into())),
+        [one] => one,
+        _ => return Ok(Analysis::Refused("Run one statement at a time.".into())),
+    };
+    let Some(node) = raw.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
+        return Ok(Analysis::Refused("Nothing to run.".into()));
+    };
+    let text = statement_text(sql, raw);
+    Ok(match node {
+        NodeEnum::SelectStmt(select) => {
+            if select.into_clause.is_some() {
+                refuse("SELECT … INTO creates a table")
+            } else if !parsed.dml_tables().is_empty() {
+                refuse("Data-modifying CTEs (WITH … UPDATE/DELETE/INSERT) can't become drafts yet")
+            } else {
+                Analysis::Read { sql: text, cursor: true }
+            }
+        }
+        NodeEnum::ExplainStmt(explain) => {
+            let analyzes = explain.options.iter().any(|o| {
+                matches!(&o.node, Some(NodeEnum::DefElem(d)) if d.defname == "analyze")
+            });
+            let inner_is_select = matches!(
+                explain.query.as_ref().and_then(|q| q.node.as_ref()),
+                Some(NodeEnum::SelectStmt(_))
+            );
+            if analyzes && (!inner_is_select || !parsed.dml_tables().is_empty()) {
+                refuse("EXPLAIN ANALYZE runs the statement")
+            } else {
+                Analysis::Read { sql: text, cursor: false }
+            }
+        }
+        NodeEnum::VariableShowStmt(_) => Analysis::Read { sql: text, cursor: false },
+        NodeEnum::UpdateStmt(update) => plan_update(update),
+        NodeEnum::DeleteStmt(delete) => plan_delete(delete),
+        NodeEnum::InsertStmt(_) => refuse("INSERT can't become a draft yet"),
+        _ => refuse(&format!("{} statements never run from Strata", statement_label(node))),
+    })
+}
+
+fn refuse(why: &str) -> Analysis {
+    Analysis::Refused(format!("{why}. Nothing was run."))
+}
+
+/// The statement's own text, without surrounding whitespace or `;`.
+fn statement_text(sql: &str, raw: &protobuf::RawStmt) -> String {
+    let start = raw.stmt_location.max(0) as usize;
+    let end = if raw.stmt_len == 0 { sql.len() } else { start + raw.stmt_len as usize };
+    sql.get(start..end).unwrap_or(sql).trim().trim_end_matches(';').trim().to_string()
+}
+
+/// `UpdateStmt` → `UPDATE`, for messages.
+fn statement_label(node: &NodeEnum) -> String {
+    let name = format!("{node:?}");
+    let name = name.split('(').next().unwrap_or("This");
+    let words: Vec<String> = name
+        .trim_end_matches("Stmt")
+        .chars()
+        .fold(String::new(), |mut acc, c| {
+            if c.is_uppercase() && !acc.is_empty() {
+                acc.push(' ');
+            }
+            acc.push(c);
+            acc
+        })
+        .split(' ')
+        .map(|w| w.to_uppercase())
+        .collect();
+    words.join(" ")
+}
+
+fn plan_update(update: &protobuf::UpdateStmt) -> Analysis {
+    if update.with_clause.is_some() {
+        return refuse("UPDATE with a WITH clause can't become a draft yet");
+    }
+    if update.returning_clause.as_ref().is_some_and(|r| !r.exprs.is_empty()) {
+        return refuse("UPDATE … RETURNING can't become a draft");
+    }
+    let Some(relation) = &update.relation else {
+        return refuse("UPDATE without a table");
+    };
+    let mut set_columns = vec![];
+    let mut targets = vec![row_star(relation)];
+    for (i, target) in update.target_list.iter().enumerate() {
+        let Some(NodeEnum::ResTarget(t)) = &target.node else {
+            return refuse("Unsupported SET clause");
+        };
+        if !t.indirection.is_empty() {
+            return refuse("SET on an array element or field can't become a draft yet");
+        }
+        match t.val.as_ref().and_then(|v| v.node.as_ref()) {
+            Some(NodeEnum::MultiAssignRef(_)) => {
+                return refuse("SET (a, b) = (…) can't become a draft yet; set each column on its own");
+            }
+            Some(NodeEnum::SetToDefault(_)) => return refuse("SET … = DEFAULT can't become a draft yet"),
+            None => return refuse("Unsupported SET clause"),
+            Some(_) => {}
+        }
+        set_columns.push(t.name.clone());
+        targets.push(node(NodeEnum::ResTarget(Box::new(protobuf::ResTarget {
+            name: format!("__strata_new_{i}"),
+            val: t.val.clone(),
+            ..Default::default()
+        }))));
+    }
+    let mut from = vec![node(NodeEnum::RangeVar(relation.clone()))];
+    from.extend(update.from_clause.iter().cloned());
+    match preview(targets, from, update.where_clause.clone()) {
+        Ok(preview_sql) => Analysis::Write(WritePlan {
+            kind: WriteKind::Update,
+            relation: relation_sql(relation),
+            set_columns,
+            preview_sql,
+        }),
+        Err(e) => Analysis::Refused(format!("Couldn't prepare the draft: {e}")),
+    }
+}
+
+fn plan_delete(delete: &protobuf::DeleteStmt) -> Analysis {
+    if delete.with_clause.is_some() {
+        return refuse("DELETE with a WITH clause can't become a draft yet");
+    }
+    if delete.returning_clause.as_ref().is_some_and(|r| !r.exprs.is_empty()) {
+        return refuse("DELETE … RETURNING can't become a draft");
+    }
+    let Some(relation) = &delete.relation else {
+        return refuse("DELETE without a table");
+    };
+    let mut from = vec![node(NodeEnum::RangeVar(relation.clone()))];
+    from.extend(delete.using_clause.iter().cloned());
+    match preview(vec![row_star(relation)], from, delete.where_clause.clone()) {
+        Ok(preview_sql) => Analysis::Write(WritePlan {
+            kind: WriteKind::Delete,
+            relation: relation_sql(relation),
+            set_columns: vec![],
+            preview_sql,
+        }),
+        Err(e) => Analysis::Refused(format!("Couldn't prepare the draft: {e}")),
+    }
+}
+
+fn node(n: NodeEnum) -> Node {
+    Node { node: Some(n) }
+}
+
+fn string(s: &str) -> Node {
+    node(NodeEnum::String(protobuf::String { sval: s.to_string() }))
+}
+
+/// `alias.*`, `schema.table.*` or `table.*`: every column of the target row.
+fn row_star(relation: &protobuf::RangeVar) -> Node {
+    let mut fields = vec![];
+    if let Some(alias) = &relation.alias {
+        fields.push(string(&alias.aliasname));
+    } else {
+        if !relation.schemaname.is_empty() {
+            fields.push(string(&relation.schemaname));
+        }
+        fields.push(string(&relation.relname));
+    }
+    fields.push(node(NodeEnum::AStar(protobuf::AStar {})));
+    node(NodeEnum::ResTarget(Box::new(protobuf::ResTarget {
+        val: Some(Box::new(node(NodeEnum::ColumnRef(protobuf::ColumnRef { fields, location: 0 })))),
+        ..Default::default()
+    })))
+}
+
+fn relation_sql(relation: &protobuf::RangeVar) -> String {
+    if relation.schemaname.is_empty() {
+        ident(&relation.relname)
+    } else {
+        format!("{}.{}", ident(&relation.schemaname), ident(&relation.relname))
+    }
+}
+
+/// Deparse `SELECT targets FROM from WHERE where_clause LIMIT n`. Built as a
+/// syntax tree, so the expressions come out exactly as the user wrote them.
+fn preview(targets: Vec<Node>, from: Vec<Node>, where_clause: Option<Box<Node>>) -> Result<String, String> {
+    let select = protobuf::SelectStmt {
+        target_list: targets,
+        from_clause: from,
+        where_clause,
+        limit_option: protobuf::LimitOption::Default as i32,
+        op: protobuf::SetOperation::SetopNone as i32,
+        ..Default::default()
+    };
+    let tree = protobuf::ParseResult {
+        version: pg_query::parse("SELECT 1", 0).map_err(|e| e.to_string())?.protobuf.version,
+        stmts: vec![protobuf::RawStmt {
+            stmt: Some(Box::new(node(NodeEnum::SelectStmt(Box::new(select))))),
+            stmt_location: 0,
+            stmt_len: 0,
+        }],
+    };
+    let sql = pg_query::deparse(&tree, Default::default()).map_err(|e| e.to_string())?;
+    Ok(format!("{sql} LIMIT {}", MAX_DRAFT_ROWS + 1))
+}
+
+/// One statement of the Apply transaction. Values are bound as text
+/// parameters and cast by Postgres (`$1::text::bigint`), never interpolated.
+#[derive(Debug, PartialEq)]
+pub struct Statement {
+    pub sql: String,
+    pub params: Vec<Option<String>>,
+    /// The primary key it targets, for error messages.
+    pub key: String,
+}
+
+/// The statements Apply runs for `changes`, updates first then deletes.
+/// Each must affect exactly one row, or the transaction is rolled back.
+pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSet) -> Result<Vec<Statement>, String> {
+    let key_column = columns
+        .iter()
+        .find(|c| c.primary_key)
+        .ok_or_else(|| format!("{table} has no primary key, so Strata can't target single rows"))?;
+    let cast = |n: usize, column: &Column| format!("${n}::text::{}", column.sql_type);
+    let mut out = vec![];
+    for change in changes.changes(columns) {
+        match change {
+            RowChange::Update { key, cells } => {
+                let mut params = vec![];
+                let mut set = vec![];
+                for (name, value) in cells {
+                    let column = columns
+                        .iter()
+                        .find(|c| c.name == name)
+                        .ok_or_else(|| format!("unknown column {name}"))?;
+                    params.push(value);
+                    set.push(format!("{} = {}", ident(&name), cast(params.len(), column)));
+                }
+                params.push(Some(key.clone()));
+                out.push(Statement {
+                    sql: format!(
+                        "UPDATE {} SET {} WHERE {} = {}",
+                        table.sql(),
+                        set.join(", "),
+                        ident(&key_column.name),
+                        cast(params.len(), key_column)
+                    ),
+                    params,
+                    key,
+                });
+            }
+            RowChange::Delete { key } => out.push(Statement {
+                sql: format!("DELETE FROM {} WHERE {} = {}", table.sql(), ident(&key_column.name), cast(1, key_column)),
+                params: vec![Some(key.clone())],
+                key,
+            }),
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use strata_core::table::{ColumnKind, Row};
+
+    fn write(sql: &str) -> WritePlan {
+        match analyze(sql).unwrap() {
+            Analysis::Write(plan) => plan,
+            other => panic!("expected a write, got {other:?}"),
+        }
+    }
+
+    fn refused(sql: &str) -> String {
+        match analyze(sql).unwrap() {
+            Analysis::Refused(why) => why,
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn reads_run_and_keep_their_text() {
+        assert_eq!(
+            analyze("  SELECT id FROM users WHERE plan = 'pro';  ").unwrap(),
+            Analysis::Read { sql: "SELECT id FROM users WHERE plan = 'pro'".into(), cursor: true }
+        );
+        assert!(matches!(analyze("WITH x AS (SELECT 1) SELECT * FROM x").unwrap(), Analysis::Read { cursor: true, .. }));
+        assert!(matches!(analyze("EXPLAIN SELECT 1").unwrap(), Analysis::Read { cursor: false, .. }));
+        assert!(matches!(analyze("show search_path").unwrap(), Analysis::Read { cursor: false, .. }));
+    }
+
+    #[test]
+    fn hidden_writes_are_refused() {
+        // A first-keyword check would have run these.
+        assert!(refused("WITH gone AS (DELETE FROM users RETURNING *) SELECT * FROM gone").contains("CTE"));
+        assert!(refused("EXPLAIN ANALYZE DELETE FROM users").contains("EXPLAIN ANALYZE"));
+        assert!(refused("SELECT * INTO copy FROM users").contains("INTO"));
+        assert!(refused("SELECT 1; DROP TABLE users").contains("one statement"));
+        assert!(refused("DROP TABLE users").contains("DROP"));
+        assert!(refused("TRUNCATE users").contains("TRUNCATE"));
+        assert!(refused("INSERT INTO users (id) VALUES (1)").contains("INSERT"));
+        assert!(refused("COMMIT").contains("never run"));
+    }
+
+    #[test]
+    fn invalid_sql_is_an_error() {
+        assert!(analyze("SELEC email FROM users").is_err());
+    }
+
+    #[test]
+    fn update_becomes_a_preview_select() {
+        let plan = write("UPDATE public.users SET plan = 'free', mrr_cents = mrr_cents * 0 WHERE email LIKE 'test%';");
+        assert_eq!(plan.kind, WriteKind::Update);
+        assert_eq!(plan.relation, "public.users");
+        assert_eq!(plan.set_columns, vec!["plan", "mrr_cents"]);
+        assert_eq!(
+            plan.preview_sql,
+            "SELECT public.users.*, 'free' AS __strata_new_0, mrr_cents * 0 AS __strata_new_1 \
+             FROM public.users WHERE email LIKE 'test%' LIMIT 5001"
+        );
+    }
+
+    #[test]
+    fn update_with_alias_and_from() {
+        let plan = write("UPDATE users u SET plan = o.plan FROM orders o WHERE o.user_id = u.id");
+        assert_eq!(
+            plan.preview_sql,
+            "SELECT u.*, o.plan AS __strata_new_0 FROM users u, orders o WHERE o.user_id = u.id LIMIT 5001"
+        );
+    }
+
+    #[test]
+    fn delete_becomes_a_preview_select() {
+        let plan = write(r#"DELETE FROM "Sales"."Order" WHERE id IN (1, 2)"#);
+        assert_eq!(plan.kind, WriteKind::Delete);
+        assert_eq!(plan.relation, r#""Sales"."Order""#);
+        assert_eq!(plan.preview_sql, r#"SELECT "Sales"."Order".* FROM "Sales"."Order" WHERE id IN (1, 2) LIMIT 5001"#);
+    }
+
+    #[test]
+    fn unsupported_updates_are_refused() {
+        assert!(refused("UPDATE users SET (a, b) = (1, 2)").contains("SET (a, b)"));
+        assert!(refused("UPDATE users SET tags[1] = 'x'").contains("array"));
+        assert!(refused("UPDATE users SET plan = DEFAULT").contains("DEFAULT"));
+        assert!(refused("UPDATE users SET plan = 'x' RETURNING id").contains("RETURNING"));
+    }
+
+    #[test]
+    fn apply_binds_values_as_text_parameters() {
+        let mut key = Column::new("id", "int8", ColumnKind::Number).primary_key();
+        key.sql_type = "bigint".into();
+        let mut plan = Column::new("plan", "plan_t", ColumnKind::Text).editable();
+        plan.sql_type = "public.plan_t".into();
+        let columns = vec![key, plan];
+        let stored = Row { values: vec![Some("7".into()), Some("pro".into())] };
+        let mut changes = ChangeSet::default();
+        changes.stage_row("7", [("plan".into(), None)], &stored, &columns);
+        changes.toggle_delete("9");
+        let statements = apply_statements(&TableRef::new("public", "user"), &columns, &changes).unwrap();
+        assert_eq!(
+            statements,
+            vec![
+                Statement {
+                    sql: r#"UPDATE public."user" SET plan = $1::text::public.plan_t WHERE id = $2::text::bigint"#.into(),
+                    params: vec![None, Some("7".into())],
+                    key: "7".into(),
+                },
+                Statement {
+                    sql: r#"DELETE FROM public."user" WHERE id = $1::text::bigint"#.into(),
+                    params: vec![Some("9".into())],
+                    key: "9".into(),
+                },
+            ]
+        );
+    }
+}
