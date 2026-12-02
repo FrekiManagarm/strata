@@ -313,6 +313,20 @@ impl Backend for MockBackend {
 
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
         sleep(Duration::from_millis(700));
+        if !config.engine.available() {
+            bail!("{} is not supported yet", config.engine.label());
+        }
+        if config.host.is_empty() || config.database.is_empty() {
+            bail!("host and database are required");
+        }
+        if config.port.parse::<u16>().is_err() {
+            bail!("invalid port \"{}\"", config.port);
+        }
+        if let Some(ssh) = &config.ssh {
+            if ssh.host.is_empty() || ssh.user.is_empty() || ssh.key_path.is_empty() {
+                bail!("the SSH tunnel needs a bastion host, a user and a private key");
+            }
+        }
         if config.password.is_empty() {
             bail!("FATAL: password authentication failed for user \"{}\"", config.user);
         }
@@ -326,9 +340,14 @@ impl Backend for MockBackend {
     fn save_connection(&self, config: &ConnectionConfig) -> Result<()> {
         let mut state = self.state();
         let env = config.environment;
+        let tag = if config.read_only {
+            format!("{} · read-only", env.tag())
+        } else {
+            env.tag().to_string()
+        };
         state.catalog.push(
             CatalogNode::new(format!("c:{}", config.name), config.name.clone(), NodeKind::Connection(env))
-                .meta(env.tag())
+                .meta(tag)
                 .children(vec![CatalogNode::new(
                     format!("d:{}:{}", config.name, config.database),
                     config.database.clone(),
