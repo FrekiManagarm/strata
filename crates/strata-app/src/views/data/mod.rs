@@ -13,6 +13,8 @@
 pub mod apply_dialog;
 mod grid;
 mod inspector;
+#[cfg(test)]
+mod grid_tests;
 
 use std::collections::BTreeMap;
 
@@ -27,7 +29,7 @@ use crate::backend;
 use strata_core::changeset::ChangeSet;
 use strata_core::query::{Filter, Sort, TableQuery};
 use strata_core::sql;
-use strata_core::table::{Column, Reference, Row, RowKey, TableData, TableRef};
+use strata_core::table::{Column, Reference, Row, RowKey, TableData, TableRef, paging_key};
 use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
@@ -38,6 +40,27 @@ pub enum DataEvent {
     Navigate(Route),
     /// Show the Apply confirmation for the current changeset.
     ConfirmApply,
+}
+
+/// Fetch the next page when fewer than this many loaded rows remain below
+/// the last visible one.
+const LOAD_AHEAD: usize = 100;
+
+/// The query for the page after `data` (which holds `loaded` rows so far),
+/// or `None` when it was the last one.
+fn next_query(query: &TableQuery, data: &TableData, loaded: usize) -> Option<TableQuery> {
+    if !data.has_more {
+        return None;
+    }
+    let key = paging_key(&data.columns);
+    let last = match key {
+        Some(k) => {
+            let i = data.columns.iter().position(|c| c.name == k.name)?;
+            data.rows.last().and_then(|r| r.values[i].clone())
+        }
+        None => None,
+    };
+    Some(query.next_page(key, loaded, last.as_deref()))
 }
 
 /// Feedback shown in the status bar after an action.
@@ -56,10 +79,17 @@ pub struct DataView {
     active_filters: Vec<String>,
     sort: Option<Sort>,
 
-    // ---- loaded page
+    // ---- loaded rows (pages appended as the grid scrolls)
     data: Option<TableData>,
     loading: bool,
     load_error: Option<String>,
+    /// The query for the next page, when there is one.
+    next_page: Option<TableQuery>,
+    loading_more: bool,
+    /// Bumped by every [`Self::reload`]: a page that comes back for an older
+    /// generation (another table, filter or sort) is dropped.
+    generation: u64,
+    grid_scroll: UniformListScrollHandle,
 
     // ---- selection and inspector
     selected: Option<RowKey>,
@@ -93,6 +123,10 @@ impl DataView {
             data: None,
             loading: false,
             load_error: None,
+            next_page: None,
+            loading_more: false,
+            generation: 0,
+            grid_scroll: UniformListScrollHandle::new(),
             selected: Some("100226".into()),
             inspector_open: true,
             references: None,
@@ -153,20 +187,28 @@ impl DataView {
         });
     }
 
-    /// Fetch the page for the current query.
+    /// Fetch the first page for the current query, from the top.
     fn reload(&mut self, cx: &mut Context<Self>) {
         self.loading = true;
+        self.loading_more = false;
+        self.next_page = None;
+        self.generation += 1;
+        let generation = self.generation;
+        self.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let (table, query) = (self.table.clone(), self.query());
-        backend::spawn(cx, move |b| b.fetch_table(&table, &query), |this, result, cx| {
+        backend::spawn(cx, move |b| (b.fetch_table(&table, &query), query), move |this, (result, query), cx| {
+            // A page for a table, filter or sort the user has since left.
+            if generation != this.generation {
+                return;
+            }
             match result {
-                // A page for a table the user has since left: ignore it.
-                Ok(data) if data.table != this.table => return,
                 Ok(data) => {
                     this.loading = false;
                     this.load_error = None;
                     if this.selected.is_none() {
                         this.selected = data.rows.first().map(|r| data.key_of(r));
                     }
+                    this.next_page = next_query(&query, &data, data.rows.len());
                     this.data = Some(data);
                     this.load_references(cx);
                 }
@@ -175,6 +217,40 @@ impl DataView {
                     this.data = None;
                     this.load_error = Some(format!("{e:#}"));
                 }
+            }
+            cx.notify();
+        });
+        cx.notify();
+    }
+
+    /// Fetch the next page when the grid shows row `visible_end` and few
+    /// loaded rows remain below it. One page at a time.
+    fn load_more_if_needed(&mut self, visible_end: usize, cx: &mut Context<Self>) {
+        let loaded = self.data.as_ref().map_or(0, |d| d.rows.len());
+        if self.loading || self.loading_more || visible_end + LOAD_AHEAD < loaded {
+            return;
+        }
+        let Some(query) = self.next_page.clone() else { return };
+        self.loading_more = true;
+        let (generation, table) = (self.generation, self.table.clone());
+        backend::spawn(cx, move |b| (b.fetch_table(&table, &query), query), move |this, (result, query), cx| {
+            if generation != this.generation {
+                return;
+            }
+            this.loading_more = false;
+            match (result, this.data.as_mut()) {
+                (Ok(page), Some(data)) => {
+                    data.rows.extend(page.rows);
+                    data.has_more = page.has_more;
+                    data.elapsed_ms = page.elapsed_ms;
+                    let loaded = data.rows.len();
+                    this.next_page = next_query(&query, data, loaded);
+                }
+                (Err(e), _) => {
+                    // Keep what is loaded; scrolling again retries.
+                    this.toast = Some(Toast::Error(format!("Next page failed: {e:#}")));
+                }
+                (Ok(_), None) => {}
             }
             cx.notify();
         });
@@ -400,7 +476,13 @@ impl DataView {
         let pending = self.changes.pending_count();
         let shown = self.data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
         let elapsed = self.data.as_ref().map(|d| d.elapsed_ms).unwrap_or(0);
-        let limit = self.query().limit;
+        let more = if self.loading_more {
+            "Loading more…"
+        } else if self.next_page.is_some() {
+            "Scroll for more"
+        } else {
+            "All rows loaded"
+        };
         div()
             .flex()
             .flex_none()
@@ -447,7 +529,7 @@ impl DataView {
                 Toast::Success(m) => text(m.clone(), 12., GREEN),
                 Toast::Error(m) => text(m.clone(), 12., RED_SOFT),
             }))
-            .child(div().ml_auto().child(format!("LIMIT {limit}")))
+            .child(div().ml_auto().child(more))
     }
 
     fn pending_sql(&self) -> Option<String> {

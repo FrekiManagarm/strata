@@ -87,163 +87,23 @@ impl DataView {
             }))
             .child(div().w(px(ACTIONS_W)).flex_none());
 
-        let rows = data.rows.iter().enumerate().map(|(i, stored)| {
-            let key = data.key_of(stored);
-            let is_selected = self.selected.as_deref() == Some(&key);
-            let deleted = self.changes.is_deleted(&key);
-            let mut row = stored.clone();
-            let edited = self.changes.apply_to(&key, &mut row, columns);
-
-            // Left accent: red for a pending delete, accent for an edit.
-            let mark = if deleted {
-                Some(RED)
-            } else if !edited.is_empty() {
-                Some(ACCENT2)
-            } else {
-                None
-            };
-            let group: SharedString = format!("row-{key}").into();
-
-            let cells = columns.iter().enumerate().map(|(ci, col)| {
-                let is_edited = edited.contains(&ci) && !deleted;
-                let (value, base_color, is_null) = match &row.values[ci] {
-                    None => ("NULL".to_string(), FAINT, true),
-                    Some(v) => {
-                        let color = if col.is_json() {
-                            MUTED
-                        } else if col.primary_key || col.unique {
-                            BRIGHT
-                        } else {
-                            CELL
-                        };
-                        (v.clone(), color, false)
-                    }
-                };
-                let color = if deleted {
-                    GONE
-                } else if is_edited {
-                    ACCENT_SOFT
-                } else {
-                    base_color
-                };
-                div()
-                    .w(px(column_width(col)))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .when(col.is_number(), |d| d.justify_end())
-                    .px(px(14.))
-                    .overflow_hidden()
-                    .border_b_1()
-                    .border_r_1()
-                    .border_color(c(ROWLINE))
-                    .when(is_edited, |d| d.bg(ca(0x5E6AD214)))
-                    .text_color(c(color))
-                    .child(
-                        div()
-                            .truncate()
-                            .when(is_null, |d| d.italic())
-                            .when(deleted, |d| d.line_through())
-                            .when(is_edited, |d| d.underline())
-                            .child(value),
-                    )
-            });
-
-            // Edit / delete (or restore) buttons, revealed on row hover.
-            let actions = {
-                let (k1, k2) = (key.clone(), key.clone());
-                let base = div()
-                    .w(px(ACTIONS_W))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .border_b_1()
-                    .border_color(c(ROWLINE))
-                    .opacity(0.)
-                    .group_hover(group.clone(), |s| s.opacity(1.));
-                if deleted {
-                    base.child(
-                        row_icon_btn(SharedString::from(format!("restore-{key}")), IconName::Undo2, false).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_delete(&k1, cx);
-                            }),
-                        ),
-                    )
-                } else {
-                    base.child(
-                        row_icon_btn(SharedString::from(format!("edit-{key}")), IconName::Pencil, false).on_click(
-                            cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                this.select(k1.clone(), cx);
-                                this.start_edit(window, cx);
-                            }),
-                        ),
-                    )
-                    .child(
-                        row_icon_btn(SharedString::from(format!("del-{key}")), IconName::Trash, true).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_delete(&k2, cx);
-                            }),
-                        ),
-                    )
-                }
-            };
-
-            let clicked = key.clone();
-            div()
-                .id(SharedString::from(format!("r-{key}")))
-                .group(group)
-                .flex()
-                .h(px(32.))
-                .bg(if is_selected { c(SEL) } else { ca(0) })
-                .cursor_pointer()
-                .when(!is_selected, |d| d.hover(|s| s.bg(c(ROWLINE))))
-                .font_family(mono())
-                .text_size(px(12.))
-                .child(
-                    div()
-                        .relative()
-                        .w(px(GUTTER_W))
-                        .flex_none()
-                        .h_full()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .px(px(10.))
-                        .bg(if is_selected { c(SEL) } else { c(BG) })
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(c(DIVIDER))
-                        .text_size(px(11.))
-                        .text_color(c(if is_selected { 0xB4BAF2 } else { FAINT }))
-                        .children(mark.map(|m| div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c(m))))
-                        .child((i + 1).to_string()),
-                )
-                .children(cells)
-                .child(actions)
-                .on_click(cx.listener(move |this, _, _, cx| this.select(clicked.clone(), cx)))
-        });
-
-        let empty = data.rows.is_empty();
+        let row_count = data.rows.len();
+        let empty = row_count == 0;
+        // Horizontal scroll on the outside, vertical inside the list: only
+        // the rows on screen are built, however many pages are loaded.
         div()
             .id("grid")
             .flex_1()
             .min_w_0()
             .h_full()
-            .overflow_scrollbar()
+            .overflow_x_scrollbar()
             .child(
                 div()
                     .w(px(total_w))
+                    .h_full()
                     .flex()
                     .flex_col()
                     .child(header)
-                    .children(rows)
                     .when(empty, |d| {
                         d.child(
                             div()
@@ -252,7 +112,174 @@ impl DataView {
                                 .text_color(c(MUTED))
                                 .child("No rows for this WHERE. Remove a filter to widen it."),
                         )
+                    })
+                    .when(!empty, |d| {
+                        d.child(
+                            div().id("grid-viewport").test_support().flex_1().min_h_0().vertical_scrollbar(&self.grid_scroll).child(
+                                uniform_list(
+                                    "grid-rows",
+                                    row_count,
+                                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                        this.load_more_if_needed(range.end, cx);
+                                        range.map(|i| this.render_row(i, cx)).collect::<Vec<_>>()
+                                    }),
+                                )
+                                .size_full()
+                                .track_scroll(&self.grid_scroll),
+                            ),
+                        )
                     }),
             )
+    }
+
+    /// Row `i` of the loaded rows, with its drafts overlaid.
+    // `use<>`: the row owns its data and borrows neither `self` nor `cx`
+    // (edition 2024 would otherwise assume it captures both).
+    fn render_row(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let data = self.data.as_ref().expect("row rendered without data");
+        let columns = &data.columns;
+        let stored = &data.rows[i];
+        let key = data.key_of(stored);
+        let is_selected = self.selected.as_deref() == Some(&key);
+        let deleted = self.changes.is_deleted(&key);
+        let mut row = stored.clone();
+        let edited = self.changes.apply_to(&key, &mut row, columns);
+
+        // Left accent: red for a pending delete, accent for an edit.
+        let mark = if deleted {
+            Some(RED)
+        } else if !edited.is_empty() {
+            Some(ACCENT2)
+        } else {
+            None
+        };
+        let group: SharedString = format!("row-{key}").into();
+
+        let cells = columns.iter().enumerate().map(|(ci, col)| {
+            let is_edited = edited.contains(&ci) && !deleted;
+            let (value, base_color, is_null) = match &row.values[ci] {
+                None => ("NULL".to_string(), FAINT, true),
+                Some(v) => {
+                    let color = if col.is_json() {
+                        MUTED
+                    } else if col.primary_key || col.unique {
+                        BRIGHT
+                    } else {
+                        CELL
+                    };
+                    (v.clone(), color, false)
+                }
+            };
+            let color = if deleted {
+                GONE
+            } else if is_edited {
+                ACCENT_SOFT
+            } else {
+                base_color
+            };
+            div()
+                .w(px(column_width(col)))
+                .flex_none()
+                .h_full()
+                .flex()
+                .items_center()
+                .when(col.is_number(), |d| d.justify_end())
+                .px(px(14.))
+                .overflow_hidden()
+                .border_b_1()
+                .border_r_1()
+                .border_color(c(ROWLINE))
+                .when(is_edited, |d| d.bg(ca(0x5E6AD214)))
+                .text_color(c(color))
+                .child(
+                    div()
+                        .truncate()
+                        .when(is_null, |d| d.italic())
+                        .when(deleted, |d| d.line_through())
+                        .when(is_edited, |d| d.underline())
+                        .child(value),
+                )
+        });
+
+        // Edit / delete (or restore) buttons, revealed on row hover.
+        let actions = {
+            let (k1, k2) = (key.clone(), key.clone());
+            let base = div()
+                .w(px(ACTIONS_W))
+                .flex_none()
+                .h_full()
+                .flex()
+                .items_center()
+                .gap(px(2.))
+                .px(px(8.))
+                .border_b_1()
+                .border_color(c(ROWLINE))
+                .opacity(0.)
+                .group_hover(group.clone(), |s| s.opacity(1.));
+            if deleted {
+                base.child(
+                    row_icon_btn(SharedString::from(format!("restore-{key}")), IconName::Undo2, false).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_delete(&k1, cx);
+                        }),
+                    ),
+                )
+            } else {
+                base.child(
+                    row_icon_btn(SharedString::from(format!("edit-{key}")), IconName::Pencil, false).on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.select(k1.clone(), cx);
+                            this.start_edit(window, cx);
+                        }),
+                    ),
+                )
+                .child(
+                    row_icon_btn(SharedString::from(format!("del-{key}")), IconName::Trash, true).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.toggle_delete(&k2, cx);
+                        }),
+                    ),
+                )
+            }
+        };
+
+        let clicked = key.clone();
+        div()
+            .id(SharedString::from(format!("r-{key}")))
+            .group(group)
+            .flex()
+            .h(px(32.))
+            .bg(if is_selected { c(SEL) } else { ca(0) })
+            .cursor_pointer()
+            .when(!is_selected, |d| d.hover(|s| s.bg(c(ROWLINE))))
+            .font_family(mono())
+            .text_size(px(12.))
+            .child(
+                div()
+                    .relative()
+                    .w(px(GUTTER_W))
+                    .flex_none()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .px(px(10.))
+                    .bg(if is_selected { c(SEL) } else { c(BG) })
+                    .border_b_1()
+                    .border_r_1()
+                    .border_color(c(DIVIDER))
+                    .text_size(px(11.))
+                    .text_color(c(if is_selected { 0xB4BAF2 } else { FAINT }))
+                    .children(mark.map(|m| div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c(m))))
+                    .child((i + 1).to_string()),
+            )
+            .children(cells)
+            .child(actions)
+            .on_click(cx.listener(move |this, _, _, cx| this.select(clicked.clone(), cx)))
+            // Visible to UI tests (`gpui_kit::test`); inert in normal builds.
+            .test_support()
     }
 }
