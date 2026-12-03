@@ -12,14 +12,14 @@ use strata_db::{ConnectParams, Db, Secret};
 
 use super::store::{SavedConnection, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
-use crate::domain::agent::{Access, AgentSession, Resolution};
-use crate::domain::catalog::{CatalogNode, NodeKind};
-use crate::domain::changeset::ChangeSet;
-use crate::domain::connection::{ConnectionConfig, ServerInfo};
-use crate::domain::console::QueryOutcome;
-use crate::domain::query::{Filter, TableQuery};
-use crate::domain::table::{Reference, TableData, TableRef};
-use crate::domain::vectors::{NeighborQuery, VectorSearch};
+use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::catalog::{CatalogNode, NodeKind};
+use strata_core::changeset::ChangeSet;
+use strata_core::connection::{ConnectionConfig, ServerInfo};
+use strata_core::console::QueryOutcome;
+use strata_core::query::{Filter, TableQuery};
+use strata_core::table::{Reference, TableData, TableRef};
+use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub struct PgBackend {
     db: Db,
@@ -217,7 +217,7 @@ impl Backend for PgBackend {
         // Reading the rows a write would touch is harmless, but a read-only
         // connection doesn't even get a draft.
         if saved.read_only() && matches!(outcome, QueryOutcome::Intercepted { .. }) {
-            outcome = QueryOutcome::Failed(crate::domain::console::QueryError {
+            outcome = QueryOutcome::Failed(strata_core::console::QueryError {
                 message: format!(
                     "“{}” is a read-only {} connection: writes can't even become drafts. Nothing was run.",
                     saved.name,

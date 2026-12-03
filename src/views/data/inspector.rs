@@ -10,8 +10,8 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::DataView;
-use crate::domain::json;
-use crate::domain::table::{Column, ColumnKind, Row, RowKey, Value};
+use strata_core::json;
+use strata_core::table::{Column, ColumnKind, Row, RowKey, Value};
 use crate::ui::*;
 
 // ---------------------------------------------------------------- editor

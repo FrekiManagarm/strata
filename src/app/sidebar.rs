@@ -18,8 +18,8 @@ use gpui_kit::*;
 
 use super::Route;
 use crate::backend;
-use crate::domain::catalog::{CatalogNode, NodeKind};
-use crate::domain::table::TableRef;
+use strata_core::catalog::{CatalogNode, NodeKind};
+use strata_core::table::TableRef;
 use crate::ui::*;
 
 /// What the user asked for from the sidebar.
@@ -264,7 +264,7 @@ impl Sidebar {
                 DIM,
             ),
             NodeKind::Column { badge } => {
-                let color = if *badge == Some(crate::domain::catalog::Badge::PrimaryKey) { YELLOW } else { ACCENT2 };
+                let color = if *badge == Some(strata_core::catalog::Badge::PrimaryKey) { YELLOW } else { ACCENT2 };
                 (
                     div()
                         .w(px(13.))

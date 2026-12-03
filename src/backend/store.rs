@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use crate::domain::connection::{ConnectionColor, ConnectionConfig, Environment};
+use strata_core::connection::{ConnectionColor, ConnectionConfig, Environment};
 
 /// Keychain service under which passwords are stored, one entry per
 /// connection name.

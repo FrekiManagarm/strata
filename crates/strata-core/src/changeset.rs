@@ -18,6 +18,48 @@ pub struct ChangeSet {
     deletes: Vec<RowKey>,
 }
 
+/// Rows a console write would touch, turned into a draft instead of run.
+/// The UI stages them into the table's [`ChangeSet`] for review.
+#[derive(Clone, Debug)]
+pub struct DraftProposal {
+    pub table: TableRef,
+    pub columns: Vec<Column>,
+    pub rows: Vec<DraftRow>,
+}
+
+impl DraftProposal {
+    /// Add these rows to `changes`: deletes are marked (never un-marked),
+    /// updates are staged like inspector edits. Rows are identified by the
+    /// first primary-key column; without one, nothing is staged.
+    pub fn stage_into(&self, changes: &mut ChangeSet) {
+        let Some(key) = self.columns.iter().position(|c| c.primary_key) else {
+            return;
+        };
+        for row in &self.rows {
+            let id = row.stored.values[key].clone().unwrap_or_default();
+            match &row.action {
+                DraftAction::Delete if !changes.is_deleted(&id) => changes.toggle_delete(&id),
+                DraftAction::Delete => {}
+                DraftAction::Update(cells) => changes.stage_row(&id, cells.iter().cloned(), &row.stored, &self.columns),
+            }
+        }
+    }
+}
+
+/// One row of a [`DraftProposal`]: its stored values and what to do with it.
+#[derive(Clone, Debug)]
+pub struct DraftRow {
+    pub stored: Row,
+    pub action: DraftAction,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum DraftAction {
+    Delete,
+    /// `(column, new value)` pairs, as the statement's `SET` computed them.
+    Update(Vec<(String, Value)>),
+}
+
 /// One pending statement, as listed in the Apply dialog.
 #[derive(Clone, Debug, PartialEq)]
 pub enum RowChange {
@@ -169,7 +211,7 @@ impl ChangeSet {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::domain::table::ColumnKind;
+    use crate::table::ColumnKind;
 
     fn columns() -> Vec<Column> {
         vec![
@@ -237,5 +279,23 @@ mod tests {
                 "DELETE FROM public.users WHERE id = 9;",
             ]
         );
+    }
+
+    #[test]
+    fn proposal_stages_updates_and_deletes() {
+        let row = |id: &str, plan: &str| Row { values: vec![Some(id.into()), Some(plan.into()), Some("0".into())] };
+        let proposal = DraftProposal {
+            table: TableRef::new("public", "accounts"),
+            columns: columns(),
+            rows: vec![
+                DraftRow { stored: row("1", "pro"), action: DraftAction::Update(vec![("plan".into(), Some("free".into()))]) },
+                DraftRow { stored: row("2", "pro"), action: DraftAction::Delete },
+            ],
+        };
+        let mut changes = ChangeSet::default();
+        changes.toggle_delete("2");
+        proposal.stage_into(&mut changes);
+        assert_eq!(changes.update_count(), 1);
+        assert!(changes.is_deleted("2"), "an already deleted row stays deleted");
     }
 }

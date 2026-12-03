@@ -6,4 +6,3 @@ version.workspace = true
 
 [dependencies]
 serde_json.workspace = true
-url.workspace = true
