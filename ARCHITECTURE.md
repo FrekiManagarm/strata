@@ -59,6 +59,27 @@ applied or rejected from the agent review screen.
 `⌘K` and `Esc` on overlays itself and forwards the rest to the active screen
 through the `views::CommandTarget` trait.
 
+## Data grid
+
+- **Pages.** `TableQuery` fetches 500 rows at a time (`page_sql` asks for 501
+  to know if more follow). With no sort, or a sort on a single-column primary
+  key, the next page starts after the last key (`WHERE id > '500'::bigint`);
+  any other sort uses `OFFSET` with the key as a tie-breaker.
+- **Virtualized.** `views/data/grid.rs` renders rows through `uniform_list`:
+  only visible rows are built. When fewer than 100 loaded rows remain below
+  the view, `DataView::load_more_if_needed` fetches the next page. A
+  generation counter drops pages that belong to an older table, filter or
+  sort.
+- **Filters.** Chips plus a free-form `WHERE` field (Enter applies, empty
+  clears). Each condition is checked by `strata_drafts::check_condition`
+  (a plain expression: no `UNION`, extra clauses, second statement or
+  data-modifying CTE) and the whole query by `analyze`, then runs in a
+  `READ ONLY` transaction. The statement shown above the grid is
+  `TableQuery::to_sql`.
+- **UI tests.** `views/data/grid_tests.rs` drives the real grid in a headless
+  window (`gpui-kit` `test-support`): wheel scrolling, page loading, stale
+  pages under randomized task order, the WHERE field.
+
 ## Backends
 
 `main.rs` installs `backend::PgBackend` by default, or `MockBackend` with

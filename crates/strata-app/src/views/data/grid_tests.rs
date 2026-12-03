@@ -44,7 +44,18 @@ impl Backend for BigTable {
             Page::After(last) => last.parse::<usize>()?,
             Page::Offset(n) => *n,
         };
-        let mut rows: Vec<Row> = (start + 1..=TOTAL)
+        // Understands one kind of condition, `id > N`; refuses anything
+        // with a `;` like strata-db refuses a second statement.
+        let mut min = 0;
+        for f in &query.filters {
+            if f.sql.contains(';') {
+                bail!("The filters don't form a valid read query. Nothing was run.");
+            }
+            if let Some(n) = f.sql.strip_prefix("id > ") {
+                min = n.trim().parse()?;
+            }
+        }
+        let mut rows: Vec<Row> = (start.max(min) + 1..=TOTAL)
             .take(query.limit + 1)
             .map(|i| Row { values: vec![Some(i.to_string()), Some(format!("row {i}"))] })
             .collect();
@@ -109,7 +120,8 @@ fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>
         .expect("open test window")
     });
     let handle: gpui_kit::AnyWindowHandle = window.into();
-    view.update(cx, |v, cx| v.open_table(TableRef::new("public", "big"), cx));
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", "big"), window, cx)))
+        .unwrap();
     cx.run_until_parked();
     (handle, view)
 }
@@ -197,4 +209,55 @@ fn a_page_for_an_old_query_is_dropped(cx: &mut TestAppContext) {
         assert_eq!(last.as_deref(), Some("500"), "no stale rows appended");
         assert!(!v.loading_more);
     });
+}
+
+#[gpui_kit::test]
+fn typed_where_filters_the_grid_and_errors_show(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let type_where = |text: &str, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("where", cx);
+            window.press("cmd-a", cx);
+            window.press("backspace", cx);
+            if !text.is_empty() {
+                window.input(text, cx);
+            }
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    type_where("id > 1190", cx);
+    assert_eq!(loaded(&view, cx), 10);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.custom_where, "id > 1190");
+        // The statement shown above the grid carries the condition.
+        assert!(v.query().to_sql(&v.table).contains("WHERE (id > 1190)"), "{}", v.query().to_sql(&v.table));
+        assert!(v.next_page.is_none());
+    });
+
+    // Refused by the backend: the error replaces the grid, nothing loaded.
+    type_where("1; DROP TABLE users", cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.data.is_none());
+        assert!(v.load_error.as_deref().unwrap_or_default().contains("Nothing was run"));
+    });
+
+    // Clearing the field brings every row back.
+    type_where("", cx);
+    assert_eq!(loaded(&view, cx), 500);
+    view.read_with(cx, |v, _| assert!(v.load_error.is_none() && v.custom_where.is_empty()));
+
+    // Another table starts without the condition.
+    type_where("id > 1000", cx);
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", "other"), window, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.custom_where.is_empty());
+        assert_eq!(v.where_input.read(cx).value().as_ref(), "");
+    });
+    assert_eq!(loaded(&view, cx), 500);
 }
