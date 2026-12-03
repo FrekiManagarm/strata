@@ -1,8 +1,13 @@
 //! Saved connections: settings in a TOML file, passwords in the system
 //! keychain. The file never contains a secret.
 //!
+//! The connection form fills the basic fields. `password_command`,
+//! `password_ttl_secs`, `project` and `statement_timeout_secs` are set by
+//! hand in the file for now, and saving from the form keeps them.
+//!
 //! File: `~/Library/Application Support/dev.strata.Strata/connections.toml`
-//! on macOS (the platform's config directory elsewhere).
+//! on macOS (the platform's config directory elsewhere, or
+//! `$STRATA_CONFIG_DIR/connections.toml` when that variable is set).
 
 use std::fs;
 use std::path::PathBuf;
@@ -10,7 +15,7 @@ use std::path::PathBuf;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use strata_core::connection::{ConnectionColor, ConnectionConfig, Environment};
+use strata_core::connection::{ConnectionConfig, Environment};
 
 /// Keychain service under which passwords are stored, one entry per
 /// connection name.
@@ -36,9 +41,6 @@ pub struct SavedConnection {
     /// How long the command's password is reused; 0 runs it at every login.
     #[serde(default)]
     pub password_ttl_secs: u64,
-    /// Icon tint in the explorer (`gray`, `red`, … see [`ConnectionColor`]).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub color: Option<String>,
     /// Explorer group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
@@ -55,10 +57,6 @@ impl SavedConnection {
         }
     }
 
-    pub fn color(&self) -> Option<ConnectionColor> {
-        self.color.as_deref().and_then(ConnectionColor::from_tag)
-    }
-
     /// Prod is always read-only, whatever the file says.
     pub fn read_only(&self) -> bool {
         self.read_only || self.environment().forces_read_only()
@@ -70,16 +68,6 @@ impl SavedConnection {
             bail!("Give the connection a name.");
         }
         let port = if config.port.trim().is_empty() { "5432" } else { config.port.trim() };
-        let seconds = |label: &str, raw: &str| -> Result<Option<u64>> {
-            let raw = raw.trim().trim_end_matches('s').trim();
-            if raw.is_empty() {
-                return Ok(None);
-            }
-            raw.parse()
-                .map(Some)
-                .map_err(|_| anyhow!("{label} must be a number of seconds, got “{raw}”."))
-        };
-        let non_empty = |s: &str| Some(s.trim().to_string()).filter(|s| !s.is_empty());
         Ok(Self {
             name: name.to_string(),
             host: config.host.trim().to_string(),
@@ -88,11 +76,10 @@ impl SavedConnection {
             user: config.user.trim().to_string(),
             environment: Some(config.environment.tag().to_string()),
             read_only: config.read_only || config.environment.forces_read_only(),
-            password_command: non_empty(&config.password_command),
-            password_ttl_secs: seconds("Expires after", &config.password_ttl)?.unwrap_or(0),
-            color: config.color.map(|c| c.tag().to_string()),
-            project: non_empty(&config.project),
-            statement_timeout_secs: seconds("Statement timeout", &config.statement_timeout)?.filter(|s| *s > 0),
+            password_command: None,
+            password_ttl_secs: 0,
+            project: None,
+            statement_timeout_secs: None,
         })
     }
 }
@@ -108,12 +95,18 @@ pub struct Store {
 }
 
 impl Store {
-    /// The store in the user's config directory.
+    /// The store in the user's config directory, or in `STRATA_CONFIG_DIR`
+    /// when set (development and tests, to keep the real file untouched).
     pub fn open() -> Result<Self> {
-        let dirs = directories::ProjectDirs::from("dev", "strata", "Strata")
-            .ok_or_else(|| anyhow!("no home directory to keep connections in"))?;
+        let dir = match std::env::var_os("STRATA_CONFIG_DIR") {
+            Some(dir) => PathBuf::from(dir),
+            None => directories::ProjectDirs::from("dev", "strata", "Strata")
+                .ok_or_else(|| anyhow!("no home directory to keep connections in"))?
+                .config_dir()
+                .to_path_buf(),
+        };
         Ok(Self {
-            path: dirs.config_dir().join("connections.toml"),
+            path: dir.join("connections.toml"),
         })
     }
 
@@ -127,9 +120,13 @@ impl Store {
     }
 
     /// Add or replace (by name) a connection, and store its password in the
-    /// keychain when one is given.
-    pub fn save(&self, connection: SavedConnection, password: &str) -> Result<()> {
+    /// keychain when one is given. Settings the form doesn't show are kept
+    /// from the previous version of the connection.
+    pub fn save(&self, mut connection: SavedConnection, password: &str) -> Result<()> {
         let mut connections = self.list()?;
+        if let Some(old) = connections.iter().find(|c| c.name == connection.name) {
+            keep_file_only_settings(&mut connection, old);
+        }
         connections.retain(|c| c.name != connection.name);
         if !password.is_empty() {
             keychain_entry(&connection.name)?
@@ -156,6 +153,16 @@ impl Store {
             Err(e) => Err(e).context("reading the password from the keychain"),
         }
     }
+}
+
+/// Copy into `new` the settings only the file can set.
+fn keep_file_only_settings(new: &mut SavedConnection, old: &SavedConnection) {
+    new.password_command = new.password_command.take().or_else(|| old.password_command.clone());
+    if new.password_ttl_secs == 0 {
+        new.password_ttl_secs = old.password_ttl_secs;
+    }
+    new.project = new.project.take().or_else(|| old.project.clone());
+    new.statement_timeout_secs = new.statement_timeout_secs.or(old.statement_timeout_secs);
 }
 
 fn keychain_entry(name: &str) -> Result<keyring::Entry> {
@@ -193,6 +200,31 @@ mod tests {
         // Files written before these options existed still load.
         assert_eq!(dev.password_command, None);
         assert_eq!(dev.statement_timeout_secs, None);
-        assert_eq!(dev.color(), None);
+    }
+
+    #[test]
+    fn saving_from_the_form_keeps_file_only_settings() {
+        let old: SavedConnection = toml::from_str::<File>(
+            r#"
+            [[connection]]
+            name = "prod"
+            host = "db"
+            port = 5432
+            database = "app"
+            user = "me"
+            password_command = "op read op://db/pw"
+            project = "Acme"
+            statement_timeout_secs = 30
+        "#,
+        )
+        .unwrap()
+        .connections
+        .remove(0);
+        let mut new = SavedConnection { host: "db2".into(), password_command: None, project: None, statement_timeout_secs: None, ..old.clone() };
+        keep_file_only_settings(&mut new, &old);
+        assert_eq!(new.host, "db2");
+        assert_eq!(new.password_command.as_deref(), Some("op read op://db/pw"));
+        assert_eq!(new.project.as_deref(), Some("Acme"));
+        assert_eq!(new.statement_timeout_secs, Some(30));
     }
 }

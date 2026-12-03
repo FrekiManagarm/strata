@@ -47,14 +47,14 @@ impl Default for TableQuery {
 impl TableQuery {
     /// The statement shown above the grid (and run by a SQL backend).
     pub fn to_sql(&self, table: &TableRef) -> String {
-        let mut sql = format!("SELECT * FROM {table}");
+        let mut sql = format!("SELECT * FROM {}", table.sql());
         if !self.filters.is_empty() {
             let conds: Vec<&str> = self.filters.iter().map(|f| f.sql.as_str()).collect();
             sql.push_str(&format!(" WHERE {}", conds.join(" AND ")));
         }
         if let Some(sort) = &self.sort {
             let dir = if sort.descending { "DESC" } else { "ASC" };
-            sql.push_str(&format!(" ORDER BY {} {dir}", sort.column));
+            sql.push_str(&format!(" ORDER BY {} {dir}", super::sql::ident(&sort.column)));
         }
         sql.push_str(&format!(" LIMIT {};", self.limit));
         sql
@@ -79,5 +79,9 @@ mod tests {
             q.to_sql(&table),
             "SELECT * FROM public.users WHERE x = 1 AND y IS NULL ORDER BY created_at DESC LIMIT 100;"
         );
+        let odd = TableRef::new("public", "Order Items");
+        q.filters.clear();
+        q.sort = Some(Sort { column: "user".into(), descending: false });
+        assert_eq!(q.to_sql(&odd), r#"SELECT * FROM public."Order Items" ORDER BY "user" ASC LIMIT 100;"#);
     }
 }

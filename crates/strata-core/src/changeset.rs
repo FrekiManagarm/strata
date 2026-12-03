@@ -185,18 +185,19 @@ impl ChangeSet {
                         .iter()
                         .map(|(name, v)| {
                             let col = columns.iter().find(|c| &c.name == name).unwrap();
-                            format!("{name} = {}", sql::literal(col, v))
+                            format!("{} = {}", sql::ident(name), sql::literal(col, v))
                         })
                         .collect();
                     format!(
-                        "UPDATE {table} SET {} WHERE {} = {};",
+                        "UPDATE {} SET {} WHERE {} = {};",
+                        table.sql(),
                         set.join(", "),
-                        key_column.name,
+                        sql::ident(&key_column.name),
                         key_lit(&key)
                     )
                 }
                 RowChange::Delete { key } => {
-                    format!("DELETE FROM {table} WHERE {} = {};", key_column.name, key_lit(&key))
+                    format!("DELETE FROM {} WHERE {} = {};", table.sql(), sql::ident(&key_column.name), key_lit(&key))
                 }
             })
             .collect()
