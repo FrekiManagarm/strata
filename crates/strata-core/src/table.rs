@@ -139,6 +139,18 @@ pub struct TableData {
     pub stats: TableStats,
     /// Time the query took on the server, in milliseconds.
     pub elapsed_ms: u64,
+    /// Whether another page follows this one.
+    pub has_more: bool,
+}
+
+/// The column pages are keyed on: the primary key when it is a single
+/// column. Composite keys (and tables without one) page with `OFFSET`.
+pub fn paging_key(columns: &[Column]) -> Option<&Column> {
+    let mut keys = columns.iter().filter(|c| c.primary_key);
+    match (keys.next(), keys.next()) {
+        (Some(k), None) => Some(k),
+        _ => None,
+    }
 }
 
 impl TableData {

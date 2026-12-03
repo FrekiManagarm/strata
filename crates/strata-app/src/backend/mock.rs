@@ -18,9 +18,9 @@ use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
-use strata_core::query::{Filter, TableQuery};
+use strata_core::query::{Filter, Page, TableQuery};
 use strata_core::sql::{self, StatementKind};
-use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
+use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, paging_key};
 use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
 
 /// Mutable state behind the mock, as a server would hold it.
@@ -131,8 +131,19 @@ impl Backend for MockBackend {
                 }
             });
         }
+        let start = match &query.page {
+            Page::First => 0,
+            Page::Offset(n) => *n,
+            Page::After(last) => {
+                let k = paging_key(&columns).map(|k| columns.iter().position(|c| c.name == k.name).unwrap_or(0)).unwrap_or(0);
+                rows.iter().position(|r| r.values[k].as_deref() == Some(last.as_str())).map_or(rows.len(), |i| i + 1)
+            }
+        };
+        let mut rows: Vec<Row> = rows.into_iter().skip(start).collect();
+        let has_more = rows.len() > query.limit;
         rows.truncate(query.limit);
         Ok(TableData {
+            has_more,
             table: table.clone(),
             columns,
             rows,
