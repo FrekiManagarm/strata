@@ -165,6 +165,8 @@ impl Workspace {
         match event {
             SidebarEvent::Navigate(route) => self.navigate(*route, cx),
             SidebarEvent::OpenTable { table, vector } => {
+                let connection = table.connection.clone();
+                self.console.update(cx, |v, _| v.set_connection(connection));
                 if *vector {
                     self.vectors.update(cx, |v, cx| v.open_table(table.clone(), cx));
                     self.navigate(Route::Vectors, cx);
