@@ -14,6 +14,47 @@ pub fn quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "''"))
 }
 
+/// An identifier as Postgres's `quote_ident` writes it: bare when it is
+/// lowercase, simple and not a keyword (`users`), double-quoted otherwise
+/// with inner quotes doubled (`"user"`, `"Order Items"`, `"a""b"`).
+pub fn ident(name: &str) -> String {
+    let simple = name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$');
+    if simple && !QUOTED_KEYWORDS.contains(&name) {
+        name.to_string()
+    } else {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    }
+}
+
+/// Keywords `quote_ident` quotes: every Postgres keyword that is not
+/// "unreserved" (reserved, type/function name, column name categories).
+const QUOTED_KEYWORDS: &[&str] = &[
+    // reserved
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "both", "case",
+    "cast", "check", "collate", "column", "constraint", "create", "current_catalog", "current_date",
+    "current_role", "current_time", "current_timestamp", "current_user", "default", "deferrable",
+    "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for", "foreign", "from",
+    "grant", "group", "having", "in", "initially", "intersect", "into", "lateral", "leading", "limit",
+    "localtime", "localtimestamp", "not", "null", "offset", "on", "only", "or", "order", "placing",
+    "primary", "references", "returning", "select", "session_user", "some", "symmetric",
+    "system_user", "table", "then", "to", "trailing", "true", "union", "unique", "user", "using",
+    "variadic", "when", "where", "window", "with",
+    // type or function name
+    "authorization", "binary", "collation", "concurrently", "cross", "current_schema", "freeze",
+    "full", "ilike", "inner", "is", "isnull", "join", "left", "like", "natural", "notnull", "outer",
+    "overlaps", "right", "similar", "tablesample", "verbose",
+    // column name
+    "between", "bigint", "bit", "boolean", "char", "character", "coalesce", "dec", "decimal",
+    "exists", "extract", "float", "greatest", "grouping", "inout", "int", "integer", "interval",
+    "json", "json_array", "json_arrayagg", "json_exists", "json_object", "json_objectagg",
+    "json_query", "json_scalar", "json_serialize", "json_table", "json_value", "least",
+    "merge_action", "national", "nchar", "none", "normalize", "nullif", "numeric", "out", "overlay",
+    "position", "precision", "real", "row", "setof", "smallint", "substring", "time", "timestamp",
+    "treat", "trim", "values", "varchar", "xmlattributes", "xmlconcat", "xmlelement", "xmlexists",
+    "xmlforest", "xmlnamespaces", "xmlparse", "xmlpi", "xmlroot", "xmlserialize", "xmltable",
+];
+
 /// The SQL literal for `value` in `column`.
 ///
 /// Used only to *display* the statements a changeset will run; the real
@@ -80,5 +121,17 @@ mod tests {
         assert_eq!(classify("UPDATE users SET a = 1"), StatementKind::Write);
         assert_eq!(classify("delete from users"), StatementKind::Write);
         assert_eq!(classify("WITH x AS (SELECT 1) SELECT * FROM x"), StatementKind::Read);
+    }
+
+    #[test]
+    fn ident_quotes_only_when_needed() {
+        assert_eq!(ident("users"), "users");
+        assert_eq!(ident("mrr_cents"), "mrr_cents");
+        assert_eq!(ident("user"), "\"user\"");
+        assert_eq!(ident("Order Items"), "\"Order Items\"");
+        assert_eq!(ident("Users"), "\"Users\"");
+        assert_eq!(ident("1st"), "\"1st\"");
+        assert_eq!(ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(ident(""), "\"\"");
     }
 }

@@ -21,14 +21,14 @@ use std::sync::Arc;
 use anyhow::Result;
 use gpui_kit::{App, AppContext, Context, Global};
 
-use crate::domain::agent::{Access, AgentSession, Resolution};
-use crate::domain::catalog::CatalogNode;
-use crate::domain::changeset::ChangeSet;
-use crate::domain::connection::{ConnectionConfig, Environment, ServerInfo};
-use crate::domain::console::QueryOutcome;
-use crate::domain::query::{Filter, TableQuery};
-use crate::domain::table::{Reference, RowKey, TableData, TableRef};
-use crate::domain::vectors::{NeighborQuery, VectorSearch};
+use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::catalog::CatalogNode;
+use strata_core::changeset::ChangeSet;
+use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
+use strata_core::console::QueryOutcome;
+use strata_core::query::{Filter, TableQuery};
+use strata_core::table::{Reference, RowKey, TableData, TableRef};
+use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub use mock::MockBackend;
 

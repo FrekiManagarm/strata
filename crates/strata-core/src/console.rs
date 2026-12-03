@@ -1,5 +1,6 @@
 //! Results of statements run from the SQL console.
 
+use super::changeset::DraftProposal;
 use super::table::{Column, Row, TableRef};
 
 /// What happened when a statement ran.
@@ -9,7 +10,7 @@ pub enum QueryOutcome {
     Rows(ResultSet),
     /// A write was intercepted: nothing ran, the affected rows were added to
     /// the table's draft for the user to review and apply.
-    Intercepted { table: TableRef, affected: u64 },
+    Intercepted { table: TableRef, affected: u64, draft: DraftProposal },
     /// The server rejected the statement.
     Failed(QueryError),
 }
@@ -60,7 +61,7 @@ impl QueryOutcome {
     pub fn messages(&self) -> String {
         match self {
             QueryOutcome::Rows(_) => format!("Query ran read-only.\n{}.", self.summary()),
-            QueryOutcome::Intercepted { table, affected } => format!(
+            QueryOutcome::Intercepted { table, affected, .. } => format!(
                 "NOTICE: write query intercepted, no data changed.\n{affected} affected rows added to the {table} draft."
             ),
             QueryOutcome::Failed(e) => format!("ERROR:  {}\n{}", e.message, e.context),

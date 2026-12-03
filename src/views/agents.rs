@@ -12,8 +12,8 @@ use gpui_kit::*;
 
 use crate::app::keymap::Command;
 use crate::backend::{self, AgentAccessEntry};
-use crate::domain::agent::{Access, AgentSession, Cell, ChangeKind, ProposedChange, Resolution, SessionStatus};
-use crate::domain::sql;
+use strata_core::agent::{Access, AgentSession, Cell, ChangeKind, ProposedChange, Resolution, SessionStatus};
+use strata_core::sql;
 use crate::ui::*;
 use crate::views::CommandTarget;
 

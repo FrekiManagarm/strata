@@ -2,7 +2,7 @@
 //!
 //! Layers, from the inside out (see `ARCHITECTURE.md`):
 //!
-//! - [`domain`]: plain Rust model and rules (tables, drafts, SQL, agents…)
+//! - [`strata_core`] (crate): plain Rust model and rules (tables, drafts, SQL, agents…)
 //! - [`backend`]: the `Backend` trait the UI calls, and its mock implementation
 //! - [`ui`]: design tokens and shared components
 //! - [`views`]: one GPUI entity per screen
@@ -10,7 +10,6 @@
 
 mod app;
 mod backend;
-mod domain;
 mod ui;
 mod views;
 

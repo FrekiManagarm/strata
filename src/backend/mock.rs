@@ -13,15 +13,15 @@ use anyhow::{Result, anyhow, bail};
 
 use super::fixtures::{self, UserFixture};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry};
-use crate::domain::agent::{Access, AgentSession, Resolution, SessionStatus};
-use crate::domain::catalog::{CatalogNode, NodeKind};
-use crate::domain::changeset::{ChangeSet, RowChange};
-use crate::domain::connection::{ConnectionConfig, Environment, ServerInfo};
-use crate::domain::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
-use crate::domain::query::{Filter, TableQuery};
-use crate::domain::sql::{self, StatementKind};
-use crate::domain::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
-use crate::domain::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
+use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
+use strata_core::catalog::{CatalogNode, NodeKind};
+use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
+use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
+use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
+use strata_core::query::{Filter, TableQuery};
+use strata_core::sql::{self, StatementKind};
+use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
+use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
 
 /// Mutable state behind the mock, as a server would hold it.
 struct State {
@@ -219,8 +219,10 @@ impl Backend for MockBackend {
         sleep(Duration::from_millis(550));
         let upper = statement.trim().to_uppercase();
         if sql::classify(statement) == StatementKind::Write {
+            let table = fixtures::users_table();
             return Ok(QueryOutcome::Intercepted {
-                table: fixtures::users_table(),
+                draft: DraftProposal { table: table.clone(), columns: vec![], rows: vec![] },
+                table,
                 affected: 4,
             });
         }

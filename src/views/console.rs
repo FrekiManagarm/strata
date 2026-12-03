@@ -14,8 +14,8 @@ use gpui_kit::*;
 use crate::app::Route;
 use crate::app::keymap::Command;
 use crate::backend::{self, HistoryEntry, HistoryStatus};
-use crate::domain::console::{QueryError, QueryOutcome, ResultSet};
-use crate::domain::table::{Column, ColumnKind};
+use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::table::{Column, ColumnKind};
 use crate::ui::*;
 use crate::views::CommandTarget;
 
@@ -354,7 +354,7 @@ impl ConsoleView {
             (Tab::Result, QueryOutcome::Rows(rs)) => results.child(self.render_rows(rs)),
             (Tab::Plan, QueryOutcome::Rows(rs)) => results.child(self.render_plan(rs)),
             (_, QueryOutcome::Failed(e)) => results.child(self.render_error(e, cx)),
-            (_, QueryOutcome::Intercepted { table, affected }) => {
+            (_, QueryOutcome::Intercepted { table, affected, .. }) => {
                 results.child(self.render_intercepted(table.to_string(), *affected, cx))
             }
         };
