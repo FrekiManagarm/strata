@@ -261,3 +261,97 @@ fn typed_where_filters_the_grid_and_errors_show(cx: &mut TestAppContext) {
     });
     assert_eq!(loaded(&view, cx), 500);
 }
+
+#[gpui_kit::test]
+fn clicking_a_header_sorts_from_the_first_page(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let click = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let sort = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.sort.clone().map(|s| (s.column, s.descending)));
+
+    click("th-name", cx);
+    assert_eq!(sort(cx), Some(("name".into(), false)));
+    assert_eq!(loaded(&view, cx), 500);
+    // Sorted on a non-key column: pages continue by OFFSET.
+    assert_eq!(view.read_with(cx, |v, _| v.next_page.clone().map(|q| q.page)), Some(Page::Offset(500)));
+
+    click("th-name", cx);
+    assert_eq!(sort(cx), Some(("name".into(), true)));
+
+    // Back on the key: keyset again.
+    click("th-id", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.next_page.clone().map(|q| q.page)), Some(Page::After("500".into())));
+}
+
+#[gpui_kit::test]
+fn delete_restore_and_apply_from_the_grid(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (handle, view) = open(cx);
+    let confirm_asked = Rc::new(Cell::new(false));
+    let flag = confirm_asked.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::DataEvent, _| {
+            if matches!(event, super::DataEvent::ConfirmApply) {
+                flag.set(true);
+            }
+        })
+        .detach()
+    });
+    let act = |f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App), cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let pending = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.changes.pending_count());
+
+    // ⌘S with nothing pending: no confirmation.
+    let apply = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            crate::views::CommandTarget::handle_command(v, crate::app::keymap::Command::Apply, window, cx);
+        })
+    };
+    act(&apply, cx);
+    assert!(!confirm_asked.get());
+
+    act(&|w, cx| {
+        w.hover("r-3", cx);
+        w.click("del-3", cx);
+    }, cx);
+    assert!(view.read_with(cx, |v, _| v.changes.is_deleted("3")));
+    assert_eq!(pending(cx), 1);
+
+    act(&|w, cx| {
+        w.hover("r-3", cx);
+        w.click("restore-3", cx);
+    }, cx);
+    assert_eq!(pending(cx), 0, "restored");
+
+    act(&|w, cx| {
+        w.hover("r-4", cx);
+        w.click("del-4", cx);
+        w.hover("r-5", cx);
+        w.click("del-5", cx);
+    }, cx);
+    assert_eq!(pending(cx), 2);
+    // Drafts never reach the backend on their own.
+    assert!(view.read_with(cx, |v, _| v.data.as_ref().unwrap().rows.len() == 500));
+
+    act(&apply, cx);
+    assert!(confirm_asked.get(), "⌘S asks for confirmation; nothing is applied before that");
+
+    // Loading the next page keeps the drafts.
+    scroll_down(handle, 450., cx);
+    assert_eq!((loaded(&view, cx), pending(cx)), (1000, 2));
+}

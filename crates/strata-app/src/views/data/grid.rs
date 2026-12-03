@@ -84,6 +84,7 @@ impl DataView {
                     )
                     .children(sorted.map(|s| if s.descending { "↓" } else { "↑" }))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(&clicked, cx)))
+                    .test_support()
             }))
             .child(div().w(px(ACTIONS_W)).flex_none());
 
@@ -223,7 +224,8 @@ impl DataView {
                             cx.stop_propagation();
                             this.toggle_delete(&k1, cx);
                         }),
-                    ),
+                    )
+                    .test_support(),
                 )
             } else {
                 base.child(
@@ -233,7 +235,8 @@ impl DataView {
                             this.select(k1.clone(), cx);
                             this.start_edit(window, cx);
                         }),
-                    ),
+                    )
+                    .test_support(),
                 )
                 .child(
                     row_icon_btn(SharedString::from(format!("del-{key}")), IconName::Trash, true).on_click(
@@ -241,7 +244,8 @@ impl DataView {
                             cx.stop_propagation();
                             this.toggle_delete(&k2, cx);
                         }),
-                    ),
+                    )
+                    .test_support(),
                 )
             }
         };
