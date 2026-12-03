@@ -1,0 +1,21 @@
+---
+source: crates/strata-drafts/tests/sql_snapshots.rs
+expression: "format!(\"-- shown in the Apply dialog\\n{shown}\\n\\n-- run by Apply\\n{}\",\nrun.join(\"\\n\"))"
+---
+-- shown in the Apply dialog
+BEGIN;
+UPDATE public.users SET plan = 'pro', metadata = '{"source": "ads", "it''s": true}'::jsonb, "Created At" = NULL WHERE id = 7;
+UPDATE public.users SET email = 'o''brien@example.com' WHERE id = 8;
+DELETE FROM public.users WHERE id = 9;
+DELETE FROM public.users WHERE id = 10;
+COMMIT;
+
+-- run by Apply
+UPDATE public.users SET plan = $1::text::public.plan_t, metadata = $2::text::jsonb, "Created At" = $3::text::timestamp with time zone WHERE id = $4::text::bigint
+  params: [Some("pro"), Some("{\"source\": \"ads\", \"it's\": true}"), None, Some("7")]  (key 7)
+UPDATE public.users SET email = $1::text::text WHERE id = $2::text::bigint
+  params: [Some("o'brien@example.com"), Some("8")]  (key 8)
+DELETE FROM public.users WHERE id = $1::text::bigint
+  params: [Some("9")]  (key 9)
+DELETE FROM public.users WHERE id = $1::text::bigint
+  params: [Some("10")]  (key 10)

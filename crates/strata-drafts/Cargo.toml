@@ -7,3 +7,7 @@ version.workspace = true
 [dependencies]
 strata-core.workspace = true
 pg_query.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+proptest.workspace = true
