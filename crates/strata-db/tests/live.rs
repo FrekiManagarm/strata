@@ -124,6 +124,16 @@ fn live_round_trip() {
         ..TableQuery::default()
     };
     assert!(db.fetch_table(&p, &users(), &sneaky).is_err());
+    // Closing the parenthesis Strata adds around each filter doesn't help.
+    for escape in [
+        "true) ; DELETE FROM strata_live.users ; SELECT (1",
+        "true) UNION SELECT * FROM strata_live.users WHERE (true",
+        "id IN (WITH d AS (DELETE FROM strata_live.notes RETURNING user_id) SELECT user_id FROM d)",
+    ] {
+        let q = TableQuery { filters: vec![Filter::new("x", escape)], ..TableQuery::default() };
+        assert!(db.fetch_table(&p, &users(), &q).is_err(), "{escape}");
+    }
+    assert_eq!(db.fetch_table(&p, &users(), &TableQuery::default()).unwrap().rows.len(), 4, "nothing was deleted");
 
     // ---- references
     let refs = db.references(&p, &users(), "2").unwrap();

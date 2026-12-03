@@ -52,6 +52,47 @@ pub struct WritePlan {
     pub preview_sql: String,
 }
 
+/// Check that `condition` is a plain boolean expression, fit for the grid's
+/// `WHERE (…)`. Parsed alone as `SELECT 1 WHERE (condition)`: closing the
+/// parenthesis to add a clause (`UNION`, `FROM`, `ORDER BY`, `LIMIT`, a
+/// second statement…) shows up as more than a WHERE and is refused, as is a
+/// data-modifying CTE hidden in a subquery.
+pub fn check_condition(condition: &str) -> Result<(), String> {
+    let refused = |why: &str| Err(format!("This filter isn't a plain condition ({why}). Nothing was run."));
+    let parsed = match pg_query::parse(&format!("SELECT 1 WHERE ({condition})"), 0) {
+        Ok(p) => p,
+        Err(e) => return Err(format!("This filter isn't valid SQL: {e}. Nothing was run.")),
+    };
+    let [raw] = parsed.protobuf.stmts.as_slice() else {
+        return refused("more than one statement");
+    };
+    let Some(NodeEnum::SelectStmt(select)) = raw.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
+        return refused("not an expression");
+    };
+    let only_where = select.op == protobuf::SetOperation::SetopNone as i32
+        && select.target_list.len() == 1
+        && select.from_clause.is_empty()
+        && select.where_clause.is_some()
+        && select.distinct_clause.is_empty()
+        && select.into_clause.is_none()
+        && select.group_clause.is_empty()
+        && select.having_clause.is_none()
+        && select.window_clause.is_empty()
+        && select.values_lists.is_empty()
+        && select.sort_clause.is_empty()
+        && select.limit_count.is_none()
+        && select.limit_offset.is_none()
+        && select.locking_clause.is_empty()
+        && select.with_clause.is_none();
+    if !only_where {
+        return refused("it adds clauses beyond WHERE");
+    }
+    if !parsed.dml_tables().is_empty() {
+        return refused("it modifies data");
+    }
+    Ok(())
+}
+
 /// Classify `sql`. `Err` carries the parser's message when the text isn't
 /// valid SQL; the caller can ask the server for the error position.
 pub fn analyze(sql: &str) -> Result<Analysis, String> {
@@ -424,5 +465,29 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn conditions_must_stay_conditions() {
+        for ok in [
+            "plan = 'pro'",
+            "plan IN ('pro', 'team') AND (mrr_cents > 0 OR email LIKE '%@acme.com')",
+            "created_at > now() - interval '7 days'",
+            "id IN (SELECT user_id FROM orders WHERE total > 100)",
+            "metadata->>'source' = 'ads'",
+        ] {
+            assert_eq!(check_condition(ok), Ok(()), "{ok}");
+        }
+        for bad in [
+            "true) ; DELETE FROM users ; SELECT (1",
+            "true) UNION SELECT * FROM secrets WHERE (true",
+            "true) ORDER BY 1 LIMIT 1 --",
+            "true) FOR UPDATE --",
+            "true) GROUP BY 1 HAVING (true",
+            "id IN (WITH d AS (DELETE FROM notes RETURNING user_id) SELECT user_id FROM d)",
+            "plan = ",
+        ] {
+            assert!(check_condition(bad).is_err(), "{bad}");
+        }
     }
 }

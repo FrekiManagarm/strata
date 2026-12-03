@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -77,6 +78,11 @@ pub struct DataView {
     suggested_filters: Vec<Filter>,
     /// Ids of the chips that are on.
     active_filters: Vec<String>,
+    /// Free-form condition typed above the grid, applied with Enter.
+    where_input: Entity<InputState>,
+    /// The condition currently applied (what was in the field at Enter).
+    custom_where: String,
+    _where_events: Subscription,
     sort: Option<Sort>,
 
     // ---- loaded rows (pages appended as the grid scrolls)
@@ -111,8 +117,23 @@ pub struct DataView {
 impl EventEmitter<DataEvent> for DataView {}
 
 impl DataView {
-    pub fn new(_window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("plan = 'pro' AND created_at > now() - interval '7 days'"));
+        let _where_events = cx.subscribe(&where_input, |this, input, event: &InputEvent, cx| {
+            match event {
+                InputEvent::PressEnter { .. } => {
+                    let typed = input.read(cx).value().trim().to_string();
+                    this.apply_where(typed, cx);
+                }
+                // Keep the "applied" hint in step with what is typed.
+                InputEvent::Change => cx.notify(),
+                _ => {}
+            }
+        });
         let mut this = Self {
+            where_input,
+            custom_where: String::new(),
+            _where_events,
             table: TableRef::new("public", "users"),
             suggested_filters: vec![],
             active_filters: vec!["plan_paid".into()],
@@ -142,12 +163,14 @@ impl DataView {
     }
 
     /// Show another table. Drafts on the previous table are dropped.
-    pub fn open_table(&mut self, table: TableRef, cx: &mut Context<Self>) {
+    pub fn open_table(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
         if table == self.table {
             return;
         }
         self.table = table;
         self.active_filters.clear();
+        self.custom_where.clear();
+        self.where_input.update(cx, |input, cx| input.set_value("", window, cx));
         self.sort = None;
         self.data = None;
         self.selected = None;
@@ -163,12 +186,14 @@ impl DataView {
     // ------------------------------------------------------------ loading
 
     fn query(&self) -> TableQuery {
+        let custom = Some(Filter::new("where", self.custom_where.clone())).filter(|_| !self.custom_where.is_empty());
         TableQuery {
             filters: self
                 .suggested_filters
                 .iter()
                 .filter(|f| self.active_filters.contains(&f.id))
                 .cloned()
+                .chain(custom)
                 .collect(),
             sort: self.sort.clone(),
             ..TableQuery::default()
@@ -255,6 +280,17 @@ impl DataView {
             cx.notify();
         });
         cx.notify();
+    }
+
+    /// Apply the condition typed in the WHERE field (empty clears it). The
+    /// backend refuses anything that doesn't keep the query a single read.
+    fn apply_where(&mut self, condition: String, cx: &mut Context<Self>) {
+        let condition = condition.trim().trim_end_matches(';').trim().to_string();
+        if condition == self.custom_where {
+            return;
+        }
+        self.custom_where = condition;
+        self.reload(cx);
     }
 
     fn load_references(&mut self, cx: &mut Context<Self>) {
@@ -444,6 +480,28 @@ impl DataView {
             .px(px(20.))
             .pt(px(12.))
             .pb(px(6.))
+            .child({
+                let typed = self.where_input.read(cx).value().trim().to_string();
+                let applied = !self.custom_where.is_empty() && typed == self.custom_where;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .w_full()
+                    .mb(px(4.))
+                    .child(div().font_family(mono()).text_size(px(12.)).text_color(c(SUBTLE)).child("WHERE"))
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.where_input)
+                                .id("where")
+                                .h(px(28.))
+                                .font_family(mono())
+                                .text_size(px(12.))
+                                .when(applied, |i| i.border_color(ca(0x5E6AD280))),
+                        ),
+                    )
+                    .child(text(if applied { "Applied · clear and ↵ to remove" } else { "↵ to apply" }, 12., SUBTLE))
+            })
             .children(self.suggested_filters.iter().map(|f| {
                 let on = self.active_filters.contains(&f.id);
                 let id = f.id.clone();

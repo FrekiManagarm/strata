@@ -171,7 +171,7 @@ impl Workspace {
                     self.vectors.update(cx, |v, cx| v.open_table(table.clone(), cx));
                     self.navigate(Route::Vectors, cx);
                 } else {
-                    self.data.update(cx, |v, cx| v.open_table(table.clone(), cx));
+                    self.data.update(cx, |v, cx| v.open_table(table.clone(), window, cx));
                     self.navigate(Route::Data, cx);
                 }
             }

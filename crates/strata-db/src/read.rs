@@ -44,6 +44,9 @@ fn ms(since: Instant) -> u64 {
 
 pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQuery) -> Result<TableData> {
     let columns = table_columns(client, table).await?;
+    for filter in &query.filters {
+        strata_drafts::check_condition(&filter.sql).map_err(Error::Refused)?;
+    }
     // Filters are SQL typed by people: make sure the whole thing is still a
     // single read before it goes anywhere near the server.
     let sql = match analyze(&query.page_sql(table, paging_key(&columns))) {
