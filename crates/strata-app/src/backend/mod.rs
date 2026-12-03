@@ -1,9 +1,9 @@
 //! The boundary between the UI and the databases.
 //!
 //! Views never talk to a database directly: they call the [`Backend`] trait.
-//! [`MockBackend`] implements it with in-memory fixtures so the whole app runs
-//! without a server; a Postgres implementation will plug in behind the same
-//! trait without touching the views.
+//! [`PgBackend`] is the real one (saved connections, keychain, `strata-db`);
+//! [`MockBackend`] serves in-memory fixtures so the app runs without a server
+//! (`STRATA_BACKEND=mock`).
 //!
 //! ## Threading
 //!
@@ -15,6 +15,8 @@
 
 mod fixtures;
 mod mock;
+mod pg;
+mod store;
 
 use std::sync::Arc;
 
@@ -31,6 +33,7 @@ use strata_core::table::{Reference, RowKey, TableData, TableRef};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub use mock::MockBackend;
+pub use pg::PgBackend;
 
 /// A saved query shown in the console's history.
 #[derive(Clone, Debug)]
@@ -92,8 +95,9 @@ pub trait Backend: Send + Sync + 'static {
     fn apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyReport>;
 
     // ---- SQL console
-    /// Run one statement. Writes are intercepted and become drafts.
-    fn run_sql(&self, sql: &str) -> Result<QueryOutcome>;
+    /// Run one statement on `connection` (empty: the first saved one).
+    /// Writes are intercepted and become drafts.
+    fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome>;
     fn query_history(&self) -> Vec<HistoryEntry>;
     fn saved_queries(&self) -> Vec<String>;
 

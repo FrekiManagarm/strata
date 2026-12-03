@@ -10,7 +10,13 @@ path = "src/main.rs"
 
 [dependencies]
 strata-core.workspace = true
+strata-db.workspace = true
 strata-mcp.workspace = true
 anyhow.workspace = true
 serde_json.workspace = true
 gpui-kit.workspace = true
+directories.workspace = true
+keyring.workspace = true
+serde.workspace = true
+toml.workspace = true
+tracing.workspace = true

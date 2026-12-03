@@ -3,7 +3,8 @@
 //! Layers, from the inside out (see `ARCHITECTURE.md`):
 //!
 //! - [`strata_core`] (crate): plain Rust model and rules (tables, drafts, SQL, agents…)
-//! - [`backend`]: the `Backend` trait the UI calls, and its mock implementation
+//! - [`backend`]: the `Backend` trait the UI calls: Postgres, or the mock
+//!   with `STRATA_BACKEND=mock`
 //! - [`ui`]: design tokens and shared components
 //! - [`views`]: one GPUI entity per screen
 //! - [`app`]: the window (routing, overlays, shortcuts, sidebar)
@@ -16,7 +17,7 @@ mod views;
 use gpui_kit::*;
 
 use crate::app::Workspace;
-use crate::backend::MockBackend;
+use crate::backend::{MockBackend, PgBackend};
 
 gpui_kit::actions!(strata, [Quit]);
 
@@ -30,13 +31,30 @@ fn main() {
         return;
     }
 
+    // Build the backend before the window: if it can't start, say why
+    // instead of showing an app with nothing behind it.
+    let use_mock = std::env::var("STRATA_BACKEND").is_ok_and(|v| v == "mock");
+    let pg = if use_mock {
+        None
+    } else {
+        match PgBackend::new() {
+            Ok(pg) => Some(pg),
+            Err(e) => {
+                eprintln!("strata: can't start the Postgres backend: {e:#}");
+                std::process::exit(1);
+            }
+        }
+    };
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             ui::theme::install(cx);
-            // Swap for a real implementation once the Postgres driver lands.
-            backend::install(MockBackend::new(), cx);
+            match pg {
+                Some(pg) => backend::install(pg, cx),
+                None => backend::install(MockBackend::new(), cx),
+            }
 
             cx.on_action(|_: &Quit, cx| cx.quit());
             cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);

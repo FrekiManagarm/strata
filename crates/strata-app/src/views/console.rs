@@ -43,6 +43,9 @@ pub struct ConsoleView {
     /// Text to put in the editor at the next render (setting it needs a
     /// window, which background callbacks don't have).
     pending_text: Option<String>,
+    /// Connection statements run on: the one of the last table opened.
+    /// Empty means the backend's default (first saved connection).
+    connection: String,
 }
 
 impl EventEmitter<ConsoleEvent> for ConsoleView {}
@@ -74,6 +77,7 @@ impl ConsoleView {
             saved: vec![],
             active_history: None,
             pending_text: None,
+            connection: String::new(),
         }
     }
 
@@ -95,11 +99,17 @@ impl ConsoleView {
         self.run_sql(sql, cx);
     }
 
+    /// Run the next statements on `connection`.
+    pub fn set_connection(&mut self, connection: String) {
+        self.connection = connection;
+    }
+
     fn run_sql(&mut self, sql: String, cx: &mut Context<Self>) {
         self.running = true;
         self.tab = Tab::Result;
         cx.notify();
-        backend::spawn(cx, move |b| b.run_sql(&sql), |this, result, cx| {
+        let connection = self.connection.clone();
+        backend::spawn(cx, move |b| b.run_sql(&connection, &sql), |this, result, cx| {
             this.running = false;
             this.outcome = Some(result.unwrap_or_else(|e| {
                 // A transport error (connection lost…) shows like a server error.
