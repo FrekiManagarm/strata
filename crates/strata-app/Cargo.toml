@@ -1,0 +1,16 @@
+[package]
+name = "strata-app"
+description = "The Strata desktop app (GPUI). Also hosts `strata mcp`, the relay agents launch."
+edition.workspace = true
+version.workspace = true
+
+[[bin]]
+name = "strata"
+path = "src/main.rs"
+
+[dependencies]
+strata-core.workspace = true
+strata-mcp.workspace = true
+anyhow.workspace = true
+serde_json.workspace = true
+gpui-kit.workspace = true

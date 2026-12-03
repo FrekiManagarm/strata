@@ -1,8 +1,8 @@
 //! Domain model: what Strata is about, with no UI and no I/O.
 //!
 //! Everything here is plain Rust so it can be unit-tested and shared by the
-//! [`crate::backend`] implementations (mock today, Postgres next) and the
-//! [`crate::views`]. Nothing in this module depends on GPUI.
+//! app's backends and views, `strata-db` and `strata-drafts`. Nothing in this
+//! crate depends on GPUI, tokio or the network.
 //!
 //! | Module         | Holds                                                     |
 //! | -------------- | --------------------------------------------------------- |

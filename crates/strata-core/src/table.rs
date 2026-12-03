@@ -16,6 +16,9 @@ pub type RowKey = String;
 /// A schema-qualified table name, e.g. `public.users`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct TableRef {
+    /// Name of the saved connection the table lives on. Empty when only one
+    /// connection is in play (the mock, tests).
+    pub connection: String,
     pub schema: String,
     pub name: String,
 }
@@ -23,9 +26,21 @@ pub struct TableRef {
 impl TableRef {
     pub fn new(schema: impl Into<String>, name: impl Into<String>) -> Self {
         Self {
+            connection: String::new(),
             schema: schema.into(),
             name: name.into(),
         }
+    }
+
+    /// The same table, tagged with the connection it lives on.
+    pub fn on(mut self, connection: impl Into<String>) -> Self {
+        self.connection = connection.into();
+        self
+    }
+
+    /// The quoted, schema-qualified name to put in SQL: `"public"."users"`.
+    pub fn sql(&self) -> String {
+        format!("{}.{}", crate::sql::ident(&self.schema), crate::sql::ident(&self.name))
     }
 }
 
@@ -53,6 +68,9 @@ pub struct Column {
     pub name: String,
     /// Type as Postgres names it (`int8`, `timestamptz`, `plan_t`…).
     pub ty: String,
+    /// Type as SQL can cast to it (`format_type` output: `bigint`,
+    /// `public.plan_t`, `timestamp with time zone`). Defaults to `ty`.
+    pub sql_type: String,
     pub kind: ColumnKind,
     pub primary_key: bool,
     pub unique: bool,
@@ -62,9 +80,11 @@ pub struct Column {
 
 impl Column {
     pub fn new(name: impl Into<String>, ty: impl Into<String>, kind: ColumnKind) -> Self {
+        let ty = ty.into();
         Self {
             name: name.into(),
-            ty: ty.into(),
+            sql_type: ty.clone(),
+            ty,
             kind,
             primary_key: false,
             unique: false,

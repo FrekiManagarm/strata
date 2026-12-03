@@ -8,9 +8,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::backend::{self, ApplyPreview};
-use crate::domain::changeset::{ChangeSet, RowChange};
-use crate::domain::sql;
-use crate::domain::table::{Column, Row, RowKey, TableRef};
+use strata_core::changeset::{ChangeSet, RowChange};
+use strata_core::sql;
+use strata_core::table::{Column, Row, RowKey, TableRef};
 use crate::ui::*;
 
 /// Snapshot of the data viewer's drafts, taken when the dialog opens.

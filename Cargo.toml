@@ -1,10 +1,27 @@
-[package]
-name = "strata"
+[workspace]
+members = ["crates/*"]
+default-members = ["crates/strata-app"]
+resolver = "3"
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
 
-[dependencies]
+[workspace.dependencies]
+strata-core = { path = "crates/strata-core" }
+strata-db = { path = "crates/strata-db" }
+strata-drafts = { path = "crates/strata-drafts" }
+strata-mcp = { path = "crates/strata-mcp" }
+
 anyhow = "1"
-serde_json = { version = "1", features = ["preserve_order"] }
 gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
-gpui-fps = "0.12.0"
+futures-util = "0.3"
+pg_query = "18"
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+rustls-platform-verifier = "0.6"
+serde_json = { version = "1", features = ["preserve_order"] }
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
+tokio-postgres = "0.7"
+tokio-postgres-rustls = "0.13"
+tracing = "0.1"
