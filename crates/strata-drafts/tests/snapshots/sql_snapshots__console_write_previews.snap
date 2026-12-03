@@ -1,0 +1,27 @@
+---
+source: crates/strata-drafts/tests/sql_snapshots.rs
+expression: out
+---
+-- UPDATE users SET plan = 'free' WHERE email LIKE 'test%'
+-- Update on users setting ["plan"]
+SELECT users.*, 'free' AS __strata_new_0 FROM users WHERE email LIKE 'test%' LIMIT 5001
+
+-- update public.users set plan = 'pro', mrr_cents = mrr_cents * 2 where id in (1, 2, 3);
+-- Update on public.users setting ["plan", "mrr_cents"]
+SELECT public.users.*, 'pro' AS __strata_new_0, mrr_cents * 2 AS __strata_new_1 FROM public.users WHERE id IN (1, 2, 3) LIMIT 5001
+
+-- UPDATE users u SET plan = o.plan FROM orgs o WHERE u.org_id = o.id AND o.name = 'Acme'
+-- Update on users setting ["plan"]
+SELECT u.*, o.plan AS __strata_new_0 FROM users u, orgs o WHERE u.org_id = o.id AND o.name = 'Acme' LIMIT 5001
+
+-- DELETE FROM users WHERE last_seen_at < now() - interval '1 year'
+-- Delete on users setting []
+SELECT users.* FROM users WHERE last_seen_at < now() - '1 year'::interval LIMIT 5001
+
+-- DELETE FROM "Sales Team"."order" WHERE "user" IS NULL
+-- Delete on "Sales Team"."order" setting []
+SELECT "Sales Team"."order".* FROM "Sales Team"."order" WHERE "user" IS NULL LIMIT 5001
+
+-- DELETE FROM users USING bans WHERE users.id = bans.user_id
+-- Delete on users setting []
+SELECT users.* FROM users, bans WHERE users.id = bans.user_id LIMIT 5001

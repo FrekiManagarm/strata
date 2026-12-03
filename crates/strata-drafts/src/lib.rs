@@ -56,9 +56,16 @@ pub struct WritePlan {
 /// `WHERE (…)`. Parsed alone as `SELECT 1 WHERE (condition)`: closing the
 /// parenthesis to add a clause (`UNION`, `FROM`, `ORDER BY`, `LIMIT`, a
 /// second statement…) shows up as more than a WHERE and is refused, as is a
-/// data-modifying CTE hidden in a subquery.
+/// data-modifying CTE hidden in a subquery. A `--` comment is refused too:
+/// it would swallow the rest of the line Strata appends (keyset condition,
+/// `ORDER BY`, `LIMIT`).
 pub fn check_condition(condition: &str) -> Result<(), String> {
     let refused = |why: &str| Err(format!("This filter isn't a plain condition ({why}). Nothing was run."));
+    if let Ok(scan) = pg_query::scan(condition) {
+        if scan.tokens.iter().any(|t| t.token == protobuf::Token::SqlComment as i32) {
+            return refused("`--` comments would hide the rest of the query");
+        }
+    }
     let parsed = match pg_query::parse(&format!("SELECT 1 WHERE ({condition})"), 0) {
         Ok(p) => p,
         Err(e) => return Err(format!("This filter isn't valid SQL: {e}. Nothing was run.")),
@@ -101,7 +108,7 @@ pub fn analyze(sql: &str) -> Result<Analysis, String> {
     let raw = match stmts.as_slice() {
         [] => return Ok(Analysis::Refused("Nothing to run.".into())),
         [one] => one,
-        _ => return Ok(Analysis::Refused("Run one statement at a time.".into())),
+        _ => return Ok(refuse("Run one statement at a time")),
     };
     let Some(node) = raw.stmt.as_ref().and_then(|n| n.node.as_ref()) else {
         return Ok(Analysis::Refused("Nothing to run.".into()));
@@ -177,6 +184,9 @@ fn plan_update(update: &protobuf::UpdateStmt) -> Analysis {
     if update.returning_clause.as_ref().is_some_and(|r| !r.exprs.is_empty()) {
         return refuse("UPDATE … RETURNING can't become a draft");
     }
+    if update.where_clause.is_none() {
+        return refuse("UPDATE without a WHERE would touch every row; add a WHERE");
+    }
     let Some(relation) = &update.relation else {
         return refuse("UPDATE without a table");
     };
@@ -223,6 +233,9 @@ fn plan_delete(delete: &protobuf::DeleteStmt) -> Analysis {
     }
     if delete.returning_clause.as_ref().is_some_and(|r| !r.exprs.is_empty()) {
         return refuse("DELETE … RETURNING can't become a draft");
+    }
+    if delete.where_clause.is_none() {
+        return refuse("DELETE without a WHERE would touch every row; add a WHERE");
     }
     let Some(relation) = &delete.relation else {
         return refuse("DELETE without a table");
@@ -432,10 +445,12 @@ mod tests {
 
     #[test]
     fn unsupported_updates_are_refused() {
-        assert!(refused("UPDATE users SET (a, b) = (1, 2)").contains("SET (a, b)"));
-        assert!(refused("UPDATE users SET tags[1] = 'x'").contains("array"));
-        assert!(refused("UPDATE users SET plan = DEFAULT").contains("DEFAULT"));
-        assert!(refused("UPDATE users SET plan = 'x' RETURNING id").contains("RETURNING"));
+        assert!(refused("UPDATE users SET (a, b) = (1, 2) WHERE id = 1").contains("SET (a, b)"));
+        assert!(refused("UPDATE users SET tags[1] = 'x' WHERE id = 1").contains("array"));
+        assert!(refused("UPDATE users SET plan = DEFAULT WHERE id = 1").contains("DEFAULT"));
+        assert!(refused("UPDATE users SET plan = 'x' WHERE id = 1 RETURNING id").contains("RETURNING"));
+        assert!(refused("UPDATE users SET plan = 'x'").contains("WHERE"));
+        assert!(refused("DELETE FROM users").contains("WHERE"));
     }
 
     #[test]
@@ -482,6 +497,8 @@ mod tests {
             "true) ; DELETE FROM users ; SELECT (1",
             "true) UNION SELECT * FROM secrets WHERE (true",
             "true) ORDER BY 1 LIMIT 1 --",
+            "SELECT ) --",
+            "plan = 'pro' -- keep only pro",
             "true) FOR UPDATE --",
             "true) GROUP BY 1 HAVING (true",
             "id IN (WITH d AS (DELETE FROM notes RETURNING user_id) SELECT user_id FROM d)",
