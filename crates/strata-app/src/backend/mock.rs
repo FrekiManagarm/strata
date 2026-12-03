@@ -207,7 +207,7 @@ impl Backend for MockBackend {
         let (mut updated, mut deleted) = (0, 0);
         for change in changes.changes(&columns) {
             match change {
-                RowChange::Update { key, cells } => {
+                RowChange::Update { key, cells, .. } => {
                     if let Some(u) = state.users.iter_mut().find(|u| u.row.values[0].as_deref() == Some(&key)) {
                         for (name, value) in cells {
                             let i = columns.iter().position(|c| c.name == name).unwrap();
