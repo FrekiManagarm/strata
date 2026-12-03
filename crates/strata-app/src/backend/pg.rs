@@ -1,8 +1,8 @@
 //! The real [`Backend`]: saved connections from the [`Store`], queries
 //! through `strata-db`.
 //!
-//! Not wired to Postgres yet, and still served by the mock: agent sessions
-//! (MCP, step 4) and the vector explorer.
+//! Still served by the mock: agent sessions (MCP, build step 6) and the
+//! vector explorer.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -164,10 +164,7 @@ impl Backend for PgBackend {
                 let node = CatalogNode::new(
                     format!("c:{}", c.name),
                     c.name.clone(),
-                    NodeKind::Connection {
-                        environment: env,
-                        color: c.color(),
-                    },
+                    NodeKind::Connection(env),
                 )
                 .meta(if c.read_only() { format!("{} · read-only", env.tag()) } else { env.tag().to_string() })
                 .children(children);
@@ -305,5 +302,59 @@ impl Backend for PgBackend {
 
     fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
         self.mock.nearest_neighbors(table, query)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `PgBackend` end to end: saved connection → catalog → grid → console.
+    /// Skipped unless `STRATA_TEST_DATABASE_URL` is set; run the `strata-db`
+    /// live test first, it creates the `strata_live` schema.
+    #[test]
+    fn live_backend() {
+        let Ok(url) = std::env::var("STRATA_TEST_DATABASE_URL") else {
+            eprintln!("STRATA_TEST_DATABASE_URL not set: skipping");
+            return;
+        };
+        let p = strata_core::connection::parse_url(&url).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata-pg-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // A password command keeps the test away from the real keychain.
+        std::fs::write(
+            dir.join("connections.toml"),
+            format!(
+                "[[connection]]\nname = \"live\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\nenvironment = \"local\"\npassword_command = \"echo {}\"\n",
+                p.host, p.port, p.database, p.user, p.password
+            ),
+        )
+        .unwrap();
+        // SAFETY: set before any other thread reads the environment.
+        unsafe { std::env::set_var("STRATA_CONFIG_DIR", &dir) };
+        let backend = PgBackend::new().unwrap();
+
+        let catalog = backend.catalog().unwrap();
+        assert!(matches!(catalog[0].kind, NodeKind::Connection(strata_core::connection::Environment::Local)));
+        fn find_table(nodes: &[CatalogNode], name: &str) -> Option<TableRef> {
+            nodes.iter().find_map(|n| match &n.kind {
+                NodeKind::Table { table, .. } if table.schema == "strata_live" && table.name == name => Some(table.clone()),
+                _ => find_table(&n.children, name),
+            })
+        }
+        let users = find_table(&catalog, "users").expect("strata_live.users in the explorer");
+        assert_eq!(users.connection, "live");
+
+        assert_eq!(backend.fetch_table(&users, &TableQuery::default()).unwrap().rows.len(), 4);
+        let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_live.users").unwrap() else {
+            panic!("expected rows")
+        };
+        assert_eq!(rs.rows[0].values[0].as_deref(), Some("4"));
+        assert!(matches!(
+            backend.run_sql("", "DELETE FROM strata_live.users WHERE id = 1").unwrap(),
+            QueryOutcome::Intercepted { .. }
+        ));
+        assert_eq!(backend.query_history().len(), 2);
+        std::fs::remove_dir_all(dir).ok();
     }
 }

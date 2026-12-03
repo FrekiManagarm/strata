@@ -215,7 +215,7 @@ impl Backend for MockBackend {
         Ok(ApplyReport { updated, deleted })
     }
 
-    fn run_sql(&self, statement: &str) -> Result<QueryOutcome> {
+    fn run_sql(&self, _connection: &str, statement: &str) -> Result<QueryOutcome> {
         sleep(Duration::from_millis(550));
         let upper = statement.trim().to_uppercase();
         if sql::classify(statement) == StatementKind::Write {

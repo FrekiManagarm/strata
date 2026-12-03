@@ -59,20 +59,29 @@ applied or rejected from the agent review screen.
 `⌘K` and `Esc` on overlays itself and forwards the rest to the active screen
 through the `views::CommandTarget` trait.
 
-## Adding a real database
+## Backends
 
-`backend/pg.rs` (`PgBackend`, on top of `strata-db`) and `backend/store.rs`
-(saved connections + keychain) are written but not declared in
-`backend/mod.rs` yet. Wiring them means adding `strata-db`, `serde`, `toml`,
-`directories` and `keyring` to the binary and installing `PgBackend` in
-`main.rs` instead of `MockBackend`. Nothing in `views/` or `app/` needs to
-change. Notes for that implementation:
+`main.rs` installs `backend::PgBackend` by default, or `MockBackend` with
+`STRATA_BACKEND=mock` (fixtures, no server; used by `cook/shoot.sh`).
 
-- `fetch_table` receives a `TableQuery`; build SQL from it with bound
-  parameters (`TableQuery::to_sql` and `ChangeSet::to_sql` are for display).
-- `run_sql` must classify statements (`strata_drafts::analyze`) and turn writes
-  into drafts instead of running them.
-- Errors are `anyhow::Error`; their message is shown to the user as is.
+- `backend/store.rs`: saved connections in `connections.toml` (OS config
+  dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
+  (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
+  `password_command`, `password_ttl_secs`, `project` and
+  `statement_timeout_secs` are file-only for now; saving from the form keeps
+  them. A missing or unknown `environment` is prod, and prod is read-only.
+- `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
+  carry their connection (`TableRef::connection`); the console runs on the
+  connection of the last table opened (first saved one by default). Agent
+  sessions and the vector explorer are still served by the mock.
+
+### Tests against a real Postgres
+
+```sh
+export STRATA_TEST_DATABASE_URL=postgres://user:pw@localhost:5432/scratch
+cargo test -p strata-db --test live   # creates the strata_live schema
+cargo test -p strata-app              # PgBackend end to end on that schema
+```
 
 ## Adding a screen
 
