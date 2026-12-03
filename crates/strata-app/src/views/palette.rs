@@ -10,8 +10,8 @@ use gpui_kit::*;
 
 use crate::app::Route;
 use crate::backend;
-use crate::domain::catalog::{self, CatalogNode};
-use crate::domain::table::TableRef;
+use strata_core::catalog::{self, CatalogNode};
+use strata_core::table::TableRef;
 use crate::ui::*;
 
 /// What picking an item asks the workspace to do.

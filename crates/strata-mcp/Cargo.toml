@@ -1,0 +1,8 @@
+[package]
+name = "strata-mcp"
+description = "The `strata mcp` relay: MCP over stdio from the agent, forwarded to the running app over a local socket."
+edition.workspace = true
+version.workspace = true
+
+[dependencies]
+anyhow.workspace = true

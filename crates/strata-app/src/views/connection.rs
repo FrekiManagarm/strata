@@ -8,7 +8,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::backend;
-use crate::domain::connection::{self, ConnectionConfig, Engine, Environment, ServerInfo, SshTunnel};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, ServerInfo, SshTunnel};
 use crate::ui::*;
 
 pub enum ConnectionEvent {

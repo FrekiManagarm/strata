@@ -7,7 +7,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::DataView;
-use crate::domain::table::{Column, ColumnKind};
+use strata_core::table::{Column, ColumnKind};
 use crate::ui::*;
 
 /// Width of the row-number gutter.

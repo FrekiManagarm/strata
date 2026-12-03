@@ -9,8 +9,8 @@ use std::sync::OnceLock;
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::domain::agent::AgentKind;
-use crate::domain::connection::Environment;
+use strata_core::agent::AgentKind;
+use strata_core::connection::Environment;
 
 // Surfaces
 pub const BG: u32 = 0x08090A;

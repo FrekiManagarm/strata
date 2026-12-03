@@ -5,7 +5,7 @@ use std::ops::Range;
 use gpui_kit::*;
 
 use super::theme::{ACCENT2, c};
-use crate::domain::sql::KEYWORDS;
+use strata_core::sql::KEYWORDS;
 
 /// `sql` as styled text, keywords in the accent color. Keywords inside
 /// string literals or after a `.` (`public.users`) stay plain.

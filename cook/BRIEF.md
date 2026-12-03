@@ -1,6 +1,6 @@
 # Brief: compact connection dialog
 
-Target: make Strata's "New connection" dialog more compact, structured like R01. Stack: Rust + GPUI (gpui-kit), `src/views/connection.rs`.
+Target: make Strata's "New connection" dialog more compact, structured like R01. Stack: Rust + GPUI (gpui-kit), `crates/strata-app/src/views/connection.rs`.
 References: cook/refs/R01 (originally `images/2.png`, a DBdelve screenshot), recreate its structure closely (grouped cards, label left and field inline, no per-field box), in Strata's own tokens (colors, fonts, radii from CLAUDE.md).
 Bar (UI, eyeballed /100): structure vs R01 [90], compactness [90], Strata design fidelity [90], legibility and hierarchy [90], safety cues (env color + label, prod lock) [100].
 Measured bar: the whole dialog incl. footer fits without scrolling in the default 1440x900 window, SSH collapsed.

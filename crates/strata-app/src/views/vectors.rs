@@ -11,8 +11,8 @@ use gpui_kit::*;
 use crate::app::Route;
 use crate::app::keymap::Command;
 use crate::backend;
-use crate::domain::table::TableRef;
-use crate::domain::vectors::{Chunk, K_CHOICES, Metric, NeighborQuery, Projection, VectorSearch};
+use strata_core::table::TableRef;
+use strata_core::vectors::{Chunk, K_CHOICES, Metric, NeighborQuery, Projection, VectorSearch};
 use crate::ui::*;
 use crate::views::CommandTarget;
 

@@ -1,11 +1,11 @@
 //! Fixture data for [`super::MockBackend`]: the rows, sessions and documents
 //! drawn in the design, so every screen has something real-looking to show.
 
-use crate::domain::agent::{AgentKind, AgentSession, Cell, ChangeKind, ProposedChange, SessionStatus};
-use crate::domain::catalog::{Badge, CatalogNode, NodeKind};
-use crate::domain::connection::Environment;
-use crate::domain::table::{Column, ColumnKind, Row, TableRef};
-use crate::domain::vectors::CloudPoint;
+use strata_core::agent::{AgentKind, AgentSession, Cell, ChangeKind, ProposedChange, SessionStatus};
+use strata_core::catalog::{Badge, CatalogNode, NodeKind};
+use strata_core::connection::Environment;
+use strata_core::table::{Column, ColumnKind, Row, TableRef};
+use strata_core::vectors::CloudPoint;
 
 use super::{HistoryEntry, HistoryStatus};
 
