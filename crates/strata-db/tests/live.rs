@@ -7,7 +7,8 @@
 use strata_core::changeset::{ChangeSet, DraftAction};
 use strata_core::connection::parse_url;
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, TableQuery};
+use strata_core::query::{Filter, Page, Sort, TableQuery};
+use strata_core::table::paging_key;
 use strata_core::table::TableRef;
 use strata_db::{ConnectParams, Db, Secret};
 
@@ -32,6 +33,8 @@ INSERT INTO users (id, email, plan, mrr_cents) VALUES
 INSERT INTO orders (user_id) VALUES (2), (2), (1);
 INSERT INTO notes (user_id) VALUES (4);
 INSERT INTO "Order Items" VALUES (1, 'x');
+CREATE TABLE events (id int PRIMARY KEY, kind text NOT NULL);
+INSERT INTO events SELECT g, CASE WHEN g % 3 = 0 THEN 'click' ELSE 'view' END FROM generate_series(1, 1200) g;
 "#;
 
 fn params() -> Option<ConnectParams> {
@@ -186,4 +189,44 @@ fn live_round_trip() {
     stale.toggle_delete("999");
     assert!(db.apply(&p, &users(), &stale).unwrap_err().to_string().contains("999"));
     assert_eq!(db.fetch_table(&p, &users(), &TableQuery::default()).unwrap().rows.len(), 4);
+
+    // ---- pagination: every row exactly once, whatever the order
+    let events = TableRef::new("strata_live", "events").on("live");
+    let read_all = |first: TableQuery| -> Vec<String> {
+        let (mut query, mut ids, mut pages) = (first, Vec::<String>::new(), 0);
+        loop {
+            let page = db.fetch_table(&p, &events, &query).unwrap();
+            pages += 1;
+            assert!(page.rows.len() <= query.limit);
+            ids.extend(page.rows.iter().map(|r| r.values[0].clone().unwrap()));
+            if !page.has_more {
+                break;
+            }
+            let last = page.rows.last().and_then(|r| r.values[0].clone());
+            query = query.next_page(paging_key(&page.columns), ids.len(), last.as_deref());
+        }
+        assert_eq!(pages, 3, "1200 rows in pages of 500");
+        ids
+    };
+    let check = |ids: Vec<String>| {
+        let unique: std::collections::HashSet<_> = ids.iter().collect();
+        assert_eq!((ids.len(), unique.len()), (1200, 1200), "no row lost or repeated");
+    };
+    // Keyset on the primary key.
+    let keyset = read_all(TableQuery::default());
+    assert_eq!(keyset.first().map(String::as_str), Some("1"));
+    assert_eq!(keyset.last().map(String::as_str), Some("1200"));
+    check(keyset);
+    // A sort with many ties: OFFSET, the key breaks ties.
+    check(read_all(TableQuery { sort: Some(Sort { column: "kind".into(), descending: false }), ..TableQuery::default() }));
+    // Keyset, descending.
+    let desc = read_all(TableQuery { sort: Some(Sort { column: "id".into(), descending: true }), ..TableQuery::default() });
+    assert_eq!(desc.first().map(String::as_str), Some("1200"));
+    check(desc);
+    // A filter keeps applying on later pages.
+    let clicks = db
+        .fetch_table(&p, &events, &TableQuery { filters: vec![Filter::new("c", "kind = 'click'")], page: Page::After("1190".into()), ..TableQuery::default() })
+        .unwrap();
+    assert_eq!(clicks.rows.len(), 4, "1191..1200 holds 4 multiples of 3");
+    assert!(!clicks.has_more);
 }
