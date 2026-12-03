@@ -7301,6 +7301,8 @@ dependencies = [
  "strata-core",
  "strata-db",
  "strata-mcp",
+ "tokio",
+ "tokio-postgres",
  "toml 0.8.23",
  "tracing",
 ]

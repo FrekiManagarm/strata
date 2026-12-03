@@ -315,8 +315,8 @@ mod tests {
     use super::*;
 
     /// `PgBackend` end to end: saved connection → catalog → grid → console.
-    /// Skipped unless `STRATA_TEST_DATABASE_URL` is set; run the `strata-db`
-    /// live test first, it creates the `strata_live` schema.
+    /// Skipped unless `STRATA_TEST_DATABASE_URL` is set. Works in its own
+    /// schema, `strata_app`.
     #[test]
     fn live_backend() {
         let Ok(url) = std::env::var("STRATA_TEST_DATABASE_URL") else {
@@ -324,6 +324,19 @@ mod tests {
             return;
         };
         let p = strata_core::connection::parse_url(&url).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let config = format!("host={} port={} dbname={} user={} password={}", p.host, p.port, p.database, p.user, p.password);
+            let (client, conn) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+                .batch_execute(
+                    "DROP SCHEMA IF EXISTS strata_app CASCADE; CREATE SCHEMA strata_app;
+                     CREATE TABLE strata_app.users (id int PRIMARY KEY, email text NOT NULL);
+                     INSERT INTO strata_app.users SELECT g, 'u' || g || '@example.com' FROM generate_series(1, 4) g;",
+                )
+                .await
+                .unwrap();
+        });
         let dir = std::env::temp_dir().join(format!("strata-pg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // A password command keeps the test away from the real keychain.
@@ -342,28 +355,28 @@ mod tests {
         assert!(matches!(catalog[0].kind, NodeKind::Connection(strata_core::connection::Environment::Local)));
         fn find_table(nodes: &[CatalogNode], name: &str) -> Option<TableRef> {
             nodes.iter().find_map(|n| match &n.kind {
-                NodeKind::Table { table, .. } if table.schema == "strata_live" && table.name == name => Some(table.clone()),
+                NodeKind::Table { table, .. } if table.schema == "strata_app" && table.name == name => Some(table.clone()),
                 _ => find_table(&n.children, name),
             })
         }
-        let users = find_table(&catalog, "users").expect("strata_live.users in the explorer");
+        let users = find_table(&catalog, "users").expect("strata_app.users in the explorer");
         assert_eq!(users.connection, "live");
 
         assert_eq!(backend.fetch_table(&users, &TableQuery::default()).unwrap().rows.len(), 4);
-        let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_live.users").unwrap() else {
+        let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_app.users").unwrap() else {
             panic!("expected rows")
         };
         assert_eq!(rs.rows[0].values[0].as_deref(), Some("4"));
         assert!(matches!(
-            backend.run_sql("", "DELETE FROM strata_live.users WHERE id = 1").unwrap(),
+            backend.run_sql("", "DELETE FROM strata_app.users WHERE id = 1").unwrap(),
             QueryOutcome::Intercepted { .. }
         ));
         assert_eq!(backend.query_history().len(), 2);
 
         // The same database through a prod connection: reads fine, a write
         // doesn't even become a draft.
-        assert!(matches!(backend.run_sql("live-prod", "SELECT count(*) FROM strata_live.users").unwrap(), QueryOutcome::Rows(_)));
-        let QueryOutcome::Failed(e) = backend.run_sql("live-prod", "DELETE FROM strata_live.users WHERE id = 1").unwrap() else {
+        assert!(matches!(backend.run_sql("live-prod", "SELECT count(*) FROM strata_app.users").unwrap(), QueryOutcome::Rows(_)));
+        let QueryOutcome::Failed(e) = backend.run_sql("live-prod", "DELETE FROM strata_app.users WHERE id = 1").unwrap() else {
             panic!("a prod write must fail")
         };
         assert!(e.message.contains("read-only"), "{}", e.message);
