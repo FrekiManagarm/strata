@@ -14,6 +14,10 @@ pub struct ChangeSet {
     /// New values per row, keyed by column name. Only cells that differ from
     /// the stored row are kept.
     edits: BTreeMap<RowKey, BTreeMap<String, Value>>,
+    /// For each edited cell, the value it had when the user edited it. Apply
+    /// only writes a cell that still holds it (optimistic concurrency): a
+    /// change made by someone else meanwhile is never overwritten.
+    expected: BTreeMap<RowKey, BTreeMap<String, Value>>,
     /// Rows to delete, in the order the user marked them.
     deletes: Vec<RowKey>,
 }
@@ -67,6 +71,8 @@ pub enum RowChange {
         key: RowKey,
         /// `(column, new value)` in table column order.
         cells: Vec<(String, Value)>,
+        /// `(column, value when edited)`, same order as `cells`.
+        expected: Vec<(String, Value)>,
     },
     Delete {
         key: RowKey,
@@ -122,18 +128,22 @@ impl ChangeSet {
         columns: &[Column],
     ) {
         let mut cells = self.edits.remove(key).unwrap_or_default();
+        let mut expected = self.expected.remove(key).unwrap_or_default();
         for (name, value) in draft {
             let Some(i) = columns.iter().position(|c| c.name == name) else {
                 continue;
             };
             if stored.values[i] == value {
                 cells.remove(&name);
+                expected.remove(&name);
             } else {
+                expected.insert(name.clone(), stored.values[i].clone());
                 cells.insert(name, value);
             }
         }
         if !cells.is_empty() {
             self.edits.insert(key.to_string(), cells);
+            self.expected.insert(key.to_string(), expected);
         }
     }
 
@@ -159,13 +169,19 @@ impl ChangeSet {
             if self.is_deleted(key) {
                 continue;
             }
-            let cells = columns
+            let cells: Vec<(String, Value)> = columns
                 .iter()
                 .filter_map(|c| cells.get(&c.name).map(|v| (c.name.clone(), v.clone())))
+                .collect();
+            let before = self.expected.get(key);
+            let expected = cells
+                .iter()
+                .map(|(name, _)| (name.clone(), before.and_then(|b| b.get(name)).cloned().flatten()))
                 .collect();
             out.push(RowChange::Update {
                 key: key.clone(),
                 cells,
+                expected,
             });
         }
         for key in &self.deletes {
@@ -180,21 +196,20 @@ impl ChangeSet {
         self.changes(columns)
             .into_iter()
             .map(|change| match change {
-                RowChange::Update { key, cells } => {
+                RowChange::Update { key, cells, expected } => {
+                    let col = |name: &str| columns.iter().find(|c| c.name == name).unwrap();
                     let set: Vec<String> = cells
                         .iter()
-                        .map(|(name, v)| {
-                            let col = columns.iter().find(|c| &c.name == name).unwrap();
-                            format!("{} = {}", sql::ident(name), sql::literal(col, v))
-                        })
+                        .map(|(name, v)| format!("{} = {}", sql::ident(name), sql::literal(col(name), v)))
                         .collect();
-                    format!(
-                        "UPDATE {} SET {} WHERE {} = {};",
-                        table.sql(),
-                        set.join(", "),
-                        sql::ident(&key_column.name),
-                        key_lit(&key)
-                    )
+                    // The optimistic check Apply runs: each cell still holds
+                    // the value the user saw.
+                    let mut conds = vec![format!("{} = {}", sql::ident(&key_column.name), key_lit(&key))];
+                    conds.extend(expected.iter().map(|(name, old)| match old {
+                        None => format!("{} IS NULL", sql::ident(name)),
+                        v => format!("{} = {}", sql::ident(name), sql::literal(col(name), v)),
+                    }));
+                    format!("UPDATE {} SET {} WHERE {};", table.sql(), set.join(", "), conds.join(" AND "))
                 }
                 RowChange::Delete { key } => {
                     format!("DELETE FROM {} WHERE {} = {};", table.sql(), sql::ident(&key_column.name), key_lit(&key))
@@ -205,6 +220,7 @@ impl ChangeSet {
 
     pub fn clear(&mut self) {
         self.edits.clear();
+        self.expected.clear();
         self.deletes.clear();
     }
 }
@@ -276,7 +292,7 @@ mod tests {
         assert_eq!(
             sql,
             vec![
-                "UPDATE public.users SET plan = 'team', mrr = 100 WHERE id = 7;",
+                "UPDATE public.users SET plan = 'team', mrr = 100 WHERE id = 7 AND plan = 'pro' AND mrr = 0;",
                 "DELETE FROM public.users WHERE id = 9;",
             ]
         );

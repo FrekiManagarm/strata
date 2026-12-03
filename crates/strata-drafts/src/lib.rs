@@ -331,26 +331,35 @@ pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSe
     let mut out = vec![];
     for change in changes.changes(columns) {
         match change {
-            RowChange::Update { key, cells } => {
+            RowChange::Update { key, cells, expected } => {
                 let mut params = vec![];
                 let mut set = vec![];
+                let column = |name: &str| columns.iter().find(|c| c.name == name).ok_or_else(|| format!("unknown column {name}"));
                 for (name, value) in cells {
-                    let column = columns
-                        .iter()
-                        .find(|c| c.name == name)
-                        .ok_or_else(|| format!("unknown column {name}"))?;
+                    let c = column(&name)?;
                     params.push(value);
-                    set.push(format!("{} = {}", ident(&name), cast(params.len(), column)));
+                    set.push(format!("{} = {}", ident(&name), cast(params.len(), c)));
                 }
                 params.push(Some(key.clone()));
+                let mut conds = vec![format!("{} = {}", ident(&key_column.name), cast(params.len(), key_column))];
+                // Optimistic concurrency: each edited cell must still hold
+                // the value the user saw, compared in the exact text Strata
+                // read it as. `format('%s', …)` uses the type's output
+                // function (what the grid showed: `t` for a bool, `ab ` for
+                // a char(3)), unlike a `::text` cast; it also works for types
+                // without `=` (json, xml, point). NULL is kept apart because
+                // format() prints it as ''.
+                for (name, old) in expected {
+                    column(&name)?;
+                    params.push(old);
+                    let c = ident(&name);
+                    conds.push(format!(
+                        "(CASE WHEN {c} IS NULL THEN NULL ELSE format('%s', {c}) END) IS NOT DISTINCT FROM ${}::text",
+                        params.len()
+                    ));
+                }
                 out.push(Statement {
-                    sql: format!(
-                        "UPDATE {} SET {} WHERE {} = {}",
-                        table.sql(),
-                        set.join(", "),
-                        ident(&key_column.name),
-                        cast(params.len(), key_column)
-                    ),
+                    sql: format!("UPDATE {} SET {} WHERE {}", table.sql(), set.join(", "), conds.join(" AND ")),
                     params,
                     key,
                 });
@@ -469,8 +478,8 @@ mod tests {
             statements,
             vec![
                 Statement {
-                    sql: r#"UPDATE public."user" SET plan = $1::text::public.plan_t WHERE id = $2::text::bigint"#.into(),
-                    params: vec![None, Some("7".into())],
+                    sql: r#"UPDATE public."user" SET plan = $1::text::public.plan_t WHERE id = $2::text::bigint AND (CASE WHEN plan IS NULL THEN NULL ELSE format('%s', plan) END) IS NOT DISTINCT FROM $3::text"#.into(),
+                    params: vec![None, Some("7".into()), Some("pro".into())],
                     key: "7".into(),
                 },
                 Statement {
