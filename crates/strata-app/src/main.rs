@@ -21,6 +21,15 @@ use crate::backend::MockBackend;
 gpui_kit::actions!(strata, [Quit]);
 
 fn main() {
+    // `strata mcp` is the relay agents launch: no window, no GPUI.
+    if std::env::args().nth(1).as_deref() == Some("mcp") {
+        if let Err(e) = strata_mcp::run() {
+            eprintln!("strata mcp: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {

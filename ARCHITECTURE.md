@@ -1,15 +1,18 @@
 # Strata architecture
 
 Strata is a native Postgres client built with [GPUI](https://gpui-kit.com)
-through `gpui-kit`. It is a Cargo workspace: the binary lives in `src/`, the
-logic in `crates/`. Everything depends inwards:
+through `gpui-kit`. It is a Cargo workspace (`crates/`) producing one binary, `strata`,
+with two modes: `strata` opens the app, `strata mcp` is the relay agents launch.
+Everything depends inwards:
 
 ```text
-src/                      the `strata` binary (GPUI)
+crates/strata-app/src/    the `strata` binary (GPUI)
   app/      the window: routing, overlays, keyboard shortcuts, sidebar
   views/    one GPUI entity per screen (data, console, agents, vectors…)
   ui/       design tokens, shared components, SQL highlighting
   backend/  the `Backend` trait the views call + `MockBackend`
+     │
+crates/strata-mcp/        `strata mcp`: stdio ↔ local socket relay (stub for now)
      │
 crates/strata-db/         Postgres driver: own tokio runtime, introspection,
      │                    reads in READ ONLY transactions, Apply in one transaction
@@ -23,6 +26,7 @@ crates/strata-core/       plain Rust: tables, drafts, SQL helpers, connections, 
 | `strata-core`   | no   | no    | Types and rules. Unit-tested (`cargo test`).           |
 | `strata-drafts` | no   | no    | Statement classification and Apply SQL. Unit-tested.   |
 | `strata-db`     | no   | yes   | Blocking API over a private tokio runtime.             |
+| `strata-mcp`    | no   | later | MCP relay to the running app. Stub until step 6.       |
 | `backend/`      | `spawn` only | no | Data access, run off the UI thread.          |
 | `ui/`           | yes  | no    | How things look. No state.                             |
 | `views/`        | yes  | no    | Screen state and rendering. Talk to the backend.       |
