@@ -10,6 +10,7 @@
 
 pub mod keymap;
 pub mod sidebar;
+pub mod update;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -28,6 +29,7 @@ use strata_core::catalog::{self, CatalogNode};
 use strata_core::table::TableRef;
 use keymap::{Command, command_for};
 use sidebar::{Sidebar, SidebarEvent};
+use update::UpdateNotice;
 
 /// The main screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -62,6 +64,7 @@ pub struct Workspace {
     /// the reload finished).
     open_when_loaded: Option<String>,
     overlay: Option<Overlay>,
+    update: Entity<UpdateNotice>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -72,6 +75,7 @@ impl Workspace {
         let console = cx.new(|cx| ConsoleView::new(window, cx));
         let agents = cx.new(|cx| AgentsView::new(window, cx));
         let vectors = cx.new(|cx| VectorsView::new(window, cx));
+        let update = cx.new(UpdateNotice::new);
         let welcome = cx.new(|cx| WelcomeView::new(window, cx));
 
         let subscriptions = vec![
@@ -102,6 +106,7 @@ impl Workspace {
             show_welcome: false,
             open_when_loaded: None,
             overlay: None,
+            update,
             _subscriptions: subscriptions,
         }
     }
@@ -413,6 +418,7 @@ impl Render for Workspace {
             .capture_key_down(cx.listener(Self::on_key))
             .child(self.sidebar.clone())
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(screen))
+            .child(self.update.clone())
             .children(overlay)
     }
 }

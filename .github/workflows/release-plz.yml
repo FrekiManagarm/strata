@@ -1,0 +1,126 @@
+name: Release
+
+# On every push to main:
+# - release-plz keeps a "chore: release" PR open that bumps the workspace
+#   version and CHANGELOG.md from the Conventional Commits since the last tag.
+# - once that PR is merged, release-plz tags `vX.Y.Z` and creates the GitHub
+#   Release, then the jobs below build `strata` per target and attach
+#   `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, which the app's
+#   self-update (crates/strata-app/src/app/update.rs) downloads.
+#
+# Everything is in one workflow on purpose: a release created with the default
+# GITHUB_TOKEN does not trigger other workflows (`on: release`).
+#
+# Repo setting needed: Settings → Actions → General → "Allow GitHub Actions to
+# create and approve pull requests".
+
+on:
+  push:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: Tag and GitHub Release
+    if: github.repository_owner == 'FrekiManagarm'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: read
+    outputs:
+      created: ${{ steps.release-plz.outputs.releases_created }}
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - id: release-plz
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - id: tag
+        if: steps.release-plz.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release-plz.outputs.releases }}
+        run: echo "tag=$(jq -r '.[] | select(.package_name == "strata-app") | .tag' <<< "$RELEASES")" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: release
+    if: needs.release.outputs.created == 'true' && needs.release.outputs.tag != ''
+    runs-on: macos-latest
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.release.outputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - name: Build
+        run: cargo build --release --locked -p strata-app --target ${{ matrix.target }}
+      - name: Package
+        # The binary sits at the archive root: self_update looks for `strata` there,
+        # and picks the asset whose name contains the running build's target.
+        run: |
+          name="strata-${{ needs.release.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          tar -czf "$name" -C "target/${{ matrix.target }}/release" strata
+          echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: ${{ env.ARCHIVE }}
+
+  publish:
+    name: Attach binaries
+    needs: [release, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums and upload
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release.outputs.tag }}
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+          gh release upload "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+
+  release-pr:
+    name: Release PR
+    if: github.repository_owner == 'FrekiManagarm'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+    concurrency:
+      group: release-plz-${{ github.ref }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

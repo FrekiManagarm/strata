@@ -1,0 +1,40 @@
+# release-plz: versioning and GitHub Releases (see .github/workflows/release-plz.yml).
+#
+# Every crate inherits `[workspace.package] version`, so they move together.
+# Nothing goes to crates.io: versions come from git tags (`git_only`), and only
+# `strata-app` (the `strata` binary) gets a tag `vX.Y.Z`, a GitHub Release and
+# the changelog, fed by the commits of every crate.
+
+[workspace]
+git_only = true
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+semver_check = false
+
+[[package]]
+name = "strata-app"
+version_group = "strata"
+changelog_update = true
+changelog_path = "CHANGELOG.md"
+changelog_include = ["strata-core", "strata-db", "strata-drafts", "strata-mcp"]
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "v{{ version }}"
+
+[[package]]
+name = "strata-core"
+version_group = "strata"
+
+[[package]]
+name = "strata-db"
+version_group = "strata"
+
+[[package]]
+name = "strata-drafts"
+version_group = "strata"
+
+[[package]]
+name = "strata-mcp"
+version_group = "strata"
