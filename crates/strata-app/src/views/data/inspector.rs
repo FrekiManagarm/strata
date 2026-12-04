@@ -144,7 +144,7 @@ impl DataView {
             .selected
             .clone()
             .filter(|k| self.stored_row(k).is_some())
-            .or_else(|| data.rows.first().map(|r| data.key_of(r)));
+            .or_else(|| (!data.rows.is_empty()).then(|| data.key_at(0)));
         let Some(key) = key else {
             return div().into_any_element();
         };
@@ -306,6 +306,13 @@ impl DataView {
             .map(|(_, refs)| refs.clone())
             .unwrap_or_default();
 
+        let references_error = self.references_error.as_ref().filter(|(k, _)| *k == key).map(|(_, e)| e.clone());
+        let read_only = data.read_only_reason();
+        // `id = 42`, or the row's position when it has no single-column key.
+        let title = match data.single_key() {
+            Some(k) => format!("{} = {key}", data.columns[k].name),
+            None => key.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()).map_or(key.clone(), |i| format!("#{}", i + 1)),
+        };
         let (k_del, k_restore) = (key.clone(), key.clone());
         div()
             .id("inspector")
@@ -328,13 +335,13 @@ impl DataView {
                     .items_center()
                     .gap(px(8.))
                     .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("Row"))
-                    .child(mono_text(format!("{} = {key}", data.key_column().name), 13., CELL))
+                    .child(mono_text(title, 13., CELL))
                     .child(
                         div()
                             .ml_auto()
                             .flex()
                             .gap(px(2.))
-                            .when(!deleted, |d| {
+                            .when(!deleted && read_only.is_none(), |d| {
                                 d.child(
                                     row_icon_btn("insp-edit", IconName::Pencil, false)
                                         .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
@@ -344,7 +351,7 @@ impl DataView {
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&k_del, cx))),
                                 )
                             })
-                            .when(deleted, |d| {
+                            .when(deleted && read_only.is_none(), |d| {
                                 d.child(
                                     row_icon_btn("insp-restore", IconName::Undo2, false)
                                         .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&k_restore, cx))),
@@ -395,6 +402,16 @@ impl DataView {
                         }))),
                 )
             })
+            .children(references_error.map(|e| {
+                div()
+                    .id("references-error")
+                    .test_support()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(text("Foreign keys pointing here", 12., SUBTLE))
+                    .child(text(format!("Couldn't load them: {e}"), 12., RED_SOFT))
+            }))
             .when(!references.is_empty(), |el| {
                 el.child(
                     div()

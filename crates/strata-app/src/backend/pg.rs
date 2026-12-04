@@ -184,8 +184,11 @@ impl Backend for PgBackend {
     }
 
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
-        let (_, params) = self.connection(&table.connection)?;
-        Ok(self.db.fetch_table(&params, table, query)?)
+        let (saved, params) = self.connection(&table.connection)?;
+        let mut data = self.db.fetch_table(&params, table, query)?;
+        // The grid offers no edits where Apply would be refused anyway.
+        data.read_only = saved.read_only();
+        Ok(data)
     }
 
     fn references(&self, table: &TableRef, key: &str) -> Result<Vec<Reference>> {
@@ -362,7 +365,9 @@ mod tests {
         let users = find_table(&catalog, "users").expect("strata_app.users in the explorer");
         assert_eq!(users.connection, "live");
 
-        assert_eq!(backend.fetch_table(&users, &TableQuery::default()).unwrap().rows.len(), 4);
+        let page = backend.fetch_table(&users, &TableQuery::default()).unwrap();
+        assert_eq!(page.rows.len(), 4);
+        assert_eq!(page.read_only_reason(), None);
         let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_app.users").unwrap() else {
             panic!("expected rows")
         };
@@ -380,6 +385,10 @@ mod tests {
             panic!("a prod write must fail")
         };
         assert!(e.message.contains("read-only"), "{}", e.message);
+        // ...and the grid shows its rows as read-only.
+        let on_prod = users.clone().on("live-prod");
+        let page = backend.fetch_table(&on_prod, &TableQuery::default()).unwrap();
+        assert_eq!(page.read_only_reason(), Some(strata_core::table::ReadOnly::Connection));
         std::fs::remove_dir_all(dir).ok();
     }
 

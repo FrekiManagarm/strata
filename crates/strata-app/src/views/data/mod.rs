@@ -38,7 +38,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::query::{Filter, Sort, TableQuery};
 use strata_core::sql;
-use strata_core::table::{Column, Reference, Row, RowKey, TableData, TableRef, paging_key};
+use strata_core::table::{Column, ReadOnly, Reference, Row, RowKey, TableData, TableRef, paging_key};
 use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
@@ -106,6 +106,9 @@ enum Toast {
 }
 
 pub struct DataView {
+    /// No table opened yet: the screen shows how to open one, and `table`
+    /// and `tabs` hold a placeholder that is never loaded.
+    blank: bool,
     /// The left pane's active table (always `tabs.left_active`).
     table: TableRef,
     tabs: Tabs,
@@ -156,6 +159,8 @@ pub struct DataView {
     inspector_open: bool,
     /// Foreign keys pointing at the selected row, once loaded.
     references: Option<(RowKey, Vec<Reference>)>,
+    /// Why they couldn't be loaded, for that row.
+    references_error: Option<(RowKey, String)>,
     /// Set while the inspector is in edit mode.
     editor: Option<RowEditor>,
 
@@ -184,12 +189,15 @@ impl DataView {
                 _ => {}
             }
         });
+        let start = backend::get(cx).start_view();
+        let table = start.as_ref().map_or_else(|| TableRef::new("", ""), |s| s.table.clone());
         let mut this = Self {
+            blank: start.is_none(),
             where_input,
             custom_where: String::new(),
             _where_events,
-            table: TableRef::new("public", "users"),
-            tabs: Tabs::new(TableRef::new("public", "users")),
+            tabs: Tabs::new(table.clone()),
+            table,
             parked: HashMap::new(),
             catalog: vec![],
             popup: None,
@@ -199,11 +207,8 @@ impl DataView {
             follow: true,
             dragging_tab: false,
             suggested_filters: vec![],
-            active_filters: vec!["plan_paid".into()],
-            sort: Some(Sort {
-                column: "created_at".into(),
-                descending: true,
-            }),
+            active_filters: vec![],
+            sort: None,
             data: None,
             loading: false,
             load_error: None,
@@ -211,29 +216,52 @@ impl DataView {
             loading_more: false,
             generation: 0,
             grid_scroll: UniformListScrollHandle::new(),
-            selected: Some("100226".into()),
+            selected: None,
             inspector_open: true,
             references: None,
+            references_error: None,
             editor: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
             show_pending_sql: false,
             toast: None,
         };
-        this.load_filters(cx);
-        this.reload(cx);
+        if let Some(start) = start {
+            this.active_filters = start.active_filters;
+            this.sort = start.sort;
+            this.selected = start.selected;
+            this.load_filters(cx);
+            this.reload(cx);
+        }
         this
     }
 
     /// Open `table` in a tab of the focused pane, or switch to its tab.
     pub fn open_table(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blank {
+            // The first table takes the placeholder's place.
+            self.blank = false;
+            let placeholder = self.table.clone();
+            self.tabs = Tabs::new(table);
+            self.sync_tabs(window, cx);
+            self.parked.remove(&placeholder);
+            return;
+        }
         self.tabs.open(table);
         self.sync_tabs(window, cx);
     }
 
-    /// The table in the focused pane.
-    pub fn current_table(&self) -> &TableRef {
-        self.tabs.active(self.tabs.focus).unwrap_or(&self.table)
+    /// The table in the focused pane, once one is open.
+    pub fn current_table(&self) -> Option<&TableRef> {
+        if self.blank {
+            return None;
+        }
+        Some(self.tabs.active(self.tabs.focus).unwrap_or(&self.table))
+    }
+
+    /// Why the left table's rows can't be edited, or `None` when they can.
+    fn read_only(&self) -> Option<ReadOnly> {
+        self.data.as_ref()?.read_only_reason()
     }
 
     pub fn set_catalog(&mut self, catalog: Vec<CatalogNode>, cx: &mut Context<Self>) {
@@ -272,6 +300,7 @@ impl DataView {
         self.data = None;
         self.load_error = None;
         self.references = None;
+        self.references_error = None;
         self.editor = None;
         self.show_pending_sql = false;
         self.toast = None;
@@ -335,8 +364,8 @@ impl DataView {
                 Ok(data) => {
                     this.loading = false;
                     this.load_error = None;
-                    if this.selected.is_none() {
-                        this.selected = data.rows.first().map(|r| data.key_of(r));
+                    if this.selected.is_none() && !data.rows.is_empty() {
+                        this.selected = Some(data.key_at(0));
                     }
                     this.next_page = next_query(&query, &data, data.rows.len());
                     this.data = Some(data);
@@ -404,10 +433,30 @@ impl DataView {
         if self.references.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
+        // Foreign keys point at a single-column key; positional row ids
+        // (tables without one) mean nothing to the server.
+        if self.data.as_ref().is_some_and(|d| d.single_key().is_none()) {
+            self.references = Some((key, vec![]));
+            self.references_error = None;
+            return;
+        }
         let table = self.table.clone();
-        let k = key.clone();
-        backend::spawn(cx, move |b| b.references(&table, &k), move |this, result, cx| {
-            this.references = Some((key, result.unwrap_or_default()));
+        let (t, k) = (table.clone(), key.clone());
+        backend::spawn(cx, move |b| b.references(&t, &k), move |this, result, cx| {
+            // Another table since: the same key may exist there too.
+            if this.table != table {
+                return;
+            }
+            match result {
+                Ok(refs) => {
+                    this.references_error = None;
+                    this.references = Some((key, refs));
+                }
+                Err(e) => {
+                    this.references_error = Some((key.clone(), format!("{e:#}")));
+                    this.references = Some((key, vec![]));
+                }
+            }
             this.sync_side(cx);
             cx.notify();
         });
@@ -470,6 +519,9 @@ impl DataView {
     }
 
     fn toggle_delete(&mut self, key: &str, cx: &mut Context<Self>) {
+        if self.read_only().is_some() {
+            return;
+        }
         self.remember_original(key);
         self.changes.toggle_delete(key);
         self.editor = None;
@@ -478,6 +530,9 @@ impl DataView {
     }
 
     fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.read_only().is_some() {
+            return;
+        }
         let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
             return;
         };
@@ -492,6 +547,9 @@ impl DataView {
     /// Move the inspector's edits into the changeset. Does nothing while a
     /// field is invalid (the inspector shows why).
     fn save_draft(&mut self, cx: &mut Context<Self>) {
+        if self.read_only().is_some() {
+            return;
+        }
         let (Some(editor), Some(data)) = (self.editor.as_ref(), self.data.as_ref()) else {
             return;
         };
@@ -518,10 +576,14 @@ impl DataView {
     /// What the Apply dialog needs, or `None` when nothing is pending.
     pub fn apply_request(&self) -> Option<ApplyRequest> {
         let data = self.data.as_ref()?;
+        if data.read_only_reason().is_some() {
+            return None;
+        }
+        let key_index = data.single_key()?;
         (!self.changes.is_empty()).then(|| ApplyRequest {
             table: self.table.clone(),
             columns: data.columns.clone(),
-            key_index: data.key_index(),
+            key_index,
             changes: self.changes.clone(),
             originals: self.originals.clone(),
         })
@@ -672,13 +734,17 @@ impl DataView {
 
     fn pending_sql(&self) -> Option<String> {
         let data = self.data.as_ref()?;
-        let lines = self.changes.to_sql(&self.table, &data.columns, data.key_column());
+        let key_column = &data.columns[data.single_key()?];
+        let lines = self.changes.to_sql(&self.table, &data.columns, key_column);
         Some(sql::transaction(&lines))
     }
 }
 
 impl CommandTarget for DataView {
     fn handle_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.blank {
+            return false;
+        }
         match command {
             Command::Dismiss if self.popup.is_some() => {
                 self.popup = None;
@@ -703,6 +769,20 @@ impl CommandTarget for DataView {
 
 impl Render for DataView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.blank {
+            return div()
+                .id("data-empty")
+                .test_support()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .child(text("No table open", 14., STRONG))
+                .child(text("Pick a table in the explorer, or press ⌘K to search for one.", 13., SUBTLE))
+                .into_any_element();
+        }
         let query_sql = self.query().to_sql(&self.table);
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
@@ -748,6 +828,7 @@ impl Render for DataView {
                 div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().bg(c(PANEL)).child(sql_text(s)))
             }))
             .child(self.render_footer(cx))
+            .into_any_element()
     }
 }
 

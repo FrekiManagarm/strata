@@ -12,13 +12,13 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 
 use super::fixtures::{self, UserFixture};
-use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry};
+use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
-use strata_core::query::{Filter, Page, TableQuery};
+use strata_core::query::{Filter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
 use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, paging_key};
 use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
@@ -84,6 +84,19 @@ fn filter_matches(filter: &Filter, row: &Row, cols: &[Column]) -> bool {
 impl Backend for MockBackend {
     fn catalog(&self) -> Result<Vec<CatalogNode>> {
         Ok(self.state().catalog.clone())
+    }
+
+    /// The demo opens on paid users, newest first, one row selected.
+    fn start_view(&self) -> Option<StartView> {
+        Some(StartView {
+            table: fixtures::users_table(),
+            active_filters: vec!["plan_paid".into()],
+            sort: Some(Sort {
+                column: "created_at".into(),
+                descending: true,
+            }),
+            selected: Some("100226".into()),
+        })
     }
 
     fn suggested_filters(&self, table: &TableRef) -> Vec<Filter> {
@@ -152,6 +165,7 @@ impl Backend for MockBackend {
                 size_bytes: 412 * 1024 * 1024,
             },
             elapsed_ms: 18,
+            read_only: false,
         })
     }
 

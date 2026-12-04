@@ -89,6 +89,14 @@ through the `views::CommandTarget` trait.
   data-modifying CTE) and the whole query by `analyze`, then runs in a
   `READ ONLY` transaction. The statement shown above the grid is
   `TableQuery::to_sql`.
+- **Read-only tables.** Rows are edited by their primary key, so only
+  tables with a single-column one are editable (`TableData::read_only_reason`).
+  Composite keys, no key, no columns, or a read-only connection (prod): the
+  grid shows a lock badge and offers no edit or delete, and `apply_statements`
+  refuses them too. Such rows are identified by position (`#3`), which never
+  reaches SQL.
+- **Start.** The screen is empty until a table is opened, unless the backend
+  supplies a `StartView` (the mock does, for the demo).
 - **UI tests.** `views/data/grid_tests.rs` drives the real grid in a headless
   window (`gpui-kit` `test-support`): wheel scrolling, page loading, stale
   pages under randomized task order, the WHERE field.

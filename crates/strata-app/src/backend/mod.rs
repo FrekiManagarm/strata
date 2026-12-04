@@ -28,7 +28,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, TableQuery};
+use strata_core::query::{Filter, Sort, TableQuery};
 use strata_core::table::{Reference, RowKey, TableData, TableRef};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
@@ -67,6 +67,16 @@ pub struct ApplyReport {
     pub deleted: usize,
 }
 
+/// The table the data screen opens at launch, with its query and selection.
+#[derive(Clone, Debug)]
+pub struct StartView {
+    pub table: TableRef,
+    /// Ids of the suggested filters to turn on.
+    pub active_filters: Vec<String>,
+    pub sort: Option<Sort>,
+    pub selected: Option<RowKey>,
+}
+
 /// A connection the agents panel can grant access to.
 #[derive(Clone, Debug)]
 pub struct AgentAccessEntry {
@@ -83,6 +93,11 @@ pub trait Backend: Send + Sync + 'static {
     fn catalog(&self) -> Result<Vec<CatalogNode>>;
 
     // ---- data viewer
+    /// What the data screen shows at launch. `None` (the default): nothing
+    /// until the user opens a table; no table is assumed to exist.
+    fn start_view(&self) -> Option<StartView> {
+        None
+    }
     /// Filters worth offering as chips for `table`.
     fn suggested_filters(&self, table: &TableRef) -> Vec<Filter>;
     /// One page of `table` for `query`.

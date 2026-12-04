@@ -56,6 +56,9 @@ pub struct Sidebar {
     /// Whether the current table's columns are shown under it.
     peek: bool,
     views_open: bool,
+    /// No database connected yet: the views are disabled and "New
+    /// connection" stands out.
+    welcome: bool,
     search: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
@@ -96,6 +99,7 @@ impl Sidebar {
             current: None,
             peek: true,
             views_open: false,
+            welcome: false,
             search,
             _subscriptions: subscriptions,
         };
@@ -126,6 +130,12 @@ impl Sidebar {
 
     pub fn set_route(&mut self, route: Route, cx: &mut Context<Self>) {
         self.route = route;
+        cx.notify();
+    }
+
+    /// Disable the views while the welcome screen is shown.
+    pub fn set_welcome(&mut self, welcome: bool, cx: &mut Context<Self>) {
+        self.welcome = welcome;
         cx.notify();
     }
 
@@ -287,7 +297,14 @@ impl Sidebar {
             )
             .children(NAV.iter().map(|(route, label, ic, _)| {
                 let route = *route;
-                let on = self.route == route;
+                let on = self.route == route && !self.welcome;
+                if self.welcome {
+                    return rail_button(SharedString::from(format!("rail-{label}")), *ic, false)
+                        .opacity(0.35)
+                        .cursor_not_allowed()
+                        .hover(|s| s.bg(ca(0)).text_color(c(SUBTLE)))
+                        .tooltip(tip(format!("{label}: connect a database first")));
+                }
                 rail_button(SharedString::from(format!("rail-{label}")), *ic, on)
                     .tooltip(tip(*label))
                     .when(route == Route::Agents && self.pending_agents > 0, |d| {
@@ -365,8 +382,8 @@ impl Sidebar {
                     .rounded(px(8.))
                     .border_1()
                     .border_dashed()
-                    .border_color(c(CONTROL))
-                    .text_color(c(SUBTLE))
+                    .border_color(if self.welcome { ca(0x5E6AD2B3) } else { c(CONTROL) })
+                    .text_color(c(if self.welcome { ACCENT_SOFT } else { SUBTLE }))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
                     .child(Icon::new(IconName::Plus).size(px(14.)))
@@ -418,7 +435,16 @@ impl Sidebar {
             )
             .children(NAV.iter().map(|(route, label, ic, key)| {
                 let route = *route;
-                let on = self.route == route;
+                let on = self.route == route && !self.welcome;
+                if self.welcome {
+                    return rail_row(SharedString::from(format!("rail-w-{label}")), false)
+                        .opacity(0.35)
+                        .cursor_not_allowed()
+                        .hover(|s| s.bg(ca(0)))
+                        .child(Icon::new(*ic).size(px(14.)))
+                        .child(*label)
+                        .tooltip(tip("Connect a database first"));
+                }
                 rail_row(SharedString::from(format!("rail-w-{label}")), on)
                     .child(Icon::new(*ic).size(px(14.)))
                     .child(*label)
@@ -528,7 +554,8 @@ impl Sidebar {
                             .rounded(px(8.))
                             .border_1()
                             .border_dashed()
-                            .border_color(c(CONTROL))
+                            .border_color(if self.welcome { ca(0x5E6AD2B3) } else { c(CONTROL) })
+                            .when(self.welcome, |d| d.text_color(c(ACCENT_SOFT)))
                             .child(Icon::new(IconName::Plus).size(px(14.))),
                     )
                     .child("New connection")
@@ -787,7 +814,7 @@ impl Render for Sidebar {
             .h_full()
             .flex()
             .child(self.render_rail(cx))
-            .when(self.route == Route::Data, |d| d.child(self.render_panel(cx)))
+            .when(self.route == Route::Data && !self.welcome, |d| d.child(self.render_panel(cx)))
     }
 }
 
