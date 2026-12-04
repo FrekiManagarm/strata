@@ -20,6 +20,14 @@ pub enum Command {
     Apply,
     /// `⌘↵`: the active view's main action (run query, save draft, search).
     Submit,
+    /// `⌘B`: widen or narrow the rail.
+    ToggleRail,
+    /// `⌘P`: jump to a table (the schema panel's search).
+    JumpToTable,
+    /// `⌘E`: open the SQL console.
+    OpenConsole,
+    /// `⌘\`: split the data viewer, or close the split.
+    ToggleSplit,
 }
 
 /// The command bound to `keystroke`, if any.
@@ -30,6 +38,10 @@ pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
         "escape" => Some(Command::Dismiss),
         "s" if cmd => Some(Command::Apply),
         "enter" if cmd => Some(Command::Submit),
+        "b" if cmd => Some(Command::ToggleRail),
+        "p" if cmd => Some(Command::JumpToTable),
+        "e" if cmd => Some(Command::OpenConsole),
+        "\\" if cmd => Some(Command::ToggleSplit),
         _ => None,
     }
 }

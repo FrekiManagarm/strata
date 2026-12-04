@@ -132,3 +132,233 @@ pub fn columns(nodes: &[CatalogNode]) -> Vec<ColumnEntry<'_>> {
     nodes.iter().for_each(|n| walk(n, None, &mut out));
     out
 }
+
+// ------------------------------------------------------------------ scopes
+//
+// The data screen's navigation reads the tree one level at a time: the rail
+// lists connections, the breadcrumb a connection's databases and schemas,
+// the schema panel one schema's tables. These helpers keep the shape of the
+// tree (connection > database > schema > "tables" folder > table >
+// "columns" folder > column) in one place.
+
+/// A saved connection as the rail shows it.
+pub struct ConnectionEntry<'a> {
+    pub node: &'a CatalogNode,
+    pub environment: Environment,
+}
+
+impl<'a> ConnectionEntry<'a> {
+    /// Name of the saved connection.
+    pub fn name(&self) -> &'a str {
+        &self.node.label
+    }
+
+    /// Whether writes are refused: forced by the environment or set on the
+    /// connection (the backend tags the node's meta with `read-only`).
+    pub fn read_only(&self) -> bool {
+        self.environment.forces_read_only() || self.node.meta.contains("read-only")
+    }
+
+    /// Two letters for the rail's connection tile: `staging` → `ST`.
+    pub fn initials(&self) -> String {
+        initials(&self.node.label)
+    }
+
+    /// The connection's databases.
+    pub fn databases(&self) -> Vec<&'a CatalogNode> {
+        self.node.children.iter().filter(|n| n.kind == NodeKind::Database).collect()
+    }
+
+    /// Why the connection has no tree, when introspection failed.
+    pub fn error(&self) -> Option<&'a CatalogNode> {
+        self.node.children.iter().find(|n| n.id.starts_with("err:"))
+    }
+}
+
+/// Two uppercase letters naming `label`: the first letters of its first two
+/// words when it has several (`prod-eu` → `PE`), else its first two letters.
+pub fn initials(label: &str) -> String {
+    let words: Vec<&str> = label.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let letters: String = match words.as_slice() {
+        [] => String::new(),
+        [one] => one.chars().take(2).collect(),
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+    };
+    letters.to_uppercase()
+}
+
+/// Every saved connection, in tree order, looking inside project folders.
+pub fn connections(nodes: &[CatalogNode]) -> Vec<ConnectionEntry<'_>> {
+    let mut out = vec![];
+    fn walk<'a>(n: &'a CatalogNode, out: &mut Vec<ConnectionEntry<'a>>) {
+        match &n.kind {
+            NodeKind::Connection(env) => out.push(ConnectionEntry {
+                node: n,
+                environment: *env,
+            }),
+            NodeKind::Folder => n.children.iter().for_each(|c| walk(c, out)),
+            _ => {}
+        }
+    }
+    nodes.iter().for_each(|n| walk(n, &mut out));
+    out
+}
+
+/// The schemas of a database node.
+pub fn schemas(database: &CatalogNode) -> Vec<&CatalogNode> {
+    database
+        .children
+        .iter()
+        .filter(|n| n.kind == NodeKind::Folder && n.id.starts_with("s:"))
+        .collect()
+}
+
+/// The child folder of `node` labelled `label` (`tables`, `columns`…).
+fn folder<'a>(node: &'a CatalogNode, label: &str) -> Option<&'a CatalogNode> {
+    node.children.iter().find(|n| n.kind == NodeKind::Folder && n.label == label)
+}
+
+/// The tables of a schema node (views excluded).
+pub fn schema_tables(schema: &CatalogNode) -> Vec<TableEntry<'_>> {
+    folder(schema, "tables").map(|f| tables(&f.children)).unwrap_or_default()
+}
+
+/// The schema's other folders (views, functions, sequences) with how many
+/// objects each holds, and the openable ones among them (views).
+pub fn schema_extras(schema: &CatalogNode) -> Vec<(&CatalogNode, String)> {
+    schema
+        .children
+        .iter()
+        .filter(|n| n.kind == NodeKind::Folder && n.label != "tables")
+        .map(|n| {
+            let count = if n.meta.is_empty() { n.children.len().to_string() } else { n.meta.clone() };
+            (n, count)
+        })
+        .collect()
+}
+
+/// The columns of a table node: `(name, type, badge)`.
+pub fn table_columns(table: &CatalogNode) -> Vec<&CatalogNode> {
+    folder(table, "columns")
+        .map(|f| f.children.iter().filter(|n| matches!(n.kind, NodeKind::Column { .. })).collect())
+        .unwrap_or_default()
+}
+
+/// Where a table sits in the tree.
+pub struct TablePath<'a> {
+    pub connection: ConnectionEntry<'a>,
+    pub database: &'a CatalogNode,
+    pub schema: &'a CatalogNode,
+    pub table: &'a CatalogNode,
+}
+
+/// Find `table` in the tree. A table tagged with a connection is looked for
+/// on that connection only; an untagged one (the mock) on every connection.
+pub fn locate<'a>(nodes: &'a [CatalogNode], table: &TableRef) -> Option<TablePath<'a>> {
+    for connection in connections(nodes) {
+        if !table.connection.is_empty() && connection.name() != table.connection {
+            continue;
+        }
+        for database in connection.databases() {
+            for schema in schemas(database) {
+                let found = schema.children.iter().filter(|f| f.kind == NodeKind::Folder).find_map(|f| {
+                    f.children.iter().find(|n| {
+                        matches!(&n.kind, NodeKind::Table { table: t, .. }
+                            if t.schema == table.schema && t.name == table.name
+                                && (table.connection.is_empty() || t.connection == table.connection))
+                    })
+                });
+                if let Some(node) = found {
+                    return Some(TablePath {
+                        connection: ConnectionEntry {
+                            node: connection.node,
+                            environment: connection.environment,
+                        },
+                        database,
+                        schema,
+                        table: node,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod scope_tests {
+    use super::*;
+
+    fn tree() -> Vec<CatalogNode> {
+        let table = |name: &str, conn: &str| {
+            CatalogNode::new(
+                format!("t:{conn}/{name}"),
+                name,
+                NodeKind::Table {
+                    table: TableRef::new("public", name).on(conn),
+                    vector: false,
+                },
+            )
+            .meta("12")
+            .children(vec![CatalogNode::new(format!("f:{name}:cols"), "columns", NodeKind::Folder).children(vec![
+                CatalogNode::new(format!("col:{name}.id"), "id", NodeKind::Column { badge: Some(Badge::PrimaryKey) }).meta("int8"),
+            ])])
+        };
+        let conn = |name: &str, env: Environment, meta: &str| {
+            CatalogNode::new(format!("c:{name}"), name, NodeKind::Connection(env)).meta(meta).children(vec![
+                CatalogNode::new(format!("d:{name}/app"), "app", NodeKind::Database).children(vec![
+                    CatalogNode::new(format!("s:{name}/public"), "public", NodeKind::Folder).children(vec![
+                        CatalogNode::new("f:tables", "tables", NodeKind::Folder)
+                            .children(vec![table("users", name), table("orders", name)]),
+                        CatalogNode::new("f:views", "views", NodeKind::Folder).meta("2"),
+                    ]),
+                ]),
+            ])
+        };
+        vec![
+            CatalogNode::new("p:acme", "acme", NodeKind::Folder).children(vec![conn("prod-eu", Environment::Prod, "prod")]),
+            conn("local", Environment::Local, "local · read-only"),
+        ]
+    }
+
+    #[test]
+    fn connections_look_inside_projects() {
+        let t = tree();
+        let names: Vec<&str> = connections(&t).iter().map(|c| c.name()).collect();
+        assert_eq!(names, ["prod-eu", "local"]);
+        assert!(connections(&t).iter().all(|c| c.read_only()));
+    }
+
+    #[test]
+    fn initials_take_two_letters() {
+        assert_eq!(initials("staging"), "ST");
+        assert_eq!(initials("prod-eu"), "PE");
+        assert_eq!(initials("my db"), "MD");
+        assert_eq!(initials("x"), "X");
+        assert_eq!(initials(""), "");
+    }
+
+    #[test]
+    fn scopes_follow_the_tree() {
+        let t = tree();
+        let c = &connections(&t)[1];
+        let db = c.databases()[0];
+        let schema = schemas(db)[0];
+        let names: Vec<&str> = schema_tables(schema).iter().map(|e| e.table.name.as_str()).collect();
+        assert_eq!(names, ["users", "orders"]);
+        let extras: Vec<(&str, String)> = schema_extras(schema).iter().map(|(n, k)| (n.label.as_str(), k.clone())).collect();
+        assert_eq!(extras, [("views", "2".to_string())]);
+        assert_eq!(table_columns(schema_tables(schema)[0].node)[0].label, "id");
+    }
+
+    #[test]
+    fn locate_respects_the_connection() {
+        let t = tree();
+        let path = locate(&t, &TableRef::new("public", "orders").on("local")).unwrap();
+        assert_eq!(path.connection.name(), "local");
+        assert_eq!(path.table.label, "orders");
+        // Untagged tables (the mock) match on any connection.
+        assert_eq!(locate(&t, &TableRef::new("public", "users")).unwrap().connection.name(), "prod-eu");
+        assert!(locate(&t, &TableRef::new("public", "nope")).is_none());
+    }
+}
