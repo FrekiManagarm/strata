@@ -59,6 +59,27 @@ applied or rejected from the agent review screen.
 `⌘K` and `Esc` on overlays itself and forwards the rest to the active screen
 through the `views::CommandTarget` trait.
 
+## Data grid
+
+- **Pages.** `TableQuery` fetches 500 rows at a time (`page_sql` asks for 501
+  to know if more follow). With no sort, or a sort on a single-column primary
+  key, the next page starts after the last key (`WHERE id > '500'::bigint`);
+  any other sort uses `OFFSET` with the key as a tie-breaker.
+- **Virtualized.** `views/data/grid.rs` renders rows through `uniform_list`:
+  only visible rows are built. When fewer than 100 loaded rows remain below
+  the view, `DataView::load_more_if_needed` fetches the next page. A
+  generation counter drops pages that belong to an older table, filter or
+  sort.
+- **Filters.** Chips plus a free-form `WHERE` field (Enter applies, empty
+  clears). Each condition is checked by `strata_drafts::check_condition`
+  (a plain expression: no `UNION`, extra clauses, second statement or
+  data-modifying CTE) and the whole query by `analyze`, then runs in a
+  `READ ONLY` transaction. The statement shown above the grid is
+  `TableQuery::to_sql`.
+- **UI tests.** `views/data/grid_tests.rs` drives the real grid in a headless
+  window (`gpui-kit` `test-support`): wheel scrolling, page loading, stale
+  pages under randomized task order, the WHERE field.
+
 ## Backends
 
 `main.rs` installs `backend::PgBackend` by default, or `MockBackend` with
@@ -75,13 +96,26 @@ through the `views::CommandTarget` trait.
   connection of the last table opened (first saved one by default). Agent
   sessions and the vector explorer are still served by the mock.
 
-### Tests against a real Postgres
+## Tests
 
-```sh
-export STRATA_TEST_DATABASE_URL=postgres://user:pw@localhost:5432/scratch
-cargo test -p strata-db --test live   # creates the strata_live schema
-cargo test -p strata-app              # PgBackend end to end on that schema
-```
+`scripts/test-all.sh` runs everything, starting a throwaway Postgres (local
+binaries or Docker) unless `STRATA_TEST_DATABASE_URL` is set. CI
+(`.github/workflows/ci.yml`) runs the same on every PR: core crates with a
+Postgres service on Linux, the app and its UI tests on macOS.
+
+| Layer | Where | Checks |
+| ----- | ----- | ------ |
+| Unit | `#[cfg(test)]` in each crate | domain rules, parsing, formatting |
+| SQL snapshots | `strata-drafts/tests/sql_snapshots.rs` | every generated statement (`insta`; update with `INSTA_UPDATE=always`, review the diff) |
+| Properties / fuzz | `strata-drafts/tests/properties.rs` | identifiers, literals, cursors round-trip through the real parser; grid filters can't escape (`PROPTEST_CASES` for longer runs) |
+| Console rules | `strata-drafts/tests/console_classification.rs` | what happens to each kind of statement |
+| Live Postgres | `strata-db/tests/live*.rs` | round trip, pagination, 33 types, awkward names, optimistic concurrency, read-only enforcement, injection, timeouts |
+| Backend rules | `strata-app/src/backend/pg.rs` | prod / unknown / read-only never apply, agents never write to prod, no secrets on disk |
+| UI | `strata-app/src/views/data/grid_tests.rs` | headless window: virtualization, scrolling, stale pages, WHERE, sort, delete/restore, Apply |
+
+The live tests are skipped without `STRATA_TEST_DATABASE_URL`. Each file
+works in its own `strata_*` schema, which it drops and recreates: never
+point them at a database you care about.
 
 ## Adding a screen
 

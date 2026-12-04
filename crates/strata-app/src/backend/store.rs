@@ -105,9 +105,14 @@ impl Store {
                 .config_dir()
                 .to_path_buf(),
         };
-        Ok(Self {
-            path: dir.join("connections.toml"),
-        })
+        Ok(Self::in_dir(dir))
+    }
+
+    /// The store kept in `dir`.
+    pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        Self {
+            path: dir.into().join("connections.toml"),
+        }
     }
 
     pub fn list(&self) -> Result<Vec<SavedConnection>> {

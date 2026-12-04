@@ -1,0 +1,357 @@
+//! UI tests for the data grid, in a headless GPUI window: real rendering,
+//! real wheel events, a fake backend serving a 1200-row table.
+
+use std::sync::Mutex;
+
+use anyhow::{Result, bail};
+use gpui_kit::test::TestWindowExt;
+use gpui_kit::{AppContext, Entity, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size};
+
+use super::DataView;
+use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry};
+use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::catalog::CatalogNode;
+use strata_core::changeset::ChangeSet;
+use strata_core::connection::{ConnectionConfig, ServerInfo};
+use strata_core::console::QueryOutcome;
+use strata_core::query::{Filter, Page, TableQuery};
+use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
+use strata_core::vectors::{NeighborQuery, VectorSearch};
+
+const TOTAL: usize = 1200;
+
+/// Serves `public.big`: ids 1..=1200, paged like Postgres would. Records
+/// every query it receives.
+#[derive(Default)]
+struct BigTable {
+    queries: Mutex<Vec<TableQuery>>,
+}
+
+impl Backend for BigTable {
+    fn catalog(&self) -> Result<Vec<CatalogNode>> {
+        Ok(vec![])
+    }
+    fn suggested_filters(&self, _: &TableRef) -> Vec<Filter> {
+        vec![]
+    }
+    fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
+        self.queries.lock().unwrap().push(query.clone());
+        let mut id = Column::new("id", "int8", ColumnKind::Number).primary_key();
+        id.sql_type = "bigint".into();
+        let columns = vec![id, Column::new("name", "text", ColumnKind::Text)];
+        let start = match &query.page {
+            Page::First => 0,
+            Page::After(last) => last.parse::<usize>()?,
+            Page::Offset(n) => *n,
+        };
+        // Understands one kind of condition, `id > N`; refuses anything
+        // with a `;` like strata-db refuses a second statement.
+        let mut min = 0;
+        for f in &query.filters {
+            if f.sql.contains(';') {
+                bail!("The filters don't form a valid read query. Nothing was run.");
+            }
+            if let Some(n) = f.sql.strip_prefix("id > ") {
+                min = n.trim().parse()?;
+            }
+        }
+        let mut rows: Vec<Row> = (start.max(min) + 1..=TOTAL)
+            .take(query.limit + 1)
+            .map(|i| Row { values: vec![Some(i.to_string()), Some(format!("row {i}"))] })
+            .collect();
+        let has_more = rows.len() > query.limit;
+        rows.truncate(query.limit);
+        Ok(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more })
+    }
+    fn references(&self, _: &TableRef, _: &str) -> Result<Vec<Reference>> {
+        Ok(vec![])
+    }
+    fn preview_apply(&self, _: &TableRef, _: &ChangeSet) -> Result<ApplyPreview> {
+        Ok(ApplyPreview::default())
+    }
+    fn apply(&self, _: &TableRef, _: &ChangeSet) -> Result<ApplyReport> {
+        bail!("not in this test")
+    }
+    fn run_sql(&self, _: &str, _: &str) -> Result<QueryOutcome> {
+        bail!("not in this test")
+    }
+    fn query_history(&self) -> Vec<HistoryEntry> {
+        vec![]
+    }
+    fn saved_queries(&self) -> Vec<String> {
+        vec![]
+    }
+    fn test_connection(&self, _: &ConnectionConfig) -> Result<ServerInfo> {
+        bail!("not in this test")
+    }
+    fn save_connection(&self, _: &ConnectionConfig) -> Result<()> {
+        bail!("not in this test")
+    }
+    fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
+        Ok(vec![])
+    }
+    fn resolve_session(&self, _: &str, _: Resolution) -> Result<()> {
+        Ok(())
+    }
+    fn agent_access(&self) -> Vec<AgentAccessEntry> {
+        vec![]
+    }
+    fn set_agent_access(&self, _: &str, _: Access) -> Result<()> {
+        Ok(())
+    }
+    fn nearest_neighbors(&self, _: &TableRef, _: &NeighborQuery) -> Result<VectorSearch> {
+        bail!("not in this test")
+    }
+}
+
+fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::install(cx);
+        backend::install(BigTable::default(), cx);
+    });
+    let (window, view) = cx.update(|cx| {
+        let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1280.), px(800.)) };
+        gpui_kit::open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            |window, cx| cx.new(|cx| DataView::new(window, cx)),
+        )
+        .expect("open test window")
+    });
+    let handle: gpui_kit::AnyWindowHandle = window.into();
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", "big"), window, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    (handle, view)
+}
+
+fn loaded(view: &Entity<DataView>, cx: &mut TestAppContext) -> usize {
+    view.read_with(cx, |v, _| v.data.as_ref().map_or(0, |d| d.rows.len()))
+}
+
+/// Wheel down over the grid, then let the backend answer.
+fn scroll_down(handle: gpui_kit::AnyWindowHandle, rows: f32, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.scroll("grid-viewport", ScrollDelta::Pixels(point(px(0.), px(-32. * rows))), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn grid_renders_only_visible_rows_and_loads_pages_on_scroll(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+
+    // First page: 500 rows loaded, only those on screen are built.
+    assert_eq!(loaded(&view, cx), 500);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("r-1").visible());
+        assert!(window.try_find("r-300").is_none(), "off-screen rows are not built");
+    })
+    .unwrap();
+    assert_eq!(view.read_with(cx, |v, _| v.next_page.clone().map(|q| q.page)), Some(Page::After("500".into())));
+
+    // Halfway down the first page: still far from the end, nothing fetched.
+    scroll_down(handle, 200., cx);
+    assert_eq!(loaded(&view, cx), 500);
+
+    // Near the end of what is loaded: the second page comes in.
+    scroll_down(handle, 250., cx);
+    assert_eq!(loaded(&view, cx), 1000);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("r-1").is_none(), "rows scrolled away are released");
+    })
+    .unwrap();
+
+    // And the last one; then nothing more to ask for.
+    scroll_down(handle, 500., cx);
+    assert_eq!(loaded(&view, cx), TOTAL);
+    assert!(view.read_with(cx, |v, _| v.next_page.is_none()));
+    scroll_down(handle, 500., cx);
+
+    // Every row exactly once, in order.
+    view.read_with(cx, |v, _| {
+        let ids: Vec<usize> = v.data.as_ref().unwrap().rows.iter().map(|r| r.values[0].as_ref().unwrap().parse().unwrap()).collect();
+        assert_eq!(ids, (1..=TOTAL).collect::<Vec<_>>());
+    });
+}
+
+// Several iterations: GPUI's test executor then runs tasks in a seeded
+// random order, so the late page also arrives after the reload.
+#[gpui_kit::test(iterations = 30)]
+fn a_page_for_an_old_query_is_dropped(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    scroll_down(handle, 450., cx);
+    assert_eq!(loaded(&view, cx), 1000);
+
+    // Sorting starts over from the first page, from the top.
+    view.update(cx, |v, cx| {
+        let id = v.data.as_ref().unwrap().columns[0].clone();
+        v.toggle_sort(&id, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(loaded(&view, cx), 500, "a new query replaces the loaded rows");
+
+    // A reload while a next page is in flight: the late page is ignored.
+    view.update(cx, |v, cx| {
+        v.load_more_if_needed(usize::MAX - super::LOAD_AHEAD, cx);
+        v.reload(cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(loaded(&view, cx), 500);
+    view.read_with(cx, |v, _| {
+        let last = v.data.as_ref().unwrap().rows.last().unwrap().values[0].clone();
+        assert_eq!(last.as_deref(), Some("500"), "no stale rows appended");
+        assert!(!v.loading_more);
+    });
+}
+
+#[gpui_kit::test]
+fn typed_where_filters_the_grid_and_errors_show(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let type_where = |text: &str, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click("where", cx);
+            window.press("cmd-a", cx);
+            window.press("backspace", cx);
+            if !text.is_empty() {
+                window.input(text, cx);
+            }
+            window.press("enter", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+
+    type_where("id > 1190", cx);
+    assert_eq!(loaded(&view, cx), 10);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.custom_where, "id > 1190");
+        // The statement shown above the grid carries the condition.
+        assert!(v.query().to_sql(&v.table).contains("WHERE (id > 1190)"), "{}", v.query().to_sql(&v.table));
+        assert!(v.next_page.is_none());
+    });
+
+    // Refused by the backend: the error replaces the grid, nothing loaded.
+    type_where("1; DROP TABLE users", cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.data.is_none());
+        assert!(v.load_error.as_deref().unwrap_or_default().contains("Nothing was run"));
+    });
+
+    // Clearing the field brings every row back.
+    type_where("", cx);
+    assert_eq!(loaded(&view, cx), 500);
+    view.read_with(cx, |v, _| assert!(v.load_error.is_none() && v.custom_where.is_empty()));
+
+    // Another table starts without the condition.
+    type_where("id > 1000", cx);
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", "other"), window, cx)))
+        .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, cx| {
+        assert!(v.custom_where.is_empty());
+        assert_eq!(v.where_input.read(cx).value().as_ref(), "");
+    });
+    assert_eq!(loaded(&view, cx), 500);
+}
+
+#[gpui_kit::test]
+fn clicking_a_header_sorts_from_the_first_page(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let click = |id: &'static str, cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let sort = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.sort.clone().map(|s| (s.column, s.descending)));
+
+    click("th-name", cx);
+    assert_eq!(sort(cx), Some(("name".into(), false)));
+    assert_eq!(loaded(&view, cx), 500);
+    // Sorted on a non-key column: pages continue by OFFSET.
+    assert_eq!(view.read_with(cx, |v, _| v.next_page.clone().map(|q| q.page)), Some(Page::Offset(500)));
+
+    click("th-name", cx);
+    assert_eq!(sort(cx), Some(("name".into(), true)));
+
+    // Back on the key: keyset again.
+    click("th-id", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.next_page.clone().map(|q| q.page)), Some(Page::After("500".into())));
+}
+
+#[gpui_kit::test]
+fn delete_restore_and_apply_from_the_grid(cx: &mut TestAppContext) {
+    use std::cell::Cell;
+    use std::rc::Rc;
+
+    let (handle, view) = open(cx);
+    let confirm_asked = Rc::new(Cell::new(false));
+    let flag = confirm_asked.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::DataEvent, _| {
+            if matches!(event, super::DataEvent::ConfirmApply) {
+                flag.set(true);
+            }
+        })
+        .detach()
+    });
+    let act = |f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App), cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let pending = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.changes.pending_count());
+
+    // ⌘S with nothing pending: no confirmation.
+    let apply = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+        view.update(cx, |v, cx| {
+            crate::views::CommandTarget::handle_command(v, crate::app::keymap::Command::Apply, window, cx);
+        })
+    };
+    act(&apply, cx);
+    assert!(!confirm_asked.get());
+
+    act(&|w, cx| {
+        w.hover("r-3", cx);
+        w.click("del-3", cx);
+    }, cx);
+    assert!(view.read_with(cx, |v, _| v.changes.is_deleted("3")));
+    assert_eq!(pending(cx), 1);
+
+    act(&|w, cx| {
+        w.hover("r-3", cx);
+        w.click("restore-3", cx);
+    }, cx);
+    assert_eq!(pending(cx), 0, "restored");
+
+    act(&|w, cx| {
+        w.hover("r-4", cx);
+        w.click("del-4", cx);
+        w.hover("r-5", cx);
+        w.click("del-5", cx);
+    }, cx);
+    assert_eq!(pending(cx), 2);
+    // Drafts never reach the backend on their own.
+    assert!(view.read_with(cx, |v, _| v.data.as_ref().unwrap().rows.len() == 500));
+
+    act(&apply, cx);
+    assert!(confirm_asked.get(), "⌘S asks for confirmation; nothing is applied before that");
+
+    // Loading the next page keeps the drafts.
+    scroll_down(handle, 450., cx);
+    assert_eq!((loaded(&view, cx), pending(cx)), (1000, 2));
+}

@@ -1,0 +1,21 @@
+---
+source: crates/strata-drafts/tests/sql_snapshots.rs
+expression: "format!(\"-- shown in the Apply dialog\\n{shown}\\n\\n-- run by Apply\\n{}\",\nrun.join(\"\\n\"))"
+---
+-- shown in the Apply dialog
+BEGIN;
+UPDATE public.users SET plan = 'pro', metadata = '{"source": "ads", "it''s": true}'::jsonb, "Created At" = NULL WHERE id = 7 AND plan = 'free' AND metadata IS NULL AND "Created At" = '2026-01-01 00:00:00+00';
+UPDATE public.users SET email = 'o''brien@example.com' WHERE id = 8 AND email = 'user8@example.com';
+DELETE FROM public.users WHERE id = 9;
+DELETE FROM public.users WHERE id = 10;
+COMMIT;
+
+-- run by Apply
+UPDATE public.users SET plan = $1::text::public.plan_t, metadata = $2::text::jsonb, "Created At" = $3::text::timestamp with time zone WHERE id = $4::text::bigint AND (CASE WHEN plan IS NULL THEN NULL ELSE format('%s', plan) END) IS NOT DISTINCT FROM $5::text AND (CASE WHEN metadata IS NULL THEN NULL ELSE format('%s', metadata) END) IS NOT DISTINCT FROM $6::text AND (CASE WHEN "Created At" IS NULL THEN NULL ELSE format('%s', "Created At") END) IS NOT DISTINCT FROM $7::text
+  params: [Some("pro"), Some("{\"source\": \"ads\", \"it's\": true}"), None, Some("7"), Some("free"), None, Some("2026-01-01 00:00:00+00")]  (key 7)
+UPDATE public.users SET email = $1::text::text WHERE id = $2::text::bigint AND (CASE WHEN email IS NULL THEN NULL ELSE format('%s', email) END) IS NOT DISTINCT FROM $3::text
+  params: [Some("o'brien@example.com"), Some("8"), Some("user8@example.com")]  (key 8)
+DELETE FROM public.users WHERE id = $1::text::bigint
+  params: [Some("9")]  (key 9)
+DELETE FROM public.users WHERE id = $1::text::bigint
+  params: [Some("10")]  (key 10)

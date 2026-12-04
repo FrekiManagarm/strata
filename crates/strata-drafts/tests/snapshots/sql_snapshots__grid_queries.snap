@@ -1,0 +1,31 @@
+---
+source: crates/strata-drafts/tests/sql_snapshots.rs
+expression: out
+---
+-- first page, no sort
+-- shown: SELECT * FROM public.users LIMIT 500;
+SELECT * FROM public.users ORDER BY id ASC LIMIT 501
+
+-- first page, filters
+-- shown: SELECT * FROM public.users WHERE (plan = 'pro' OR plan = 'team') AND (metadata ? 'source') LIMIT 500;
+SELECT * FROM public.users WHERE (plan = 'pro' OR plan = 'team') AND (metadata ? 'source') ORDER BY id ASC LIMIT 501
+
+-- keyset after 500
+-- shown: SELECT * FROM public.users LIMIT 500;
+SELECT * FROM public.users WHERE id > '500'::bigint ORDER BY id ASC LIMIT 501
+
+-- keyset desc after 42, filters
+-- shown: SELECT * FROM public.users WHERE (plan = 'pro' OR plan = 'team') AND (metadata ? 'source') ORDER BY id DESC LIMIT 500;
+SELECT * FROM public.users WHERE (plan = 'pro' OR plan = 'team') AND (metadata ? 'source') AND id < '42'::bigint ORDER BY id DESC LIMIT 501
+
+-- offset, sort on another column
+-- shown: SELECT * FROM public.users ORDER BY "Created At" DESC LIMIT 500;
+SELECT * FROM public.users ORDER BY "Created At" DESC, id ASC LIMIT 501 OFFSET 1000
+
+-- no primary key
+-- shown: SELECT * FROM public.users LIMIT 500;
+SELECT * FROM public.users LIMIT 501 OFFSET 500
+
+-- odd names
+-- shown: SELECT * FROM "Sales Team"."order" ORDER BY "user" ASC LIMIT 500;
+SELECT * FROM "Sales Team"."order" ORDER BY "user" ASC LIMIT 501

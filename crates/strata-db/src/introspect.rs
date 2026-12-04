@@ -28,7 +28,15 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
     let sql = format!(
         "SELECT n.nspname::text, c.relname::text, a.attname::text,
                 CASE WHEN t.typcategory = 'A' THEN et.typname::text || '[]' ELSE t.typname::text END,
-                format_type(a.atttypid, NULL),
+                -- The type Apply casts values to. Without a length,
+                -- `character` and `bit` mean char(1) / bit(1), and an
+                -- explicit cast to them truncates silently: cast to the
+                -- unbounded bpchar / varbit and let the column enforce its
+                -- own length (an error, never a cut).
+                CASE t.typname
+                     WHEN 'bpchar' THEN 'bpchar' WHEN '_bpchar' THEN 'bpchar[]'
+                     WHEN 'bit' THEN 'varbit' WHEN '_bit' THEN 'varbit[]'
+                     ELSE format_type(a.atttypid, NULL) END,
                 t.typcategory::text,
                 t.typtype::text,
                 CASE WHEN t.typtype = 'e'

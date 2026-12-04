@@ -67,7 +67,7 @@ impl ApplyDialog {
         let r = &self.request;
         let key_name = &r.columns[r.key_index].name;
         match change {
-            RowChange::Update { key, cells } => change_card("UPDATE", ACCENT2, key_name, key, self.who(key))
+            RowChange::Update { key, cells, .. } => change_card("UPDATE", ACCENT2, key_name, key, self.who(key))
                 .children(cells.iter().map(|(name, to)| {
                     let i = r.columns.iter().position(|c| &c.name == name).unwrap();
                     let from = r

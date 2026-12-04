@@ -1,0 +1,53 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  core:
+    name: Core crates + live Postgres (Linux)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: strata
+          POSTGRES_PASSWORD: pw
+          POSTGRES_DB: scratch
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U strata" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      STRATA_TEST_DATABASE_URL: postgres://strata:pw@localhost:5432/scratch
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test (unit, snapshots, properties, live Postgres)
+        run: cargo test --locked -p strata-core -p strata-drafts -p strata-db -p strata-mcp
+      - name: Longer fuzzing run
+        run: PROPTEST_CASES=20000 cargo test --locked --release -p strata-drafts --test properties
+
+  app:
+    name: App + headless UI tests (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Start Postgres
+        run: |
+          brew install postgresql@16
+          PG=$(brew --prefix postgresql@16)/bin
+          "$PG/initdb" -D "$RUNNER_TEMP/pg" -U strata -A trust
+          "$PG/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 5432 -k '' -c listen_addresses=localhost" -l "$RUNNER_TEMP/pg.log" -w start
+          "$PG/createdb" -h localhost -U strata scratch
+      - name: Test
+        env:
+          STRATA_TEST_DATABASE_URL: postgres://strata:pw@localhost:5432/scratch
+        run: cargo test --locked -p strata-app
