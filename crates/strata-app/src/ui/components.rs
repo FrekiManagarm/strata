@@ -82,21 +82,6 @@ pub fn icon_btn(id: impl Into<ElementId>, name: IconName) -> Stateful<Div> {
         .child(Icon::new(name).size(px(14.)))
 }
 
-/// 28px square icon button around a caller-built icon (e.g. rotated).
-pub fn icon_btn_custom(id: impl Into<ElementId>, icon: Icon) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .text_color(c(MUTED))
-        .cursor_pointer()
-        .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
-        .child(icon)
-}
-
 /// 24px icon button used inside rows; `danger` turns red on hover.
 pub fn row_icon_btn(id: impl Into<ElementId>, name: IconName, danger: bool) -> Stateful<Div> {
     div()
@@ -210,4 +195,23 @@ pub fn notice(bg: u32, border: Option<u32>) -> Div {
         Some(b) => d.border_1().border_color(ca(b)),
         None => d,
     }
+}
+
+/// A tooltip builder for `.tooltip(…)`.
+pub fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let label: SharedString = label.into();
+    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+}
+
+/// A shortcut hint: `⌘K` in a thin outlined box.
+pub fn kbd(keys: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .px(px(4.))
+        .border_1()
+        .border_color(c(0x23252B))
+        .rounded(px(4.))
+        .text_size(px(10.5))
+        .text_color(c(SUBTLE))
+        .child(keys.into())
 }

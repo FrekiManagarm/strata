@@ -355,3 +355,64 @@ fn delete_restore_and_apply_from_the_grid(cx: &mut TestAppContext) {
     scroll_down(handle, 450., cx);
     assert_eq!((loaded(&view, cx), pending(cx)), (1000, 2));
 }
+
+#[gpui_kit::test]
+fn tabs_keep_their_drafts_and_split_opens_a_read_only_pane(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    let act = |f: &dyn Fn(&mut gpui_kit::Window, &mut gpui_kit::App), cx: &mut TestAppContext| {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            f(window, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let open_table = |name: &'static str| {
+        let view = view.clone();
+        move |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| v.open_table(TableRef::new("public", name), window, cx))
+        }
+    };
+
+    // A draft on `big`, a WHERE, then another tab.
+    act(&|w, cx| {
+        w.hover("r-3", cx);
+        w.click("del-3", cx);
+    }, cx);
+    view.update(cx, |v, cx| v.apply_where("id > 10".into(), cx));
+    cx.run_until_parked();
+    act(&open_table("other"), cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.table.name, "other");
+        assert!(v.changes.is_empty() && v.custom_where.is_empty());
+        assert_eq!(v.tabs.left.len(), 3, "users, big, other");
+    });
+
+    // Back on `big`: its draft and its WHERE are still there.
+    act(&open_table("big"), cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.changes.is_deleted("3"));
+        assert_eq!(v.custom_where, "id > 10");
+    });
+
+    // A tab with drafts can't be closed.
+    let big = TableRef::new("public", "big");
+    act(&|w, cx| view.update(cx, |v, cx| v.close_tab(super::tabs::Side::Left, &big, w, cx)), cx);
+    view.read_with(cx, |v, _| assert!(v.tabs.left.contains(&big)));
+
+    // Split: another tab goes right, as a read-only pane; closing brings it back.
+    act(&|w, cx| view.update(cx, |v, cx| v.toggle_split(w, cx)), cx);
+    view.read_with(cx, |v, cx| {
+        assert!(v.tabs.split());
+        assert_eq!(v.table, big, "the left pane keeps the active tab");
+        let side = v.side.as_ref().expect("right pane");
+        assert_ne!(*side.read(cx).table(), big);
+        assert!(!v.inspector_open, "the right pane takes the details' room");
+    });
+    act(&|w, cx| view.update(cx, |v, cx| v.toggle_split(w, cx)), cx);
+    view.read_with(cx, |v, _| {
+        assert!(!v.tabs.split() && v.side.is_none());
+        assert_eq!(v.tabs.left.len(), 3);
+    });
+}
