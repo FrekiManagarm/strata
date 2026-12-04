@@ -10,6 +10,7 @@
 //! | Vector explorer         | [`vectors`]    |
 //! | New connection dialog   | [`connection`] |
 //! | Command palette (⌘K)    | [`palette`]    |
+//! | Welcome (no connection) | [`welcome`]    |
 
 pub mod agents;
 pub mod connection;
@@ -17,6 +18,7 @@ pub mod console;
 pub mod data;
 pub mod palette;
 pub mod vectors;
+pub mod welcome;
 
 use gpui_kit::{Context, Window};
 
