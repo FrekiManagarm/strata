@@ -70,8 +70,9 @@ impl Workspace {
             cx.subscribe_in(&vectors, window, Self::on_vectors),
         ];
 
-        let first = data.read(cx).current_table().clone();
-        sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+        if let Some(first) = data.read(cx).current_table().cloned() {
+            sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+        }
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
