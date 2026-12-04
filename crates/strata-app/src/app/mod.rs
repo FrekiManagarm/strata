@@ -23,7 +23,10 @@ use crate::views::data::apply_dialog::{ApplyDialog, ApplyDialogEvent};
 use crate::views::data::{DataEvent, DataView};
 use crate::views::palette::{CommandPalette, PaletteAction, PaletteEvent};
 use crate::views::vectors::{VectorsEvent, VectorsView};
+use crate::views::welcome::{WelcomeEvent, WelcomeView};
 use crate::views::CommandTarget;
+use strata_core::catalog::{self, CatalogNode};
+use strata_core::table::TableRef;
 use keymap::{Command, command_for};
 use sidebar::{Sidebar, SidebarEvent};
 use update::UpdateNotice;
@@ -52,6 +55,14 @@ pub struct Workspace {
     console: Entity<ConsoleView>,
     agents: Entity<AgentsView>,
     vectors: Entity<VectorsView>,
+    welcome: Entity<WelcomeView>,
+    /// No connection is saved (or one was just made from the welcome screen
+    /// and the user hasn't opened it yet): the welcome screen replaces the
+    /// active one.
+    show_welcome: bool,
+    /// Connection to open once the catalog has it ("Open <db>" clicked before
+    /// the reload finished).
+    open_when_loaded: Option<String>,
     overlay: Option<Overlay>,
     update: Entity<UpdateNotice>,
     _subscriptions: Vec<Subscription>,
@@ -65,8 +76,10 @@ impl Workspace {
         let agents = cx.new(|cx| AgentsView::new(window, cx));
         let vectors = cx.new(|cx| VectorsView::new(window, cx));
         let update = cx.new(UpdateNotice::new);
+        let welcome = cx.new(|cx| WelcomeView::new(window, cx));
 
         let subscriptions = vec![
+            cx.subscribe_in(&welcome, window, Self::on_welcome),
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
             cx.subscribe_in(&data, window, Self::on_data),
             cx.subscribe_in(&console, window, Self::on_console),
@@ -74,8 +87,9 @@ impl Workspace {
             cx.subscribe_in(&vectors, window, Self::on_vectors),
         ];
 
-        let first = data.read(cx).current_table().clone();
-        sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+        if let Some(first) = data.read(cx).current_table().cloned() {
+            sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+        }
 
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
@@ -88,6 +102,9 @@ impl Workspace {
             console,
             agents,
             vectors,
+            welcome,
+            show_welcome: false,
+            open_when_loaded: None,
             overlay: None,
             update,
             _subscriptions: subscriptions,
@@ -97,6 +114,10 @@ impl Workspace {
     // ------------------------------------------------------------ routing
 
     fn navigate(&mut self, route: Route, cx: &mut Context<Self>) {
+        // Nothing to navigate to until a database is connected.
+        if self.show_welcome {
+            return;
+        }
         self.route = route;
         self.sidebar.update(cx, |s, cx| s.set_route(route, cx));
         cx.notify();
@@ -155,6 +176,8 @@ impl Workspace {
             }
             // Other commands go to the active screen, never under an overlay.
             _ if self.overlay.is_some() => false,
+            // The welcome screen has no shortcuts of its own; keys go to its field.
+            _ if self.show_welcome && command != Command::ToggleRail => false,
             Command::ToggleRail => {
                 self.sidebar.update(cx, |s, cx| s.toggle_rail(cx));
                 true
@@ -186,6 +209,7 @@ impl Workspace {
         match event {
             SidebarEvent::Navigate(route) => self.navigate(*route, cx),
             SidebarEvent::OpenTable { table, vector } => {
+                self.set_welcome(false, cx);
                 let connection = table.connection.clone();
                 self.console.update(cx, |v, _| v.set_connection(connection));
                 if *vector {
@@ -200,8 +224,65 @@ impl Workspace {
             SidebarEvent::OpenPalette => self.open_palette(window, cx),
             SidebarEvent::CatalogChanged => {
                 let catalog = self.sidebar.read(cx).catalog().to_vec();
+                let empty = catalog::connections(&catalog).is_empty();
+                let pending = self.open_when_loaded.take();
+                let first = first_table(&catalog, pending.as_deref());
                 self.data.update(cx, |v, cx| v.set_catalog(catalog, cx));
+                if empty {
+                    self.set_welcome(true, cx);
+                    self.welcome.update(cx, |w, cx| w.focus(window, cx));
+                } else if self.show_welcome && (pending.is_some() || !self.welcome.read(cx).is_done()) {
+                    // Saved from the connection form, or "Open <db>" was
+                    // clicked: leave the welcome screen on its first table.
+                    self.set_welcome(false, cx);
+                    if let Some(name) = pending {
+                        self.sidebar.update(cx, |s, cx| s.set_scope(name, None, None, cx));
+                    }
+                    if let Some((table, vector)) = first {
+                        self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx);
+                    }
+                }
             }
+        }
+    }
+
+    /// Show or leave the welcome screen.
+    fn set_welcome(&mut self, show: bool, cx: &mut Context<Self>) {
+        if self.show_welcome == show {
+            return;
+        }
+        self.show_welcome = show;
+        if show {
+            self.route = Route::Data;
+            self.sidebar.update(cx, |s, cx| s.set_route(Route::Data, cx));
+        }
+        self.sidebar.update(cx, |s, cx| s.set_welcome(show, cx));
+        cx.notify();
+    }
+
+    fn on_welcome(&mut self, _: &Entity<WelcomeView>, event: &WelcomeEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            WelcomeEvent::Connected => {
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.agents.update(cx, |a, cx| a.reload(cx));
+            }
+            WelcomeEvent::Open(name) => {
+                let catalog = self.sidebar.read(cx).catalog();
+                let loaded = catalog::connections(catalog).iter().any(|c| c.name() == name);
+                if !loaded {
+                    // The reload started by `Connected` hasn't landed yet.
+                    self.open_when_loaded = Some(name.clone());
+                    return;
+                }
+                let first = first_table(catalog, Some(name));
+                self.set_welcome(false, cx);
+                let name = name.clone();
+                self.sidebar.update(cx, |s, cx| s.set_scope(name, None, None, cx));
+                if let Some((table, vector)) = first {
+                    self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx);
+                }
+            }
+            WelcomeEvent::OpenForm => self.open_connection(window, cx),
         }
     }
 
@@ -292,9 +373,27 @@ impl Workspace {
     }
 }
 
+/// The first table of `connection` (else of the first connection): first
+/// database, `public` schema when there is one.
+fn first_table(catalog: &[CatalogNode], connection: Option<&str>) -> Option<(TableRef, bool)> {
+    let connections = catalog::connections(catalog);
+    let conn = match connection {
+        Some(name) => connections.into_iter().find(|c| c.name() == name)?,
+        None => connections.into_iter().next()?,
+    };
+    let database = conn.databases().into_iter().next()?;
+    let schemas = catalog::schemas(database);
+    let schema = schemas.iter().find(|s| s.label == "public").or(schemas.first())?;
+    catalog::schema_tables(schema)
+        .into_iter()
+        .next()
+        .map(|e| (e.table.clone(), e.vector))
+}
+
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let screen: AnyView = match self.route {
+            _ if self.show_welcome => self.welcome.clone().into(),
             Route::Data => self.data.clone().into(),
             Route::Console => self.console.clone().into(),
             Route::Agents => self.agents.clone().into(),

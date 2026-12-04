@@ -106,7 +106,9 @@ impl DataView {
             self.side = None;
         }
         self.sync_side(cx);
-        cx.emit(DataEvent::CurrentTable(self.current_table().clone()));
+        if let Some(table) = self.current_table() {
+            cx.emit(DataEvent::CurrentTable(table.clone()));
+        }
         cx.notify();
     }
 
@@ -115,7 +117,9 @@ impl DataView {
             return;
         }
         self.tabs.focus = side;
-        cx.emit(DataEvent::CurrentTable(self.current_table().clone()));
+        if let Some(table) = self.current_table() {
+            cx.emit(DataEvent::CurrentTable(table.clone()));
+        }
         cx.notify();
     }
 
@@ -197,7 +201,8 @@ impl DataView {
             let name = table.rsplit('.').next().unwrap_or(table);
             (name == right.name).then(|| column.to_string())
         })?;
-        let key_col = self.data.as_ref().map(|d| d.key_column().name.clone()).unwrap_or_else(|| "id".into());
+        let data = self.data.as_ref()?;
+        let key_col = data.columns[data.single_key()?].name.clone();
         Some(Follow {
             column,
             key: key.clone(),
@@ -457,6 +462,23 @@ impl DataView {
         pane_header()
             .child(self.render_breadcrumb(cx))
             .child(text(stats, 13., SUBTLE))
+            .children(self.read_only().map(|r| {
+                div()
+                    .id("read-only-badge")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(22.))
+                    .px(px(8.))
+                    .rounded(px(5.))
+                    .border_1()
+                    .border_color(c(LINE))
+                    .text_size(px(12.))
+                    .text_color(c(MUTED))
+                    .child(Icon::new(IconName::Lock).size(px(12.)))
+                    .child(r.label())
+            }))
             .child(
                 div()
                     .ml_auto()

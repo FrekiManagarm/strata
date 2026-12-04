@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use strata_core::changeset::ChangeSet;
 use strata_core::console::QueryOutcome;
 use strata_core::query::{Filter, Page, TableQuery};
-use strata_core::table::TableRef;
+use strata_core::table::{ReadOnly, TableRef};
 use strata_db::Db;
 
 const S: &str = "strata_sec";
@@ -21,6 +21,8 @@ CREATE TABLE audit (at timestamptz DEFAULT now(), what text);
 CREATE SEQUENCE ticket;
 CREATE TABLE nokey (a int, b text);
 INSERT INTO nokey VALUES (1, 'x'), (2, 'y');
+CREATE TABLE pairs (a int, b int, note text, PRIMARY KEY (a, b));
+INSERT INTO pairs VALUES (1, 1, 'x'), (1, 2, 'y');
 CREATE TABLE codes (code text PRIMARY KEY);
 INSERT INTO codes VALUES ('a'), ('b'), ('c');
 CREATE FUNCTION sneaky() RETURNS int LANGUAGE sql AS $$ INSERT INTO strata_sec.audit (what) VALUES ('sneaky') RETURNING 1 $$;
@@ -98,10 +100,23 @@ fn nothing_writes_outside_apply() {
     let nokey = TableRef::new(S, "nokey").on("live");
     let page = db.fetch_table(&p, &nokey, &TableQuery::default()).unwrap();
     assert!(page.columns.iter().all(|c| !c.primary_key), "no key column made up (never ctid)");
+    assert_eq!(page.read_only_reason(), Some(ReadOnly::NoPrimaryKey));
     let mut changes = ChangeSet::default();
     changes.toggle_delete("1");
     assert!(db.apply(&p, &nokey, &changes).is_err());
     assert_eq!(common::value(&p, &format!("SELECT count(*) FROM {S}.nokey")).as_deref(), Some("2"));
+
+    // ---- composite key: read-only in the grid, and Apply never targets
+    // rows by the first key column alone (`a = 1` matches both rows)
+    let pairs = TableRef::new(S, "pairs").on("live");
+    let page = db.fetch_table(&p, &pairs, &TableQuery::default()).unwrap();
+    assert_eq!(page.read_only_reason(), Some(ReadOnly::CompositeKey));
+    assert_ne!(page.key_at(0), page.key_at(1));
+    let mut changes = ChangeSet::default();
+    changes.toggle_delete("1");
+    let err = format!("{:#}", db.apply(&p, &pairs, &changes).unwrap_err());
+    assert!(err.contains("composite"), "{err}");
+    assert_eq!(common::value(&p, &format!("SELECT count(*) FROM {S}.pairs")).as_deref(), Some("2"));
 }
 
 #[test]
