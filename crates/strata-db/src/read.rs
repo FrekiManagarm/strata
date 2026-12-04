@@ -11,7 +11,7 @@ use std::time::Instant;
 use strata_core::changeset::{DraftAction, DraftProposal, DraftRow};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
 use strata_core::query::TableQuery;
-use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats};
+use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats, paging_key};
 use strata_drafts::{Analysis, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::Kind;
@@ -44,9 +44,12 @@ fn ms(since: Instant) -> u64 {
 
 pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQuery) -> Result<TableData> {
     let columns = table_columns(client, table).await?;
+    for filter in &query.filters {
+        strata_drafts::check_condition(&filter.sql).map_err(Error::Refused)?;
+    }
     // Filters are SQL typed by people: make sure the whole thing is still a
     // single read before it goes anywhere near the server.
-    let sql = match analyze(&query.to_sql(table)) {
+    let sql = match analyze(&query.page_sql(table, paging_key(&columns))) {
         Ok(Analysis::Read { sql, .. }) => sql,
         Ok(Analysis::Refused(why)) => return Err(Error::Refused(why)),
         Ok(Analysis::Write(_)) | Err(_) => {
@@ -55,7 +58,10 @@ pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQue
     };
     let started = Instant::now();
     let tx = client.build_transaction().read_only(true).start().await?;
-    let rows = text_rows(&tx, &sql).await?;
+    let mut rows = text_rows(&tx, &sql).await?;
+    // page_sql asks for one extra row: its presence means a next page.
+    let has_more = rows.len() > query.limit;
+    rows.truncate(query.limit);
     let elapsed_ms = ms(started);
     let stats = tx
         .query_opt(
@@ -76,6 +82,7 @@ pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQue
         rows,
         stats,
         elapsed_ms,
+        has_more,
     })
 }
 

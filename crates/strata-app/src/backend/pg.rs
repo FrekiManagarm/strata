@@ -35,9 +35,14 @@ pub struct PgBackend {
 
 impl PgBackend {
     pub fn new() -> Result<Self> {
+        Self::with_store(Store::open()?)
+    }
+
+    /// A backend over the connections saved in `store`.
+    pub fn with_store(store: Store) -> Result<Self> {
         Ok(Self {
             db: Db::new()?,
-            store: Store::open()?,
+            store,
             passwords: Mutex::default(),
             history: Mutex::default(),
             access: Mutex::default(),
@@ -310,8 +315,8 @@ mod tests {
     use super::*;
 
     /// `PgBackend` end to end: saved connection → catalog → grid → console.
-    /// Skipped unless `STRATA_TEST_DATABASE_URL` is set; run the `strata-db`
-    /// live test first, it creates the `strata_live` schema.
+    /// Skipped unless `STRATA_TEST_DATABASE_URL` is set. Works in its own
+    /// schema, `strata_app`.
     #[test]
     fn live_backend() {
         let Ok(url) = std::env::var("STRATA_TEST_DATABASE_URL") else {
@@ -319,42 +324,179 @@ mod tests {
             return;
         };
         let p = strata_core::connection::parse_url(&url).unwrap();
+        tokio::runtime::Runtime::new().unwrap().block_on(async {
+            let config = format!("host={} port={} dbname={} user={} password={}", p.host, p.port, p.database, p.user, p.password);
+            let (client, conn) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await.unwrap();
+            tokio::spawn(conn);
+            client
+                .batch_execute(
+                    "DROP SCHEMA IF EXISTS strata_app CASCADE; CREATE SCHEMA strata_app;
+                     CREATE TABLE strata_app.users (id int PRIMARY KEY, email text NOT NULL);
+                     INSERT INTO strata_app.users SELECT g, 'u' || g || '@example.com' FROM generate_series(1, 4) g;",
+                )
+                .await
+                .unwrap();
+        });
         let dir = std::env::temp_dir().join(format!("strata-pg-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         // A password command keeps the test away from the real keychain.
         std::fs::write(
             dir.join("connections.toml"),
             format!(
-                "[[connection]]\nname = \"live\"\nhost = \"{}\"\nport = {}\ndatabase = \"{}\"\nuser = \"{}\"\nenvironment = \"local\"\npassword_command = \"echo {}\"\n",
-                p.host, p.port, p.database, p.user, p.password
+                "[[connection]]\nname = \"live\"\nhost = \"{h}\"\nport = {pt}\ndatabase = \"{d}\"\nuser = \"{u}\"\nenvironment = \"local\"\npassword_command = \"echo {pw}\"\n\
+                 [[connection]]\nname = \"live-prod\"\nhost = \"{h}\"\nport = {pt}\ndatabase = \"{d}\"\nuser = \"{u}\"\nenvironment = \"prod\"\npassword_command = \"echo {pw}\"\n",
+                h = p.host, pt = p.port, d = p.database, u = p.user, pw = p.password
             ),
         )
         .unwrap();
-        // SAFETY: set before any other thread reads the environment.
-        unsafe { std::env::set_var("STRATA_CONFIG_DIR", &dir) };
-        let backend = PgBackend::new().unwrap();
+        let backend = PgBackend::with_store(Store::in_dir(&dir)).unwrap();
 
         let catalog = backend.catalog().unwrap();
         assert!(matches!(catalog[0].kind, NodeKind::Connection(strata_core::connection::Environment::Local)));
         fn find_table(nodes: &[CatalogNode], name: &str) -> Option<TableRef> {
             nodes.iter().find_map(|n| match &n.kind {
-                NodeKind::Table { table, .. } if table.schema == "strata_live" && table.name == name => Some(table.clone()),
+                NodeKind::Table { table, .. } if table.schema == "strata_app" && table.name == name => Some(table.clone()),
                 _ => find_table(&n.children, name),
             })
         }
-        let users = find_table(&catalog, "users").expect("strata_live.users in the explorer");
+        let users = find_table(&catalog, "users").expect("strata_app.users in the explorer");
         assert_eq!(users.connection, "live");
 
         assert_eq!(backend.fetch_table(&users, &TableQuery::default()).unwrap().rows.len(), 4);
-        let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_live.users").unwrap() else {
+        let QueryOutcome::Rows(rs) = backend.run_sql("live", "SELECT count(*) FROM strata_app.users").unwrap() else {
             panic!("expected rows")
         };
         assert_eq!(rs.rows[0].values[0].as_deref(), Some("4"));
         assert!(matches!(
-            backend.run_sql("", "DELETE FROM strata_live.users WHERE id = 1").unwrap(),
+            backend.run_sql("", "DELETE FROM strata_app.users WHERE id = 1").unwrap(),
             QueryOutcome::Intercepted { .. }
         ));
         assert_eq!(backend.query_history().len(), 2);
+
+        // The same database through a prod connection: reads fine, a write
+        // doesn't even become a draft.
+        assert!(matches!(backend.run_sql("live-prod", "SELECT count(*) FROM strata_app.users").unwrap(), QueryOutcome::Rows(_)));
+        let QueryOutcome::Failed(e) = backend.run_sql("live-prod", "DELETE FROM strata_app.users WHERE id = 1").unwrap() else {
+            panic!("a prod write must fail")
+        };
+        assert!(e.message.contains("read-only"), "{}", e.message);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    /// A backend over a temporary connections file. Hosts point at a closed
+    /// port: a test passes only if the rule fires before any connection.
+    fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("strata-rules-{}-{}", std::process::id(), toml.len()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("connections.toml"), toml).unwrap();
+        (PgBackend::with_store(Store::in_dir(&dir)).unwrap(), dir)
+    }
+
+    const CONNECTIONS: &str = r#"
+        [[connection]]
+        name = "prod-db"
+        host = "127.0.0.1"
+        port = 1
+        database = "app"
+        user = "me"
+        environment = "prod"
+        password_command = "echo x"
+
+        [[connection]]
+        name = "mystery"
+        host = "127.0.0.1"
+        port = 1
+        database = "app"
+        user = "me"
+        password_command = "echo x"
+
+        [[connection]]
+        name = "dev"
+        host = "127.0.0.1"
+        port = 1
+        database = "app"
+        user = "me"
+        environment = "local"
+        read_only = true
+        password_command = "echo x"
+
+        [[connection]]
+        name = "staging"
+        host = "127.0.0.1"
+        port = 1
+        database = "app"
+        user = "me"
+        environment = "staging"
+        password_command = "echo x"
+    "#;
+
+    #[test]
+    fn prod_unknown_and_read_only_connections_never_apply() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let mut changes = ChangeSet::default();
+        changes.toggle_delete("1");
+        for name in ["prod-db", "mystery", "dev"] {
+            let table = TableRef::new("public", "users").on(name);
+            let err = backend.apply(&table, &changes).unwrap_err().to_string();
+            assert!(err.contains("read-only") && err.contains("nothing was written"), "{name}: {err}");
+        }
+        // A writable connection gets past the rule (and fails to connect).
+        let err = backend.apply(&TableRef::new("public", "users").on("staging"), &changes).unwrap_err().to_string();
+        assert!(!err.contains("read-only"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn agents_never_get_write_access_to_prod() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        for name in ["prod-db", "mystery"] {
+            assert!(backend.set_agent_access(name, Access::Draft).is_err(), "{name}");
+            assert!(backend.set_agent_access(name, Access::Read).is_ok(), "{name}: reads are fine");
+        }
+        assert!(backend.set_agent_access("staging", Access::Draft).is_ok());
+        let access = backend.agent_access();
+        let of = |n: &str| access.iter().find(|a| a.connection == n).unwrap();
+        assert_eq!(of("mystery").environment, strata_core::connection::Environment::Prod, "unknown environment is prod");
+        assert_eq!(of("prod-db").access, Access::Read);
+        assert_eq!(of("staging").access, Access::Draft);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn unknown_connections_and_empty_stores_fail_cleanly() {
+        let (backend, dir) = offline_backend("");
+        assert!(backend.catalog().unwrap().is_empty());
+        let err = backend.run_sql("", "SELECT 1").unwrap_err().to_string();
+        assert!(err.contains("No connection yet"), "{err}");
+        let err = backend.fetch_table(&TableRef::new("public", "t").on("ghost"), &TableQuery::default()).unwrap_err().to_string();
+        assert!(err.contains("ghost"), "{err}");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn saved_connections_never_hold_a_password() {
+        let dir = std::env::temp_dir().join(format!("strata-nosecret-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = Store::in_dir(&dir);
+        let mut saved = SavedConnection::from_config(&ConnectionConfig {
+            name: "dev".into(),
+            host: "localhost".into(),
+            port: "5432".into(),
+            database: "app".into(),
+            user: "me".into(),
+            password: String::new(),
+            environment: strata_core::connection::Environment::Local,
+            engine: strata_core::connection::Engine::Postgres,
+            read_only: false,
+            ssh: None,
+        })
+        .unwrap();
+        saved.password_command = Some("op read op://vault/db".into());
+        // An empty password skips the keychain entirely.
+        store.save(saved, "").unwrap();
+        let text = std::fs::read_to_string(dir.join("connections.toml")).unwrap();
+        assert!(!text.to_lowercase().contains("password ="), "{text}");
+        assert!(text.contains("password_command"), "commands are not secrets");
         std::fs::remove_dir_all(dir).ok();
     }
 }
