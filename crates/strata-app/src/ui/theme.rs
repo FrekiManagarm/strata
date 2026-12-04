@@ -45,7 +45,6 @@ pub const ACCENT_SOFT: u32 = 0xC9CDF5;
 
 // States
 pub const SEL: u32 = 0x15161C;
-pub const TREE_SEL: u32 = 0x1C1E2A;
 pub const NAV_ACTIVE: u32 = 0x1A1B20;
 pub const HOVER: u32 = 0x16171B;
 pub const CHIP_HOVER: u32 = 0x1C1D22;

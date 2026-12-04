@@ -15,5 +15,5 @@ shot() {
   kill $pid
 }
 shot S01 connection
-shot S02 connection-full
+shot S02 edit:staging
 echo $OUT
