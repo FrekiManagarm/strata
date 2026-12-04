@@ -1,8 +1,9 @@
 //! Connection settings and the environment safety model.
 
 /// Which kind of database a connection talks to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Engine {
+    #[default]
     Postgres,
     MySql,
     Sqlite,
@@ -29,10 +30,13 @@ impl Engine {
 
 /// Every connection carries an environment, which decides how careful
 /// Strata is with it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+/// The default is prod: a connection Strata can't place is treated as the
+/// dangerous kind.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Environment {
     Local,
     Staging,
+    #[default]
     Prod,
 }
 
@@ -70,14 +74,14 @@ impl Environment {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct SshTunnel {
     pub host: String,
     pub user: String,
     pub key_path: String,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct ConnectionConfig {
     pub engine: Engine,
     pub name: String,
@@ -89,6 +93,15 @@ pub struct ConnectionConfig {
     pub password: String,
     pub environment: Environment,
     pub read_only: bool,
+    /// Shell command printing the password, used instead of the keychain.
+    /// Empty: none. May use `%HOSTNAME%`, `%PORT%` and `%USERNAME%`.
+    pub password_command: String,
+    /// How long the command's password is reused; 0 runs it at every login.
+    pub password_ttl_secs: u64,
+    /// Explorer group. Empty: none.
+    pub project: String,
+    /// Server-side `statement_timeout`. `None`: no limit.
+    pub statement_timeout_secs: Option<u64>,
     pub ssh: Option<SshTunnel>,
 }
 

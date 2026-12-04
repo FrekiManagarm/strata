@@ -21,7 +21,7 @@ mod store;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::{App, AppContext, Context, Global};
+use gpui_kit::{App, AppContext, Context, Global, Window};
 
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::CatalogNode;
@@ -117,9 +117,16 @@ pub trait Backend: Send + Sync + 'static {
     fn saved_queries(&self) -> Vec<String>;
 
     // ---- connections
+    /// Try `config` without saving it. Editing a saved connection with the
+    /// password field left empty tests with the stored password.
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo>;
-    /// Persist the connection (password to the system keychain).
-    fn save_connection(&self, config: &ConnectionConfig) -> Result<()>;
+    /// The settings of the saved connection `name`, for the edit form. The
+    /// password is left empty: it stays in the keychain.
+    fn connection_config(&self, name: &str) -> Result<ConnectionConfig>;
+    /// Save a new connection (`editing: None`; its name must be free), or
+    /// replace the one named `editing`. The password goes to the system
+    /// keychain; an empty one keeps the stored password.
+    fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()>;
 
     // ---- agents (MCP)
     fn agent_sessions(&self) -> Result<Vec<AgentSession>>;
@@ -161,6 +168,26 @@ pub fn spawn<V, T>(
     cx.spawn(async move |this, cx| {
         let result = task.await;
         this.update(cx, |view, cx| done(view, result, cx)).ok();
+    })
+    .detach();
+}
+
+/// [`spawn`], for callbacks that need the window (to set an input's value,
+/// move focus…). Dropped if the view or its window is gone.
+pub fn spawn_in<V, T>(
+    window: &Window,
+    cx: &mut Context<V>,
+    call: impl FnOnce(&dyn Backend) -> T + Send + 'static,
+    done: impl FnOnce(&mut V, T, &mut Window, &mut Context<V>) + 'static,
+) where
+    V: 'static,
+    T: Send + 'static,
+{
+    let backend = get(cx);
+    let task = cx.background_spawn(async move { call(backend.as_ref()) });
+    cx.spawn_in(window, async move |this, cx| {
+        let result = task.await;
+        this.update_in(cx, |view, window, cx| done(view, result, window, cx)).ok();
     })
     .detach();
 }
