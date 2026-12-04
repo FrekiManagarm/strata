@@ -1,15 +1,18 @@
-//! Left sidebar: brand, view navigation and the database explorer.
+//! Left navigation: the rail, and on the data screen the schema panel.
 //!
-//! The sidebar owns the explorer's UI state (expanded nodes, selection,
-//! filter) and loads the catalog from the backend. It never changes the app
-//! itself: it emits [`SidebarEvent`]s and the workspace decides what happens.
+//! - The rail (56px, or 212px with labels, `⌘B`) holds the views and the saved
+//!   connections. Picking a connection scopes the schema panel to it.
+//! - The schema panel lists one schema's tables, with a "Jump to table"
+//!   search (`⌘P`) and the current table's columns underneath it.
+//!
+//! The sidebar owns this UI state and loads the catalog from the backend. It
+//! never changes the app itself: it emits [`SidebarEvent`]s and the
+//! workspace decides what happens.
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::base::animation::{EffectTransition, cubic_bezier};
-use gpui_kit::base::motion::{Stagger, StaggerOrigin, Transition, transition};
+use gpui_kit::base::animation::cubic_bezier;
 use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -18,9 +21,9 @@ use gpui_kit::*;
 
 use super::Route;
 use crate::backend;
-use strata_core::catalog::{CatalogNode, NodeKind};
-use strata_core::table::TableRef;
 use crate::ui::*;
+use strata_core::catalog::{self, Badge, CatalogNode, ConnectionEntry, NodeKind};
+use strata_core::table::TableRef;
 
 /// What the user asked for from the sidebar.
 pub enum SidebarEvent {
@@ -28,67 +31,89 @@ pub enum SidebarEvent {
     OpenTable { table: TableRef, vector: bool },
     NewConnection,
     OpenPalette,
+    /// The catalog was (re)loaded.
+    CatalogChanged,
 }
 
 pub struct Sidebar {
     catalog: Vec<CatalogNode>,
-    /// Ids of expanded nodes.
-    expanded: HashSet<String>,
-    /// Id of the highlighted node.
-    selected: Option<String>,
-    filter: Entity<InputState>,
-    /// The view highlighted in the navigation.
+    /// The view highlighted in the rail; the schema panel shows on Data only.
     route: Route,
     /// Pending agent sessions, shown as a badge on "Agent review".
     pending_agents: usize,
-    /// Icons-only navigation.
-    compact: bool,
-    /// Bumped on every compact toggle so the enter animations replay.
-    nav_round: usize,
+    /// Rail with labels (212px) rather than icons (56px).
+    wide: bool,
+    /// Bumped on every rail toggle so the widening animation replays.
+    rail_round: usize,
+
+    // ---- schema panel scope (names and node ids; resolved against the
+    // catalog on every render so a reload never leaves them dangling)
+    connection: Option<String>,
+    database: Option<String>,
+    schema: Option<String>,
+    /// The table open in the data viewer's focused pane.
+    current: Option<TableRef>,
+    /// Whether the current table's columns are shown under it.
+    peek: bool,
+    views_open: bool,
+    search: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<SidebarEvent> for Sidebar {}
 
-/// Views listed in the navigation, in order.
-const NAV: [(Route, &str, IconName); 4] = [
-    (Route::Data, "Data", IconName::Table),
-    (Route::Console, "SQL console", IconName::SquareTerminal),
-    (Route::Agents, "Agent review", IconName::Sparkles),
-    (Route::Vectors, "Vectors", IconName::ChartScatter),
+/// Views in the rail, in order, with the shortcut shown in the wide rail.
+const NAV: [(Route, &str, IconName, Option<&str>); 4] = [
+    (Route::Data, "Data", IconName::Table, None),
+    (Route::Console, "SQL console", IconName::SquareTerminal, Some("⌘E")),
+    (Route::Agents, "Agent review", IconName::Sparkles, None),
+    (Route::Vectors, "Vectors", IconName::ChartScatter, None),
 ];
 
-/// Duration of one compact-nav icon entrance.
-const NAV_ICON_SECS: f32 = 0.24;
+const RAIL_W: f32 = 56.;
+const RAIL_WIDE_W: f32 = 212.;
+const PANEL_W: f32 = 252.;
+/// Space left above the rail and the schema panel for the traffic lights.
+const TITLEBAR: f32 = 38.;
 
 impl Sidebar {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter: table, column…"));
-        let subscriptions = vec![cx.subscribe(&filter, |_, _, _: &InputEvent, cx| cx.notify())];
-        let expanded = ["c:local", "d:app_dev", "s:public", "f:tables", "t:users", "f:users_cols"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
+        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Jump to table…"));
+        let subscriptions = vec![cx.subscribe(&search, |this, _, event: &InputEvent, cx| match event {
+            // Enter opens the first match.
+            InputEvent::PressEnter { .. } => this.open_first_match(cx),
+            _ => cx.notify(),
+        })];
         let mut this = Self {
             catalog: vec![],
-            expanded,
-            selected: Some("t:users".into()),
-            filter,
             route: Route::Data,
             pending_agents: 0,
-            compact: false,
-            nav_round: 0,
+            wide: false,
+            rail_round: 0,
+            connection: None,
+            database: None,
+            schema: None,
+            current: None,
+            peek: true,
+            views_open: false,
+            search,
             _subscriptions: subscriptions,
         };
         this.reload(cx);
         this
     }
 
-    /// Reload the explorer tree from the backend.
+    /// Reload the catalog from the backend.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
         backend::spawn(cx, |b| b.catalog(), |this, result, cx| {
             match result {
-                Ok(catalog) => this.catalog = catalog,
+                Ok(catalog) => {
+                    this.catalog = catalog;
+                    if let Some(t) = this.current.clone() {
+                        this.follow_table(&t);
+                    }
+                    cx.emit(SidebarEvent::CatalogChanged);
+                }
                 Err(e) => eprintln!("strata: could not load the catalog: {e:#}"),
             }
             cx.notify();
@@ -109,93 +134,295 @@ impl Sidebar {
         cx.notify();
     }
 
-    fn click_node(&mut self, node: &CatalogNode, cx: &mut Context<Self>) {
-        self.selected = Some(node.id.clone());
-        if node.expandable() && !self.expanded.remove(&node.id) {
-            self.expanded.insert(node.id.clone());
-        }
-        if let NodeKind::Table { table, vector } = &node.kind {
-            cx.emit(SidebarEvent::OpenTable {
-                table: table.clone(),
-                vector: *vector,
-            });
-        }
+    pub fn toggle_rail(&mut self, cx: &mut Context<Self>) {
+        self.wide = !self.wide;
+        self.rail_round += 1;
         cx.notify();
     }
 
-    // ------------------------------------------------------------ rendering
+    /// Put the cursor in "Jump to table" (`⌘P`).
+    pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let handle = self.search.read(cx).focus_handle(cx);
+        window.focus(&handle, cx);
+    }
 
-    fn render_nav(&self, cx: &mut Context<Self>) -> AnyElement {
-        let reduce_motion = cx.reduce_motion();
-        let round = self.nav_round;
-        let ease = || cubic_bezier(0.16, 1., 0.3, 1.);
-
-        if self.compact {
-            // Icons slide in from the left one after another (design: stNavH).
-            let stagger = Stagger::new(Duration::from_millis(40), StaggerOrigin::First);
-            return div()
-                .flex()
-                .gap(px(2.))
-                .children(NAV.iter().enumerate().map(|(i, (route, label, ic))| {
-                    let route = *route;
-                    let on = self.route == route;
-                    let delay = stagger.delay(i, NAV.len()).as_secs_f32();
-                    let item = div()
-                        .id(SharedString::from(format!("navc-{label}")))
-                        .relative()
-                        .size(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
-                        .text_color(c(if on { STRONG } else { MUTED }))
-                        .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
-                        .child(pop_in_icon(*ic, label, round, delay, reduce_motion))
-                        .when(route == Route::Agents && self.pending_agents > 0, |d| {
-                            d.child(div().absolute().top(px(3.)).right(px(3.)).size(px(6.)).rounded_full().bg(c(ACCENT2)))
-                        })
-                        .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Navigate(route))));
-                    if reduce_motion {
-                        return item.into_any_element();
-                    }
-                    let total = NAV_ICON_SECS + delay;
-                    item.with_animation(
-                        SharedString::from(format!("navc-in-{label}-{round}")),
-                        Animation::new(Duration::from_secs_f32(total)),
-                        move |el, t| {
-                            let e = staggered(t, total, delay);
-                            el.left(px(-6. * (1. - e))).opacity(e)
-                        },
-                    )
-                    .into_any_element()
-                }))
-                .into_any_element();
+    /// Highlight `table` and scope the panel to where it lives.
+    pub fn set_current_table(&mut self, table: &TableRef, cx: &mut Context<Self>) {
+        if self.current.as_ref() != Some(table) {
+            self.peek = true;
         }
+        self.current = Some(table.clone());
+        self.follow_table(table);
+        cx.notify();
+    }
 
-        let list = div()
-            .relative()
+    /// Scope the panel to a connection, and optionally a database and schema
+    /// (node ids). `None` falls back to the first one.
+    pub fn set_scope(&mut self, connection: String, database: Option<String>, schema: Option<String>, cx: &mut Context<Self>) {
+        self.connection = Some(connection);
+        self.database = database;
+        self.schema = schema;
+        cx.notify();
+    }
+
+    fn follow_table(&mut self, table: &TableRef) {
+        if let Some(path) = catalog::locate(&self.catalog, table) {
+            self.connection = Some(path.connection.name().to_string());
+            self.database = Some(path.database.id.clone());
+            self.schema = Some(path.schema.id.clone());
+        }
+    }
+
+    fn pick_connection(&mut self, name: String, cx: &mut Context<Self>) {
+        if self.connection.as_deref() != Some(&name) {
+            self.set_scope(name, None, None, cx);
+        }
+        if self.route != Route::Data {
+            cx.emit(SidebarEvent::Navigate(Route::Data));
+        }
+    }
+
+    fn open_table(&mut self, table: TableRef, vector: bool, cx: &mut Context<Self>) {
+        // Clicking the open table folds or unfolds its columns.
+        if self.current.as_ref() == Some(&table) && !vector {
+            self.peek = !self.peek;
+            cx.notify();
+        }
+        cx.emit(SidebarEvent::OpenTable { table, vector });
+    }
+
+    fn open_first_match(&mut self, cx: &mut Context<Self>) {
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let hit = self.scope().and_then(|s| {
+            let schema = s.schema?;
+            catalog::schema_tables(schema)
+                .into_iter()
+                .find(|e| e.table.name.to_lowercase().contains(&query))
+                .map(|e| (e.table.clone(), e.vector))
+        });
+        if let Some((table, vector)) = hit {
+            self.open_table(table, vector, cx);
+        }
+    }
+
+    /// The connection, database and schema the panel shows.
+    fn scope(&self) -> Option<Scope<'_>> {
+        let connections = catalog::connections(&self.catalog);
+        let i = self
+            .connection
+            .as_deref()
+            .and_then(|name| connections.iter().position(|c| c.name() == name))
+            .unwrap_or(0);
+        let connection = connections.into_iter().nth(i)?;
+        let databases = connection.databases();
+        let database = self
+            .database
+            .as_deref()
+            .and_then(|id| databases.iter().find(|d| d.id == id).copied())
+            .or_else(|| databases.first().copied());
+        let schema = database.and_then(|db| {
+            let schemas = catalog::schemas(db);
+            self.schema
+                .as_deref()
+                .and_then(|id| schemas.iter().find(|s| s.id == id).copied())
+                .or_else(|| schemas.iter().find(|s| s.label == "public").copied())
+                .or_else(|| schemas.first().copied())
+        });
+        Some(Scope {
+            connection,
+            database,
+            schema,
+        })
+    }
+
+    // ------------------------------------------------------------ rail
+
+    fn render_rail(&self, cx: &mut Context<Self>) -> AnyElement {
+        let active = self.scope().map(|s| s.connection.name().to_string());
+        let connections = catalog::connections(&self.catalog);
+        let rail = if self.wide {
+            self.render_rail_wide(&connections, active.as_deref(), cx)
+        } else {
+            self.render_rail_compact(&connections, active.as_deref(), cx)
+        };
+        if !self.wide || cx.reduce_motion() {
+            return rail.into_any_element();
+        }
+        // The rail widens from 56 to 212px (design: stRail .22s).
+        rail.with_animation(
+            SharedString::from(format!("rail-wide-{}", self.rail_round)),
+            Animation::new(Duration::from_millis(220)).with_easing(cubic_bezier(0.16, 1., 0.3, 1.)),
+            |el, t| el.w(px(RAIL_W + (RAIL_WIDE_W - RAIL_W) * t)),
+        )
+        .into_any_element()
+    }
+
+    fn render_rail_compact(&self, connections: &[ConnectionEntry], active: Option<&str>, cx: &mut Context<Self>) -> Div {
+        let on_data = self.route == Route::Data;
+        div()
+            .w(px(RAIL_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(4.))
+            .pt(px(TITLEBAR))
+            .pb(px(12.))
+            .bg(c(BG))
+            .border_r_1()
+            .border_color(c(DIVIDER))
+            .child(
+                div()
+                    .id("rail-logo")
+                    .size(px(34.))
+                    .mb(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .child(logo(20.))
+                    .tooltip(tip("Command palette  ⌘K"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenPalette))),
+            )
+            .children(NAV.iter().map(|(route, label, ic, _)| {
+                let route = *route;
+                let on = self.route == route;
+                rail_button(SharedString::from(format!("rail-{label}")), *ic, on)
+                    .tooltip(tip(*label))
+                    .when(route == Route::Agents && self.pending_agents > 0, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(2.))
+                                .right(px(1.))
+                                .min_w(px(14.))
+                                .h(px(14.))
+                                .px(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(7.))
+                                .bg(c(ACCENT))
+                                .text_color(c(0xFFFFFF))
+                                .text_size(px(9.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.pending_agents.to_string()),
+                        )
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Navigate(route))))
+            }))
+            .child(div().w(px(22.)).h(px(1.)).mt(px(10.)).mb(px(8.)).bg(c(LINE)))
+            .children(connections.iter().map(|conn| {
+                let name = conn.name().to_string();
+                let on = on_data && active == Some(conn.name());
+                let env = env_color(conn.environment);
+                let group = SharedString::from(format!("cx-{name}"));
+                let picked = name.clone();
+                div()
+                    .id(SharedString::from(format!("rail-conn-{name}")))
+                    .group(group.clone())
+                    .relative()
+                    .size(px(36.))
+                    .my(px(3.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .border_1()
+                    .border_color(if on { ca(env << 8 | 0x8C) } else { c(LINE) })
+                    .rounded(px(if on { 10. } else { 18. }))
+                    .bg(if on { ca(env << 8 | 0x24) } else { c(0x111216) })
+                    .text_color(c(if on { STRONG } else { MUTED }))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .cursor_pointer()
+                    .when(!on, |d| d.hover(|s| s.rounded(px(10.)).bg(c(NAV_ACTIVE))))
+                    // The white pill at the rail's edge marks the active one.
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(-11.))
+                            .top(px(if on { 6. } else { 17. }))
+                            .w(px(3.))
+                            .h(px(if on { 22. } else { 0. }))
+                            .rounded_r(px(3.))
+                            .bg(c(STRONG))
+                            .when(!on, |d| d.group_hover(group.clone(), |s| s.top(px(10.)).h(px(14.)))),
+                    )
+                    .child(conn.initials())
+                    .child(env_dot(env, 10.).absolute().right(px(-3.)).bottom(px(-3.)))
+                    .tooltip(tip(format!("{} · {}", conn.name(), conn.environment.tag())))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_connection(picked.clone(), cx)))
+            }))
+            .child(
+                div()
+                    .id("rail-new-conn")
+                    .size(px(34.))
+                    .mt(px(4.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(8.))
+                    .border_1()
+                    .border_dashed()
+                    .border_color(c(CONTROL))
+                    .text_color(c(SUBTLE))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                    .child(Icon::new(IconName::Plus).size(px(14.)))
+                    .tooltip(tip("New connection"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
+            )
+            .child(div().mt_auto())
+            .child(
+                rail_button("rail-expand", IconName::PanelLeftOpen, false)
+                    .tooltip(tip("Expand  ⌘B"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+            )
+    }
+
+    fn render_rail_wide(&self, connections: &[ConnectionEntry], active: Option<&str>, cx: &mut Context<Self>) -> Div {
+        let on_data = self.route == Route::Data;
+        div()
+            .w(px(RAIL_WIDE_W))
+            .flex_none()
+            .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .gap(px(2.))
-            .children(NAV.iter().map(|(route, label, ic)| {
-                let route = *route;
-                let on = self.route == route;
+            .pt(px(TITLEBAR))
+            .pb(px(12.))
+            .px(px(10.))
+            .bg(c(BG))
+            .border_r_1()
+            .border_color(c(DIVIDER))
+            .child(
                 div()
-                    .id(SharedString::from(format!("nav-{label}")))
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .cursor_pointer()
-                    .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
-                    .text_color(c(if on { STRONG } else { CELL }))
-                    .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                    .gap(px(9.))
+                    .h(px(34.))
+                    .px(px(8.))
+                    .mb(px(6.))
+                    .child(logo(18.))
+                    .child(div().text_color(c(STRONG)).font_weight(FontWeight::SEMIBOLD).child("Strata"))
+                    .child(
+                        div()
+                            .id("rail-palette")
+                            .ml_auto()
+                            .child(kbd("⌘K"))
+                            .cursor_pointer()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenPalette))),
+                    ),
+            )
+            .children(NAV.iter().map(|(route, label, ic, key)| {
+                let route = *route;
+                let on = self.route == route;
+                rail_row(SharedString::from(format!("rail-w-{label}")), on)
                     .child(Icon::new(*ic).size(px(14.)))
                     .child(*label)
+                    .when_some(*key, |d, k| d.child(div().ml_auto().text_size(px(10.5)).text_color(c(DIM)).child(k)))
                     .when(route == Route::Agents && self.pending_agents > 0, |d| {
                         d.child(
                             div()
@@ -207,267 +434,481 @@ impl Sidebar {
                                 .items_center()
                                 .justify_center()
                                 .rounded(px(9.))
-                                .bg(ca(0x5E6AD233))
-                                .text_color(c(ACCENT_SOFT))
-                                .text_size(px(11.))
+                                .bg(c(ACCENT))
+                                .text_color(c(0xFFFFFF))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .child(self.pending_agents.to_string()),
                         )
                     })
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::Navigate(route))))
-            }));
-        if reduce_motion {
-            return list.into_any_element();
-        }
-        // The list drops in from 6px above (design: stNavV).
-        EffectTransition::new(Duration::from_millis(220))
-            .ease(ease())
-            .slide_y(px(-6.), px(0.))
-            .fade(0., 1.)
-            .apply(list, SharedString::from(format!("navv-in-{round}")))
-            .into_any_element()
-    }
-
-    /// The tree flattened to visible rows: `(node, depth, expanded)`.
-    fn visible_rows(&self, query: &str) -> Vec<(&CatalogNode, usize, bool)> {
-        fn walk<'a>(
-            n: &'a CatalogNode,
-            depth: usize,
-            q: &str,
-            expanded: &HashSet<String>,
-            out: &mut Vec<(&'a CatalogNode, usize, bool)>,
-        ) {
-            if !n.matches(q) {
-                return;
-            }
-            // While filtering, every matching branch is shown open.
-            let open = expanded.contains(&n.id) || (!q.is_empty() && !n.children.is_empty());
-            out.push((n, depth, open));
-            if open {
-                n.children.iter().for_each(|c| walk(c, depth + 1, q, expanded, out));
-            }
-        }
-        let mut out = vec![];
-        self.catalog.iter().for_each(|n| walk(n, 0, query, &self.expanded, &mut out));
-        out
-    }
-
-    fn render_tree_row(&self, node: &CatalogNode, depth: usize, open: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let selected = self.selected.as_deref() == Some(&node.id);
-        let is_col = matches!(node.kind, NodeKind::Column { .. });
-        let mono_label = is_col || matches!(node.kind, NodeKind::Table { .. });
-        let (icon_el, meta_color) = match &node.kind {
-            NodeKind::Connection(env) => (icon(IconName::Database, 13., env_color(*env)).into_any_element(), env_color(*env)),
-            NodeKind::Database => (icon(IconName::Database, 13., MUTED).into_any_element(), DIM),
-            NodeKind::Folder => (icon(IconName::Folder, 13., SUBTLE).into_any_element(), DIM),
-            NodeKind::Table { vector, .. } => (
-                icon(IconName::Table, 13., if *vector { PURPLE } else { MUTED }).into_any_element(),
-                DIM,
-            ),
-            NodeKind::Column { badge } => {
-                let color = if *badge == Some(strata_core::catalog::Badge::PrimaryKey) { YELLOW } else { ACCENT2 };
-                (
-                    div()
-                        .w(px(13.))
-                        .flex_none()
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(c(color))
-                        .child(badge.map(|b| b.label()).unwrap_or(""))
-                        .into_any_element(),
-                    DIM,
-                )
-            }
-        };
-        let chevron = node.expandable().then(|| {
-            icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 10., DIM)
-        });
-        let clicked = node.clone();
-        div()
-            .id(SharedString::from(format!("tree-{}", node.id)))
-            .flex()
-            .items_center()
-            .gap(px(6.))
-            .w_full()
-            .h(px(26.))
-            .pl(px(6. + depth as f32 * 14.))
-            .pr(px(8.))
-            .rounded(px(5.))
-            .cursor_pointer()
-            .text_size(px(12.))
-            .bg(if selected { c(TREE_SEL) } else { ca(0) })
-            .text_color(c(if selected { STRONG } else if is_col { CELL } else { TEXT }))
-            .when(!selected, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
-            .when(mono_label, |d| d.font_family(mono()))
-            .child(div().w(px(12.)).flex_none().children(chevron))
-            .child(icon_el)
-            .child(div().flex_none().child(node.label.clone()))
-            .child(
+            }))
+            .child(section("Connections", Some(connections.len().to_string())).pt(px(16.)))
+            .children(connections.iter().map(|conn| {
+                let name = conn.name().to_string();
+                let on = on_data && active == Some(conn.name());
+                let env = env_color(conn.environment);
+                let db = conn.databases().first().map(|d| d.label.clone()).unwrap_or_default();
+                let picked = name.clone();
                 div()
-                    .ml_auto()
-                    .min_w_0()
-                    .truncate()
-                    .pl(px(8.))
-                    .font_family(mono())
-                    .text_size(px(10.5))
-                    .text_color(c(meta_color))
-                    .child(node.meta.clone()),
+                    .id(SharedString::from(format!("rail-w-conn-{name}")))
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .w_full()
+                    .px(px(8.))
+                    .py(px(6.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .bg(if on { c(0x121318) } else { ca(0) })
+                    .hover(|s| s.bg(c(0x121318)))
+                    .when(on, |d| {
+                        d.child(div().absolute().left(px(-10.)).top(px(10.)).w(px(3.)).h(px(22.)).rounded_r(px(3.)).bg(c(STRONG)))
+                    })
+                    .child(
+                        div()
+                            .relative()
+                            .flex_none()
+                            .size(px(28.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .border_1()
+                            .border_color(if on { ca(env << 8 | 0x8C) } else { c(LINE) })
+                            .rounded(px(8.))
+                            .bg(if on { ca(env << 8 | 0x24) } else { c(0x111216) })
+                            .text_color(c(if on { STRONG } else { MUTED }))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(conn.initials())
+                            .child(env_dot(env, 9.).absolute().right(px(-3.)).bottom(px(-3.))),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(if on { STRONG } else { CELL }))
+                                    .child(name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .truncate()
+                                    .font_family(mono())
+                                    .text_size(px(10.5))
+                                    .text_color(c(DIM))
+                                    .child(div().text_color(c(env)).child(conn.environment.tag()))
+                                    .when(!db.is_empty(), |d| d.child(format!(" · {db}"))),
+                            ),
+                    )
+                    .when(conn.read_only(), |d| {
+                        d.child(div().ml_auto().flex_none().child(icon(IconName::Lock, 12., DIM)))
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_connection(picked.clone(), cx)))
+            }))
+            .child(
+                rail_row("rail-w-new-conn", false)
+                    .text_color(c(SUBTLE))
+                    .child(
+                        div()
+                            .flex_none()
+                            .size(px(28.))
+                            .my(px(-2.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_dashed()
+                            .border_color(c(CONTROL))
+                            .child(Icon::new(IconName::Plus).size(px(14.))),
+                    )
+                    .child("New connection")
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
             )
-            .on_click(cx.listener(move |this, _, _, cx| this.click_node(&clicked, cx)))
+            .child(div().mt_auto())
+            .child(
+                rail_row("rail-collapse", false)
+                    .child(Icon::new(IconName::PanelLeftClose).size(px(14.)))
+                    .child("Collapse")
+                    .child(div().ml_auto().text_size(px(10.5)).text_color(c(DIM)).child("⌘B"))
+                    .on_click(cx.listener(|this, _, _, cx| this.toggle_rail(cx))),
+            )
     }
-}
 
-impl Render for Sidebar {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = self.render_nav(cx);
-        // The arrow turns 180° when the nav collapses (design: transform .15s).
-        let arrow_turn = transition(
-            "nav-arrow",
-            if self.compact { std::f32::consts::PI } else { 0. },
-            Transition::new(Duration::from_millis(150)),
-            window,
-            cx,
-        );
-        let query = self.filter.read(cx).value().to_lowercase();
-        let rows: Vec<AnyElement> = self
-            .visible_rows(&query)
-            .into_iter()
-            .map(|(n, depth, open)| {
-                let n = n.clone();
-                self.render_tree_row(&n, depth, open, cx).into_any_element()
-            })
-            .collect();
+    // ------------------------------------------------------------ schema panel
 
-        div()
-            .w(px(280.))
+    fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let panel = div()
+            .w(px(PANEL_W))
             .flex_none()
             .h_full()
             .flex()
             .flex_col()
             .bg(c(SIDEBAR))
             .border_r_1()
-            .border_color(c(BORDER))
-            // Brand + navigation. Top padding clears the traffic lights.
-            .child(
+            .border_color(c(BORDER));
+        let Some(scope) = self.scope() else {
+            return panel.child(
                 div()
+                    .pt(px(TITLEBAR + 8.))
+                    .px(px(16.))
                     .flex()
                     .flex_col()
-                    .gap(px(2.))
-                    .px(px(8.))
-                    .pt(px(30.))
-                    .pb(px(10.))
-                    .border_b_1()
-                    .border_color(c(BORDER))
+                    .gap(px(10.))
+                    .child(text("No connection yet.", 13., MUTED))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .h(px(34.))
-                            .px(px(8.))
-                            .child(logo(18.))
-                            .child(div().text_color(c(STRONG)).font_weight(FontWeight::SEMIBOLD).child("Strata"))
-                            .child(
-                                div()
-                                    .id("open-palette")
-                                    .ml_auto()
-                                    .px(px(4.))
-                                    .rounded(px(4.))
-                                    .text_size(px(11.))
-                                    .text_color(c(SUBTLE))
-                                    .cursor_pointer()
-                                    .hover(|s| s.text_color(c(STRONG)))
-                                    .child("⌘K")
-                                    .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::OpenPalette))),
-                            ),
-                    )
-                    .child(nav),
-            )
-            // Explorer toolbar
+                        btn_primary("panel-new-conn", "New connection")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
+                    ),
+            );
+        };
+        let conn = &scope.connection;
+        let env = env_color(conn.environment);
+
+        let header = div()
+            .flex()
+            .flex_col()
+            .pt(px(TITLEBAR))
+            .px(px(12.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(c(DIVIDER))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .h(px(40.))
-                    .px(px(8.))
-                    .border_b_1()
-                    .border_color(c(BORDER))
+                    .gap(px(8.))
+                    .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(conn.name().to_string()))
                     .child(
                         div()
+                            .flex_none()
+                            .h(px(18.))
                             .px(px(6.))
-                            .text_size(px(12.))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(TEXT))
-                            .child("Explorer"),
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .bg(ca(env << 8 | 0x24))
+                            .text_color(c(env))
+                            .text_size(px(11.))
+                            .child(conn.environment.tag()),
                     )
-                    .child(div().ml_auto())
-                    .child(
-                        icon_btn("new-conn", IconName::Plus)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::NewConnection))),
-                    )
-                    .child(icon_btn("refresh-tree", IconName::RefreshCw).on_click(cx.listener(|this, _, _, cx| this.reload(cx))))
-                    .child(
-                        icon_btn("tree-console", IconName::SquareTerminal)
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(SidebarEvent::Navigate(Route::Console)))),
-                    )
-                    .child(
-                        icon_btn_custom(
-                            "nav-compact",
-                            Icon::new(IconName::ChevronsUp).size(px(14.)).rotate(radians(arrow_turn)),
+                    .when(conn.read_only(), |d| {
+                        d.child(
+                            div()
+                                .ml_auto()
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .gap(px(4.))
+                                .text_size(px(11.))
+                                .text_color(c(MUTED))
+                                .child(icon(IconName::Lock, 11., MUTED))
+                                .child("Read-only"),
                         )
-                        .when(self.compact, |d| d.bg(c(CHIP_HOVER)))
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.compact = !this.compact;
-                            this.nav_round += 1;
-                            cx.notify();
-                        })),
-                    ),
+                    }),
             )
+            .when(scope.database.is_some(), |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .gap(px(4.))
+                        .mt(px(8.))
+                        .children(scope.database.map(|db| scope_chip(db.label.clone())))
+                        .children(scope.schema.map(|s| scope_chip(s.label.clone()))),
+                )
+            });
+
+        let search = div().px(px(10.)).pt(px(10.)).pb(px(2.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(30.))
+                .px(px(8.))
+                .border_1()
+                .border_color(c(LINE))
+                .rounded(px(6.))
+                .bg(c(BG))
+                .child(icon(IconName::Search, 13., SUBTLE))
+                .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).text_size(px(12.))))
+                .child(kbd("⌘P")),
+        );
+
+        panel
+            .child(header)
+            .child(search)
             .child(
                 div()
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .pb(px(4.))
-                    .child(Input::new(&self.filter).h(px(28.)).text_size(px(12.)).cleanable(true)),
-            )
-            .child(
-                div()
-                    .id("tree")
+                    .id("schema-list")
                     .flex_1()
                     .min_h_0()
                     .px(px(6.))
-                    .pt(px(4.))
-                    .pb(px(12.))
+                    .pb(px(10.))
                     .overflow_y_scrollbar()
-                    .children(rows),
+                    .children(self.render_list(&scope, cx)),
             )
+    }
+
+    fn render_list(&self, scope: &Scope, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = vec![];
+        if let Some(err) = scope.connection.error() {
+            out.push(
+                div()
+                    .p(px(8.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(text(err.label.clone(), 12., RED_SOFT))
+                    .child(text(err.meta.clone(), 11.5, SUBTLE))
+                    .into_any_element(),
+            );
+            return out;
+        }
+        let Some(schema) = scope.schema else {
+            out.push(div().p(px(8.)).child(text("No schema to show.", 12., SUBTLE)).into_any_element());
+            return out;
+        };
+        let query = self.search.read(cx).value().trim().to_lowercase();
+        let tables: Vec<_> = catalog::schema_tables(schema)
+            .into_iter()
+            .filter(|e| query.is_empty() || e.table.name.to_lowercase().contains(&query))
+            .collect();
+
+        out.push(section("Tables", Some(tables.len().to_string())).into_any_element());
+        for entry in &tables {
+            let current = self.current.as_ref() == Some(entry.table);
+            out.push(self.table_row(entry.table, entry.vector, &entry.node.meta, current, cx));
+            if current && self.peek {
+                let columns = catalog::table_columns(entry.node);
+                if !columns.is_empty() {
+                    out.push(peek(&columns));
+                }
+            }
+        }
+        if tables.is_empty() {
+            out.push(div().p(px(8.)).child(text("No table matches.", 12., SUBTLE)).into_any_element());
+        }
+
+        let extras = catalog::schema_extras(schema);
+        if !extras.is_empty() && query.is_empty() {
+            out.push(section("More", None).into_any_element());
+            for (folder, count) in extras {
+                let openable = catalog::tables(&folder.children);
+                let label = capitalize(&folder.label);
+                let row = div()
+                    .id(SharedString::from(format!("more-{}", folder.id)))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .text_size(px(12.))
+                    .text_color(c(CELL))
+                    .child(label)
+                    .child(div().ml_auto().font_family(mono()).text_size(px(10.5)).text_color(c(DIM)).child(count));
+                if openable.is_empty() {
+                    out.push(row.into_any_element());
+                    continue;
+                }
+                // Views open like tables: the row folds them out.
+                let open = self.views_open;
+                out.push(
+                    row.cursor_pointer()
+                        .hover(|s| s.bg(c(ITEM_HOVER)))
+                        .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 11., DIM))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.views_open = !this.views_open;
+                            cx.notify();
+                        }))
+                        .into_any_element(),
+                );
+                if open {
+                    for e in openable {
+                        let current = self.current.as_ref() == Some(e.table);
+                        out.push(self.table_row(e.table, e.vector, &e.node.meta, current, cx));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn table_row(&self, table: &TableRef, vector: bool, count: &str, current: bool, cx: &mut Context<Self>) -> AnyElement {
+        let opened = table.clone();
+        div()
+            .id(SharedString::from(format!("lt-{}.{}.{}", table.connection, table.schema, table.name)))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .w_full()
+            .px(px(8.))
+            .py(px(6.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .bg(if current { c(0x1A1B22) } else { ca(0) })
+            .when(!current, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
+            .font_family(mono())
+            .text_size(px(12.))
+            .text_color(c(if current { STRONG } else { CELL }))
+            .child(icon(IconName::Table, 13., if vector { PURPLE } else if current { ACCENT2 } else { SUBTLE }))
+            .child(div().min_w_0().truncate().child(table.name.clone()))
+            .when(vector, |d| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(4.))
+                        .rounded(px(3.))
+                        .bg(ca(0xC792F91F))
+                        .text_color(c(PURPLE))
+                        .text_size(px(9.5))
+                        .child("vec"),
+                )
+            })
+            .child(div().ml_auto().flex_none().text_size(px(10.5)).text_color(c(DIM)).child(count.to_string()))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_table(opened.clone(), vector, cx)))
+            .into_any_element()
     }
 }
 
-/// Eased progress of a step starting `delay` seconds into a timeline of
-/// `total` seconds, lasting [`NAV_ICON_SECS`].
-fn staggered(t: f32, total: f32, delay: f32) -> f32 {
-    let local = ((t * total - delay) / NAV_ICON_SECS).clamp(0., 1.);
-    cubic_bezier(0.16, 1., 0.3, 1.)(local)
+impl Render for Sidebar {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .flex_none()
+            .h_full()
+            .flex()
+            .child(self.render_rail(cx))
+            .when(self.route == Route::Data, |d| d.child(self.render_panel(cx)))
+    }
 }
 
-/// A compact-nav icon growing from 70% to full size (design: `scale(.7)`).
-fn pop_in_icon(ic: IconName, label: &str, round: usize, delay: f32, reduce_motion: bool) -> AnyElement {
-    let holder = div()
-        .size(px(15.))
+/// What the schema panel is scoped to.
+struct Scope<'a> {
+    connection: ConnectionEntry<'a>,
+    database: Option<&'a CatalogNode>,
+    schema: Option<&'a CatalogNode>,
+}
+
+/// A 34px icon link of the compact rail.
+fn rail_button(id: impl Into<ElementId>, ic: IconName, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .size(px(34.))
         .flex()
         .items_center()
         .justify_center()
-        .child(Icon::new(ic).size_full());
-    if reduce_motion {
-        return holder.into_any_element();
-    }
-    let total = NAV_ICON_SECS + delay;
-    holder
-        .with_animation(
-            SharedString::from(format!("navc-pop-{label}-{round}")),
-            Animation::new(Duration::from_secs_f32(total)),
-            move |el, t| el.size(px(15. * (0.7 + 0.3 * staggered(t, total, delay)))),
-        )
-        .into_any_element()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
+        .text_color(c(if on { STRONG } else { SUBTLE }))
+        .when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
+        .child(Icon::new(ic).size(px(15.)))
+}
+
+/// A 32px labelled row of the wide rail.
+fn rail_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .h(px(32.))
+        .px(px(8.))
+        .rounded(px(7.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
+        .text_color(c(if on { STRONG } else { CELL }))
+        .when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
+}
+
+/// A small section title (`Tables 6`).
+fn section(label: &'static str, count: Option<String>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(8.))
+        .pt(px(14.))
+        .pb(px(6.))
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(c(SUBTLE))
+        .child(label)
+        .children(count.map(|n| {
+            div().ml_auto().font_family(mono()).font_weight(FontWeight::NORMAL).text_color(c(DIM)).child(n)
+        }))
+}
+
+/// The database / schema chips under the connection name.
+fn scope_chip(label: String) -> Div {
+    div()
+        .h(px(22.))
+        .px(px(7.))
+        .flex()
+        .items_center()
+        .border_1()
+        .border_color(c(LINE))
+        .rounded(px(5.))
+        .font_family(mono())
+        .text_size(px(11.5))
+        .text_color(c(CELL))
+        .child(label)
+}
+
+/// The environment dot on a connection tile.
+fn env_dot(env: u32, size: f32) -> Div {
+    div().size(px(size)).rounded_full().bg(c(env)).border_2().border_color(c(BG))
+}
+
+/// The current table's columns, folded out under its row.
+fn peek(columns: &[&CatalogNode]) -> AnyElement {
+    let list = div()
+        .ml(px(28.))
+        .mt(px(2.))
+        .mb(px(6.))
+        .pl(px(10.))
+        .border_l_1()
+        .border_color(c(LINE))
+        .font_family(mono())
+        .text_size(px(11.5))
+        .children(columns.iter().map(|col| {
+            let badge = match col.kind {
+                NodeKind::Column { badge } => badge,
+                _ => None,
+            };
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .h(px(22.))
+                .text_color(c(CELL))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .flex_none()
+                        .text_size(px(9.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(c(if badge == Some(Badge::PrimaryKey) { YELLOW } else { ACCENT2 }))
+                        .child(badge.map(|b| b.label()).unwrap_or("")),
+                )
+                .child(div().min_w_0().truncate().child(col.label.clone()))
+                .child(div().ml_auto().flex_none().pl(px(6.)).text_size(px(10.5)).text_color(c(DIM)).child(col.meta.clone()))
+        }));
+    list.into_any_element()
+}
+
+fn capitalize(s: &str) -> String {
+    let mut chars = s.chars();
+    chars.next().map(|f| f.to_uppercase().chain(chars).collect()).unwrap_or_default()
 }

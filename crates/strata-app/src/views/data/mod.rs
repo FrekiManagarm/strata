@@ -1,4 +1,4 @@
-//! Data viewer: one table as an editable grid.
+//! Data viewer: tables as editable grids, in tabs, optionally split.
 //!
 //! Flow: the view builds a [`TableQuery`] from the active filter chips and
 //! the sort, the backend returns a page ([`TableData`]), and the grid shows
@@ -9,14 +9,21 @@
 //! - [`grid`]: the table itself
 //! - [`inspector`]: the row panel and its editor
 //! - [`apply_dialog`]: the confirmation overlay
+//! - [`tabs`]: which tables are open in which pane
+//! - [`lens`]: tab bars, breadcrumb, actions menu and the split layout
+//! - [`side_pane`]: the split view's read-only right pane
 
 pub mod apply_dialog;
 mod grid;
 mod inspector;
+mod lens;
+mod side_pane;
+mod tabs;
 #[cfg(test)]
 mod grid_tests;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::time::Instant;
 
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
@@ -27,6 +34,7 @@ use gpui_kit::*;
 use crate::app::Route;
 use crate::app::keymap::Command;
 use crate::backend;
+use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::query::{Filter, Sort, TableQuery};
 use strata_core::sql;
@@ -35,12 +43,39 @@ use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
 use inspector::RowEditor;
+use lens::Popup;
+use side_pane::SidePane;
+use tabs::{Side, Tabs};
 
 /// Requests for the workspace.
 pub enum DataEvent {
     Navigate(Route),
     /// Show the Apply confirmation for the current changeset.
     ConfirmApply,
+    /// The table in the focused pane changed (the sidebar highlights it).
+    CurrentTable(TableRef),
+    /// Scope the schema panel (picked in the breadcrumb): a connection name,
+    /// then optional database and schema node ids.
+    Scope {
+        connection: String,
+        database: Option<String>,
+        schema: Option<String>,
+    },
+    OpenPalette,
+    /// Open a table the way the sidebar does (vector tables go to the
+    /// vector explorer).
+    OpenTable { table: TableRef, vector: bool },
+}
+
+/// What a left-pane tab keeps while another tab is shown.
+#[derive(Default)]
+struct Parked {
+    active_filters: Vec<String>,
+    custom_where: String,
+    sort: Option<Sort>,
+    selected: Option<RowKey>,
+    changes: ChangeSet,
+    originals: BTreeMap<RowKey, Row>,
 }
 
 /// Fetch the next page when fewer than this many loaded rows remain below
@@ -71,7 +106,26 @@ enum Toast {
 }
 
 pub struct DataView {
+    /// The left pane's active table (always `tabs.left_active`).
     table: TableRef,
+    tabs: Tabs,
+    /// State of the left-pane tabs not on screen, drafts included.
+    parked: HashMap<TableRef, Parked>,
+    /// The catalog, for the breadcrumb's pickers.
+    catalog: Vec<CatalogNode>,
+    popup: Option<Popup>,
+    /// When a popup last closed by a click outside it: the click that closed
+    /// it must not reopen it on its own button.
+    popup_closed: Option<(Popup, Instant)>,
+
+    // ---- split view
+    side: Option<Entity<SidePane>>,
+    /// Width of the left pane, in percent of the panes' width.
+    split_pct: f32,
+    /// Narrow the right pane to the rows pointing at the left selection.
+    follow: bool,
+    /// Set while a tab is dragged, to show the drop zone.
+    dragging_tab: bool,
 
     // ---- query
     /// Filter chips offered for this table.
@@ -135,6 +189,15 @@ impl DataView {
             custom_where: String::new(),
             _where_events,
             table: TableRef::new("public", "users"),
+            tabs: Tabs::new(TableRef::new("public", "users")),
+            parked: HashMap::new(),
+            catalog: vec![],
+            popup: None,
+            popup_closed: None,
+            side: None,
+            split_pct: 55.,
+            follow: true,
+            dragging_tab: false,
             suggested_filters: vec![],
             active_filters: vec!["plan_paid".into()],
             sort: Some(Sort {
@@ -162,25 +225,67 @@ impl DataView {
         this
     }
 
-    /// Show another table. Drafts on the previous table are dropped.
+    /// Open `table` in a tab of the focused pane, or switch to its tab.
     pub fn open_table(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.open(table);
+        self.sync_tabs(window, cx);
+    }
+
+    /// The table in the focused pane.
+    pub fn current_table(&self) -> &TableRef {
+        self.tabs.active(self.tabs.focus).unwrap_or(&self.table)
+    }
+
+    pub fn set_catalog(&mut self, catalog: Vec<CatalogNode>, cx: &mut Context<Self>) {
+        self.catalog = catalog;
+        cx.notify();
+    }
+
+    /// Show `table` in the left pane. The table on screen is parked with its
+    /// filters, sort, selection and drafts, and `table` gets its own back.
+    fn switch_to(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
         if table == self.table {
             return;
         }
-        self.table = table;
-        self.active_filters.clear();
-        self.custom_where.clear();
-        self.where_input.update(cx, |input, cx| input.set_value("", window, cx));
-        self.sort = None;
+        let leaving = std::mem::replace(&mut self.table, table.clone());
+        self.parked.insert(
+            leaving,
+            Parked {
+                active_filters: std::mem::take(&mut self.active_filters),
+                custom_where: std::mem::take(&mut self.custom_where),
+                sort: self.sort.take(),
+                selected: self.selected.take(),
+                changes: std::mem::take(&mut self.changes),
+                originals: std::mem::take(&mut self.originals),
+            },
+        );
+        let back = self.parked.remove(&table).unwrap_or_default();
+        self.active_filters = back.active_filters;
+        self.custom_where = back.custom_where;
+        self.sort = back.sort;
+        self.selected = back.selected;
+        self.changes = back.changes;
+        self.originals = back.originals;
+        let typed = self.custom_where.clone();
+        self.where_input.update(cx, |input, cx| input.set_value(typed, window, cx));
+        self.suggested_filters.clear();
         self.data = None;
-        self.selected = None;
+        self.load_error = None;
         self.references = None;
         self.editor = None;
-        self.changes.clear();
-        self.originals.clear();
+        self.show_pending_sql = false;
         self.toast = None;
         self.load_filters(cx);
         self.reload(cx);
+    }
+
+    /// Whether `table` (on screen or parked) has drafts not yet applied.
+    fn has_drafts(&self, table: &TableRef) -> bool {
+        if *table == self.table {
+            !self.changes.is_empty()
+        } else {
+            self.parked.get(table).is_some_and(|p| !p.changes.is_empty())
+        }
     }
 
     // ------------------------------------------------------------ loading
@@ -236,6 +341,7 @@ impl DataView {
                     this.next_page = next_query(&query, &data, data.rows.len());
                     this.data = Some(data);
                     this.load_references(cx);
+                    this.sync_side(cx);
                 }
                 Err(e) => {
                     this.loading = false;
@@ -302,6 +408,7 @@ impl DataView {
         let k = key.clone();
         backend::spawn(cx, move |b| b.references(&table, &k), move |this, result, cx| {
             this.references = Some((key, result.unwrap_or_default()));
+            this.sync_side(cx);
             cx.notify();
         });
     }
@@ -318,8 +425,10 @@ impl DataView {
 
     fn select(&mut self, key: RowKey, cx: &mut Context<Self>) {
         self.selected = Some(key);
-        self.inspector_open = true;
+        // Split, the right pane gets the room; the menu brings details back.
+        self.inspector_open = self.inspector_open || !self.tabs.split();
         self.editor = None;
+        self.focus_side(Side::Left, cx);
         self.load_references(cx);
         cx.notify();
     }
@@ -440,35 +549,6 @@ impl DataView {
     }
 
     // ------------------------------------------------------------ rendering
-
-    fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let stats = self
-            .data
-            .as_ref()
-            .map(|d| format!("{} rows · {}", thousands(d.stats.row_estimate), bytes(d.stats.size_bytes)))
-            .unwrap_or_default();
-        pane_header()
-            .child(
-                div()
-                    .flex()
-                    .font_family(mono())
-                    .child(div().text_color(c(MUTED)).child(format!("{}.", self.table.schema)))
-                    .child(div().text_color(c(STRONG)).child(self.table.name.clone())),
-            )
-            .child(text(stats, 13., SUBTLE))
-            .child(
-                div()
-                    .ml_auto()
-                    .flex()
-                    .gap(px(6.))
-                    .child(
-                        btn("open-sql", "Open in SQL")
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::Navigate(Route::Console)))),
-                    )
-                    .child(btn("export", "Export"))
-                    .child(btn_primary("refresh", "Refresh").on_click(cx.listener(|this, _, _, cx| this.reload(cx)))),
-            )
-    }
 
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -598,8 +678,13 @@ impl DataView {
 }
 
 impl CommandTarget for DataView {
-    fn handle_command(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn handle_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match command {
+            Command::Dismiss if self.popup.is_some() => {
+                self.popup = None;
+                cx.notify();
+            }
+            Command::ToggleSplit => self.toggle_split(window, cx),
             Command::Apply if !self.changes.is_empty() => cx.emit(DataEvent::ConfirmApply),
             Command::Submit if self.editor.is_some() => self.save_draft(cx),
             Command::Dismiss if self.editor.is_some() => {
@@ -619,22 +704,18 @@ impl CommandTarget for DataView {
 impl Render for DataView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query_sql = self.query().to_sql(&self.table);
-        let body: AnyElement = if let Some(err) = &self.load_error {
+        let left: AnyElement = if let Some(err) = &self.load_error {
             div()
+                .flex_1()
                 .p(px(20.))
                 .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element()
         } else if self.data.is_none() {
-            div().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element()
+            div().flex_1().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element()
         } else {
-            div()
-                .flex_1()
-                .min_h_0()
-                .flex()
-                .child(self.render_grid(cx))
-                .when(self.inspector_open, |d| d.child(self.render_inspector(cx)))
-                .into_any_element()
+            self.render_grid(cx).into_any_element()
         };
+        let body = self.render_panes(left, cx);
         let pending_sql = (self.show_pending_sql && !self.changes.is_empty())
             .then(|| self.pending_sql())
             .flatten();
@@ -643,6 +724,7 @@ impl Render for DataView {
             .size_full()
             .flex()
             .flex_col()
+            .child(self.render_tab_bar(Side::Left, cx))
             .child(self.render_header(cx))
             .child(self.render_filters(cx))
             .child(
