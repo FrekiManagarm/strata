@@ -113,7 +113,7 @@ fn live_round_trip() {
     let plan = page.columns.iter().find(|c| c.name == "plan").unwrap();
     assert!(matches!(&plan.kind, strata_core::table::ColumnKind::Enum(l) if l == &["free", "pro", "team"]));
     assert!(plan.editable);
-    assert!(!page.key_column().editable, "the primary key is not editable");
+    assert!(!page.columns[page.single_key().unwrap()].editable, "the primary key is not editable");
     assert_eq!(page.rows.iter().find(|r| r.values[0].as_deref() == Some("1")).unwrap().values[4], None, "NULL stays NULL");
     let odd = TableRef::new("strata_live", "Order Items").on("live");
     assert_eq!(db.fetch_table(&p, &odd, &TableQuery::default()).unwrap().rows.len(), 1);

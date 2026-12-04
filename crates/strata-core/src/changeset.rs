@@ -34,9 +34,10 @@ pub struct DraftProposal {
 impl DraftProposal {
     /// Add these rows to `changes`: deletes are marked (never un-marked),
     /// updates are staged like inspector edits. Rows are identified by the
-    /// first primary-key column; without one, nothing is staged.
+    /// primary key; without a single-column one, nothing is staged.
     pub fn stage_into(&self, changes: &mut ChangeSet) {
-        let Some(key) = self.columns.iter().position(|c| c.primary_key) else {
+        let Some(key) = crate::table::paging_key(&self.columns).and_then(|k| self.columns.iter().position(|c| c.name == k.name))
+        else {
             return;
         };
         for row in &self.rows {

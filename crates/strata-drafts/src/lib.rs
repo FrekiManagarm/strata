@@ -323,10 +323,12 @@ pub struct Statement {
 /// The statements Apply runs for `changes`, updates first then deletes.
 /// Each must affect exactly one row, or the transaction is rolled back.
 pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSet) -> Result<Vec<Statement>, String> {
-    let key_column = columns
-        .iter()
-        .find(|c| c.primary_key)
-        .ok_or_else(|| format!("{table} has no primary key, so Strata can't target single rows"))?;
+    let keys: Vec<&Column> = columns.iter().filter(|c| c.primary_key).collect();
+    let key_column = match keys.as_slice() {
+        [key] => *key,
+        [] => return Err(format!("{table} has no primary key, so Strata can't target single rows")),
+        _ => return Err(format!("{table} has a composite primary key: editing its rows isn't supported yet")),
+    };
     let cast = |n: usize, column: &Column| format!("${n}::text::{}", column.sql_type);
     let mut out = vec![];
     for change in changes.changes(columns) {
@@ -489,6 +491,19 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[test]
+    fn apply_refuses_tables_without_a_single_column_key() {
+        let mut changes = ChangeSet::default();
+        changes.toggle_delete("1");
+        let table = TableRef::new("public", "t");
+        let a = Column::new("a", "int4", ColumnKind::Number);
+        let b = Column::new("b", "int4", ColumnKind::Number);
+        // Composite key: targeting `a` alone could hit several rows.
+        let composite = vec![a.clone().primary_key(), b.clone().primary_key()];
+        assert!(apply_statements(&table, &composite, &changes).unwrap_err().contains("composite"));
+        assert!(apply_statements(&table, &[a, b], &changes).unwrap_err().contains("no primary key"));
     }
 
     #[test]
