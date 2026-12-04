@@ -70,6 +70,9 @@ impl Workspace {
             cx.subscribe_in(&vectors, window, Self::on_vectors),
         ];
 
+        let first = data.read(cx).current_table().clone();
+        sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
@@ -147,6 +150,19 @@ impl Workspace {
             }
             // Other commands go to the active screen, never under an overlay.
             _ if self.overlay.is_some() => false,
+            Command::ToggleRail => {
+                self.sidebar.update(cx, |s, cx| s.toggle_rail(cx));
+                true
+            }
+            Command::JumpToTable => {
+                self.navigate(Route::Data, cx);
+                self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                true
+            }
+            Command::OpenConsole => {
+                self.navigate(Route::Console, cx);
+                true
+            }
             _ => match self.route {
                 Route::Data => self.data.update(cx, |v, cx| v.handle_command(command, window, cx)),
                 Route::Console => self.console.update(cx, |v, cx| v.handle_command(command, window, cx)),
@@ -177,6 +193,10 @@ impl Workspace {
             }
             SidebarEvent::NewConnection => self.open_connection(window, cx),
             SidebarEvent::OpenPalette => self.open_palette(window, cx),
+            SidebarEvent::CatalogChanged => {
+                let catalog = self.sidebar.read(cx).catalog().to_vec();
+                self.data.update(cx, |v, cx| v.set_catalog(catalog, cx));
+            }
         }
     }
 
@@ -184,6 +204,27 @@ impl Workspace {
         match event {
             DataEvent::Navigate(route) => self.navigate(*route, cx),
             DataEvent::ConfirmApply => self.open_apply(window, cx),
+            DataEvent::CurrentTable(table) => {
+                let connection = table.connection.clone();
+                self.console.update(cx, |v, _| v.set_connection(connection));
+                self.sidebar.update(cx, |s, cx| s.set_current_table(table, cx));
+            }
+            DataEvent::Scope {
+                connection,
+                database,
+                schema,
+            } => {
+                let (c, d, s) = (connection.clone(), database.clone(), schema.clone());
+                self.sidebar.update(cx, |sb, cx| sb.set_scope(c, d, s, cx));
+            }
+            DataEvent::OpenPalette => self.open_palette(window, cx),
+            DataEvent::OpenTable { table, vector } => {
+                let event = SidebarEvent::OpenTable {
+                    table: table.clone(),
+                    vector: *vector,
+                };
+                self.on_sidebar(&self.sidebar.clone(), &event, window, cx);
+            }
         }
     }
 
