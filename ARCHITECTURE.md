@@ -52,6 +52,19 @@ sent with `Backend::apply` in one transaction after the user confirms in
 by the backend the same way. Agents' changes arrive as `AgentSession`s and are
 applied or rejected from the agent review screen.
 
+## Releases and self-update
+
+All crates share `[workspace.package] version`. release-plz
+(`release-plz.toml`, `.github/workflows/release-plz.yml`) keeps a release PR
+open on `main` that bumps it and `CHANGELOG.md` from the Conventional Commits.
+Merging that PR tags `vX.Y.Z`, creates the GitHub Release and attaches
+`strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`.
+
+`app::update::UpdateNotice` checks GitHub at startup, off the UI thread, and
+offers to install a newer release: download, checksum, replace the `strata`
+executable, then restart. It is off in debug builds, inside a macOS `.app`
+bundle, and with `STRATA_NO_UPDATE_CHECK=1`.
+
 ## Keyboard
 
 `app::keymap` maps keystrokes to `Command`s in the root view's capture phase

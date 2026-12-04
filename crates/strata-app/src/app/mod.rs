@@ -10,6 +10,7 @@
 
 pub mod keymap;
 pub mod sidebar;
+pub mod update;
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -25,6 +26,7 @@ use crate::views::vectors::{VectorsEvent, VectorsView};
 use crate::views::CommandTarget;
 use keymap::{Command, command_for};
 use sidebar::{Sidebar, SidebarEvent};
+use update::UpdateNotice;
 
 /// The main screens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,6 +53,7 @@ pub struct Workspace {
     agents: Entity<AgentsView>,
     vectors: Entity<VectorsView>,
     overlay: Option<Overlay>,
+    update: Entity<UpdateNotice>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -61,6 +64,7 @@ impl Workspace {
         let console = cx.new(|cx| ConsoleView::new(window, cx));
         let agents = cx.new(|cx| AgentsView::new(window, cx));
         let vectors = cx.new(|cx| VectorsView::new(window, cx));
+        let update = cx.new(UpdateNotice::new);
 
         let subscriptions = vec![
             cx.subscribe_in(&sidebar, window, Self::on_sidebar),
@@ -85,6 +89,7 @@ impl Workspace {
             agents,
             vectors,
             overlay: None,
+            update,
             _subscriptions: subscriptions,
         }
     }
@@ -314,6 +319,7 @@ impl Render for Workspace {
             .capture_key_down(cx.listener(Self::on_key))
             .child(self.sidebar.clone())
             .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(screen))
+            .child(self.update.clone())
             .children(overlay)
     }
 }
