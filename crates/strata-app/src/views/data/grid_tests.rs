@@ -8,23 +8,41 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size};
 
 use super::DataView;
-use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry};
+use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, Page, TableQuery};
+use strata_core::query::{Filter, Page, Sort, TableQuery};
 use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 const TOTAL: usize = 1200;
 
 /// Serves `public.big`: ids 1..=1200, paged like Postgres would. Records
-/// every query it receives.
+/// every query it receives. A few other names serve awkward tables (see
+/// [`awkward`]).
 #[derive(Default)]
 struct BigTable {
     queries: Mutex<Vec<TableQuery>>,
+    start: Option<StartView>,
+}
+
+/// Tables Postgres allows but the grid can't edit: `pair` (composite key,
+/// same first column), `nokey` (duplicate rows), `nocols` (no columns),
+/// `locked` (a read-only connection).
+fn awkward(table: &TableRef) -> Option<TableData> {
+    let int = |n: &str| Column::new(n, "int4", ColumnKind::Number).editable();
+    let rows = |rs: &[&[&str]]| rs.iter().map(|r| Row { values: r.iter().map(|v| Some(v.to_string())).collect() }).collect();
+    let (columns, rows, read_only) = match table.name.as_str() {
+        "pair" => (vec![int("a").primary_key(), int("b").primary_key()], rows(&[&["1", "1"], &["1", "2"], &["2", "1"]]), false),
+        "nokey" => (vec![int("a"), int("b")], rows(&[&["1", "1"], &["1", "1"]]), false),
+        "nocols" => (vec![], rows(&[&[], &[]]), false),
+        "locked" => (vec![int("id").primary_key(), int("n")], rows(&[&["1", "10"], &["2", "20"]]), true),
+        _ => return None,
+    };
+    Some(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more: false, read_only })
 }
 
 impl Backend for BigTable {
@@ -36,6 +54,9 @@ impl Backend for BigTable {
     }
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
         self.queries.lock().unwrap().push(query.clone());
+        if let Some(data) = awkward(table) {
+            return Ok(data);
+        }
         let mut id = Column::new("id", "int8", ColumnKind::Number).primary_key();
         id.sql_type = "bigint".into();
         let columns = vec![id, Column::new("name", "text", ColumnKind::Text)];
@@ -61,9 +82,15 @@ impl Backend for BigTable {
             .collect();
         let has_more = rows.len() > query.limit;
         rows.truncate(query.limit);
-        Ok(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more })
+        Ok(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more, read_only: false })
     }
-    fn references(&self, _: &TableRef, _: &str) -> Result<Vec<Reference>> {
+    fn references(&self, table: &TableRef, _: &str) -> Result<Vec<Reference>> {
+        if awkward(table).is_some_and(|d| d.single_key().is_none()) {
+            bail!("asked for references of a table without a single-column key");
+        }
+        if table.name == "flaky" {
+            bail!("permission denied for table orders");
+        }
         Ok(vec![])
     }
     fn preview_apply(&self, _: &TableRef, _: &ChangeSet) -> Result<ApplyPreview> {
@@ -102,13 +129,29 @@ impl Backend for BigTable {
     fn nearest_neighbors(&self, _: &TableRef, _: &NeighborQuery) -> Result<VectorSearch> {
         bail!("not in this test")
     }
+    fn start_view(&self) -> Option<StartView> {
+        self.start.clone()
+    }
 }
 
 fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>) {
+    let (handle, view) = launch(BigTable::default(), cx);
+    open_table(handle, &view, "big", cx);
+    (handle, view)
+}
+
+fn open_table(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, name: &str, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", name), window, cx)))
+        .unwrap();
+    cx.run_until_parked();
+}
+
+/// The data screen as the app starts it, before any table is opened.
+fn launch(backend: BigTable, cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         crate::ui::theme::install(cx);
-        backend::install(BigTable::default(), cx);
+        backend::install(backend, cx);
     });
     let (window, view) = cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1280.), px(800.)) };
@@ -120,8 +163,6 @@ fn open(cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>
         .expect("open test window")
     });
     let handle: gpui_kit::AnyWindowHandle = window.into();
-    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(TableRef::new("public", "big"), window, cx)))
-        .unwrap();
     cx.run_until_parked();
     (handle, view)
 }
@@ -386,7 +427,7 @@ fn tabs_keep_their_drafts_and_split_opens_a_read_only_pane(cx: &mut TestAppConte
     view.read_with(cx, |v, _| {
         assert_eq!(v.table.name, "other");
         assert!(v.changes.is_empty() && v.custom_where.is_empty());
-        assert_eq!(v.tabs.left.len(), 3, "users, big, other");
+        assert_eq!(v.tabs.left.len(), 2, "big, other");
     });
 
     // Back on `big`: its draft and its WHERE are still there.
@@ -413,6 +454,124 @@ fn tabs_keep_their_drafts_and_split_opens_a_read_only_pane(cx: &mut TestAppConte
     act(&|w, cx| view.update(cx, |v, cx| v.toggle_split(w, cx)), cx);
     view.read_with(cx, |v, _| {
         assert!(!v.tabs.split() && v.side.is_none());
-        assert_eq!(v.tabs.left.len(), 3);
+        assert_eq!(v.tabs.left.len(), 2);
     });
+}
+
+#[gpui_kit::test]
+fn starts_empty_until_a_table_is_opened(cx: &mut TestAppContext) {
+    let backend = BigTable::default();
+    let (handle, view) = launch(backend, cx);
+
+    // Nothing asked of the server: no table is assumed to exist.
+    view.read_with(cx, |v, _| {
+        assert!(v.current_table().is_none());
+        assert!(v.data.is_none() && v.load_error.is_none() && !v.loading);
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("data-empty").visible());
+        // Commands have nothing to act on.
+        view.update(cx, |v, cx| {
+            assert!(!crate::views::CommandTarget::handle_command(v, crate::app::keymap::Command::ToggleSplit, window, cx));
+        });
+    })
+    .unwrap();
+
+    // The first table replaces the empty state instead of joining a phantom tab.
+    open_table(handle, &view, "big", cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tabs.left, vec![TableRef::new("public", "big")]);
+        assert_eq!(v.current_table().map(|t| t.name.as_str()), Some("big"));
+        assert!(v.parked.is_empty(), "no state kept for the empty screen");
+        assert!(v.sort.is_none() && v.active_filters.is_empty(), "no demo defaults on a real table");
+    });
+    assert_eq!(loaded(&view, cx), 500);
+}
+
+#[gpui_kit::test]
+fn a_backend_can_choose_the_first_table(cx: &mut TestAppContext) {
+    let start = StartView {
+        table: TableRef::new("public", "big"),
+        active_filters: vec![],
+        sort: Some(Sort { column: "name".into(), descending: true }),
+        selected: Some("42".into()),
+    };
+    let (_, view) = launch(BigTable { start: Some(start), ..Default::default() }, cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.current_table().map(|t| t.name.as_str()), Some("big"));
+        assert_eq!(v.sort.as_ref().map(|s| s.column.as_str()), Some("name"));
+        assert_eq!(v.selected.as_deref(), Some("42"));
+        assert_eq!(v.tabs.left.len(), 1);
+    });
+    assert_eq!(loaded(&view, cx), 500);
+}
+
+#[gpui_kit::test]
+fn tables_the_grid_cant_edit_are_read_only_and_rows_stay_distinct(cx: &mut TestAppContext) {
+    use strata_core::table::ReadOnly;
+
+    let (handle, view) = open(cx);
+    for (name, reason) in [
+        ("pair", ReadOnly::CompositeKey),
+        ("nokey", ReadOnly::NoPrimaryKey),
+        ("nocols", ReadOnly::NoColumns),
+        ("locked", ReadOnly::Connection),
+    ] {
+        open_table(handle, &view, name, cx);
+        view.read_with(cx, |v, _| {
+            assert!(v.load_error.is_none(), "{name}: {:?}", v.load_error);
+            assert_eq!(v.read_only(), Some(reason), "{name}");
+        });
+        let first = view.read_with(cx, |v, _| v.data.as_ref().unwrap().key_at(0));
+        let second = view.read_with(cx, |v, _| v.data.as_ref().unwrap().key_at(1));
+        assert_ne!(first, second, "{name}: rows sharing a value keep their own identity");
+
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            // Clicking the second row selects it alone.
+            window.click(format!("r-{second}"), cx);
+            window.render_frame(cx);
+            window.hover(format!("r-{second}"), cx);
+            window.render_frame(cx);
+            assert!(window.try_find(format!("del-{second}")).is_none(), "{name}: no delete button");
+            assert!(window.try_find(format!("edit-{second}")).is_none(), "{name}: no edit button");
+            assert!(window.try_find("insp-edit").is_none() && window.try_find("insp-del").is_none(), "{name}");
+            assert!(window.find("read-only-badge").visible(), "{name}: says why");
+        })
+        .unwrap();
+        cx.run_until_parked();
+
+        // Even reached another way, edits don't become drafts.
+        cx.update_window(handle, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                assert_eq!(v.selected.as_deref(), Some(second.as_str()));
+                v.toggle_delete(&second, cx);
+                v.start_edit(window, cx);
+                assert!(v.changes.is_empty() && v.editor.is_none(), "{name}");
+                assert!(v.apply_request().is_none(), "{name}");
+            })
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn a_failed_reference_lookup_is_shown_not_hidden(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    open_table(handle, &view, "flaky", cx);
+    view.read_with(cx, |v, _| {
+        let (key, error) = v.references_error.clone().expect("the error is kept");
+        assert_eq!(Some(key), v.selected.clone());
+        assert!(error.contains("permission denied"), "{error}");
+    });
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find("references-error").visible());
+    })
+    .unwrap();
+
+    // A table where it works clears it.
+    open_table(handle, &view, "big", cx);
+    view.read_with(cx, |v, _| assert!(v.references_error.is_none()));
 }
