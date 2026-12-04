@@ -1,0 +1,152 @@
+<div align="center">
+
+# Strata
+
+**A native Postgres client where agents propose and you approve.**
+
+Built in Rust on [GPUI](https://gpui-kit.com). Every write, yours or an agent's, lands as a draft first.
+Nothing touches your database until you've seen the diff and pressed Apply.
+
+[![CI](https://github.com/FrekiManagarm/strata/actions/workflows/ci.yml/badge.svg)](https://github.com/FrekiManagarm/strata/actions/workflows/ci.yml)
+![Rust 2024](https://img.shields.io/badge/rust-2024_edition-orange?logo=rust)
+![Postgres](https://img.shields.io/badge/postgres-native-336791?logo=postgresql&logoColor=white)
+![Status](https://img.shields.io/badge/status-early_preview-yellow)
+
+<img src="docs/screenshots/data.png" alt="Strata data viewer: schema explorer, filter chips, the generated SQL and a row inspector" width="100%">
+
+</div>
+
+## Why Strata
+
+Coding agents are good at SQL. Letting them run it against a real database is a different story.
+Strata sits between them and Postgres:
+
+- **Drafts, not writes.** Edits in the grid, `UPDATE`s typed in the console and changes from agents all go into a change set.
+  You review the diff row by row, then Apply runs it in one transaction.
+- **Prod is read-only.** Every connection has an environment (`local`, `staging`, `prod`). Prod, or any connection
+  with no environment, can't be written to, and agents can never be given write access to it.
+- **Reads stay reads.** Grid queries and filters run inside `READ ONLY` transactions, and a free-form `WHERE`
+  is parsed with the real Postgres parser before it runs, so it can't smuggle in a second statement.
+- **No secrets on disk.** Saved connections live in a TOML file; passwords live in the system keychain
+  (or come from a `password_command`).
+- **Native and fast.** A GPU-rendered UI, a virtualized grid that pages 500 rows at a time with keyset pagination,
+  and no Electron.
+
+## A tour
+
+<table>
+<tr>
+<td width="50%"><img src="docs/screenshots/agents.png" alt="Agent review screen"></td>
+<td width="50%"><img src="docs/screenshots/console.png" alt="SQL console"></td>
+</tr>
+<tr>
+<td><b>Agent review.</b> Each agent session shows its message and the exact rows it wants to delete or change.
+Pick which changes to keep, then apply or reject. Per-connection access: None, Read or Draft.</td>
+<td><b>SQL console.</b> Editor with highlighting, result grid, query plan and history.
+Writes typed here are intercepted and turned into drafts.</td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/vectors.png" alt="Vector explorer"></td>
+<td><img src="docs/screenshots/palette.png" alt="Command palette"></td>
+</tr>
+<tr>
+<td><b>Vector explorer.</b> Run a query against a <code>pgvector</code> column, see its nearest neighbors
+on a 2D projection, and spot retrieval problems such as outdated sources.</td>
+<td><b>Command palette.</b> <kbd>⌘K</kbd> to jump to any table, column or action.</td>
+</tr>
+</table>
+
+## Status
+
+Strata is an early preview. Here's where each part stands:
+
+| Area | State |
+| --- | --- |
+| Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
+| Saved connections, keychain, environments, read-only prod | Works |
+| SQL console with write interception | Works |
+| Agent review and per-connection access | UI done, served by the mock backend |
+| Vector explorer | UI done, served by the mock backend |
+| `strata mcp`, the relay agents connect to | Stub, coming next |
+| MySQL, SQLite | Not planned yet |
+
+Developed and tested on macOS. CI also runs the core crates on Linux.
+
+## Getting started
+
+You need a recent stable Rust toolchain (edition 2024, so 1.85 or newer) and a C compiler (for `pg_query`).
+
+```sh
+git clone https://github.com/FrekiManagarm/strata
+cd strata
+cargo run --release
+```
+
+No database at hand? Run it on fixtures:
+
+```sh
+STRATA_BACKEND=mock cargo run
+```
+
+Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
+Paste a `postgres://` URL into the New connection dialog to fill it in.
+
+### Connecting an agent
+
+Once the MCP relay lands, adding Strata to an agent will look like this:
+
+```sh
+claude mcp add strata -- strata mcp
+```
+
+The relay forwards to the running app over a local socket. The app owns connections, drafts and the review queue,
+so an agent can't go around you. If Strata isn't open, the relay just says so.
+
+## Keyboard
+
+| Keys | Action |
+| --- | --- |
+| <kbd>⌘K</kbd> | Command palette |
+| <kbd>⌘P</kbd> | Jump to table |
+| <kbd>⌘E</kbd> | SQL console |
+| <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
+| <kbd>⌘S</kbd> | Apply pending changes |
+| <kbd>⌘\\</kbd> | Split the data viewer |
+| <kbd>⌘B</kbd> | Widen or narrow the rail |
+| <kbd>Esc</kbd> | Close the overlay, cancel the edit |
+
+## How it's built
+
+One Cargo workspace, one binary. Everything depends inwards:
+
+```text
+strata-app      the GPUI app: window, screens, design tokens, Backend trait
+strata-mcp      `strata mcp`, the stdio ↔ local socket relay
+strata-db       Postgres driver on its own tokio runtime: introspection, READ ONLY reads, Apply
+strata-drafts   SQL analysis with pg_query: statement classification, Apply SQL
+strata-core     plain Rust types and rules: tables, change sets, connections, agents
+```
+
+The full picture, including data flow and how to add a screen, is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Tests
+
+```sh
+scripts/test-all.sh
+```
+
+This starts a throwaway Postgres (local binaries or Docker) unless `STRATA_TEST_DATABASE_URL` is set, then runs:
+
+- unit tests in every crate
+- `insta` snapshots of every generated SQL statement
+- property tests that round-trip identifiers, literals and cursors through the real parser, and check grid filters can't escape
+- live Postgres tests: 33 column types, awkward names, pagination, optimistic concurrency on Apply, read-only enforcement, injection, timeouts
+- backend rules: prod and unknown environments never apply, agents never write to prod, no secrets on disk
+- headless UI tests that drive the real grid: virtualization, scrolling, stale pages, filters, sort, delete and restore, Apply
+
+The live tests create and drop their own `strata_*` schemas. Never point them at a database you care about.
+
+## Contributing
+
+Issues and pull requests are welcome. Commits follow [Conventional Commits](https://www.conventionalcommits.org)
+(`feat:`, `fix:`, `test:`, `chore:`), and CI must be green.
