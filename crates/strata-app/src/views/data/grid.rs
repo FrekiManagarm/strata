@@ -140,7 +140,8 @@ impl DataView {
         let data = self.data.as_ref().expect("row rendered without data");
         let columns = &data.columns;
         let stored = &data.rows[i];
-        let key = data.key_of(stored);
+        let key = data.key_at(i);
+        let editable = data.read_only_reason().is_none();
         let is_selected = self.selected.as_deref() == Some(&key);
         let deleted = self.changes.is_deleted(&key);
         let mut row = stored.clone();
@@ -217,7 +218,9 @@ impl DataView {
                 .border_color(c(ROWLINE))
                 .opacity(0.)
                 .group_hover(group.clone(), |s| s.opacity(1.));
-            if deleted {
+            if !editable {
+                base
+            } else if deleted {
                 base.child(
                     row_icon_btn(SharedString::from(format!("restore-{key}")), IconName::Undo2, false).on_click(
                         cx.listener(move |this, _, _, cx| {

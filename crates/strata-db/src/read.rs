@@ -83,6 +83,7 @@ pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQue
         stats,
         elapsed_ms,
         has_more,
+        read_only: false,
     })
 }
 

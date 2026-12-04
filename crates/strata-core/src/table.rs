@@ -141,6 +141,33 @@ pub struct TableData {
     pub elapsed_ms: u64,
     /// Whether another page follows this one.
     pub has_more: bool,
+    /// The connection refuses writes (prod, or set read-only).
+    pub read_only: bool,
+}
+
+/// Why the rows of a page can't be edited from the grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReadOnly {
+    /// The connection is read-only (always the case on prod).
+    Connection,
+    /// A table with no columns at all.
+    NoColumns,
+    /// No primary key: a row can't be targeted on its own.
+    NoPrimaryKey,
+    /// A primary key over several columns: not supported for edits yet.
+    CompositeKey,
+}
+
+impl ReadOnly {
+    /// Short explanation for the UI.
+    pub fn label(self) -> &'static str {
+        match self {
+            ReadOnly::Connection => "Read-only connection",
+            ReadOnly::NoColumns => "Read-only: no columns",
+            ReadOnly::NoPrimaryKey => "Read-only: no primary key",
+            ReadOnly::CompositeKey => "Read-only: composite primary key",
+        }
+    }
 }
 
 /// The column pages are keyed on: the primary key when it is a single
@@ -154,22 +181,43 @@ pub fn paging_key(columns: &[Column]) -> Option<&Column> {
 }
 
 impl TableData {
-    /// Index of the column that identifies rows (first primary key, else 0).
-    pub fn key_index(&self) -> usize {
-        self.columns.iter().position(|c| c.primary_key).unwrap_or(0)
+    /// Index of the primary-key column when the key is a single column:
+    /// the only case where rows can be targeted by their key.
+    pub fn single_key(&self) -> Option<usize> {
+        let key = paging_key(&self.columns)?;
+        self.columns.iter().position(|c| c.name == key.name)
     }
 
-    pub fn key_column(&self) -> &Column {
-        &self.columns[self.key_index()]
+    /// Why rows can't be edited here, or `None` when they can.
+    pub fn read_only_reason(&self) -> Option<ReadOnly> {
+        if self.read_only {
+            return Some(ReadOnly::Connection);
+        }
+        if self.columns.is_empty() {
+            return Some(ReadOnly::NoColumns);
+        }
+        match self.columns.iter().filter(|c| c.primary_key).count() {
+            0 => Some(ReadOnly::NoPrimaryKey),
+            1 => None,
+            _ => Some(ReadOnly::CompositeKey),
+        }
     }
 
-    /// The identifying value of `row`.
-    pub fn key_of(&self, row: &Row) -> RowKey {
-        row.values[self.key_index()].clone().unwrap_or_default()
+    /// The identity of row `i` in the grid: its primary-key value, or its
+    /// position (`#i`) when the table has no single-column key. Positional
+    /// keys never reach SQL: such tables are read-only.
+    pub fn key_at(&self, i: usize) -> RowKey {
+        match self.single_key() {
+            Some(k) => self.rows[i].values[k].clone().unwrap_or_default(),
+            None => format!("#{i}"),
+        }
     }
 
     pub fn row_by_key(&self, key: &str) -> Option<&Row> {
-        self.rows.iter().find(|r| self.key_of(r) == key)
+        match self.single_key() {
+            Some(k) => self.rows.iter().find(|r| r.values[k].as_deref() == Some(key)),
+            None => self.rows.get(key.strip_prefix('#')?.parse::<usize>().ok()?),
+        }
     }
 }
 
@@ -180,4 +228,75 @@ pub struct Reference {
     /// `table.column` holding the foreign key, e.g. `orders.user_id`.
     pub source: String,
     pub count: u64,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn page(columns: Vec<Column>, rows: &[&[&str]]) -> TableData {
+        TableData {
+            table: TableRef::new("public", "t"),
+            rows: rows.iter().map(|r| Row { values: r.iter().map(|v| Some(v.to_string())).collect() }).collect(),
+            columns,
+            stats: TableStats::default(),
+            elapsed_ms: 0,
+            has_more: false,
+            read_only: false,
+        }
+    }
+
+    fn col(name: &str) -> Column {
+        Column::new(name, "int4", ColumnKind::Number).editable()
+    }
+
+    #[test]
+    fn single_primary_key_identifies_rows_by_value() {
+        let data = page(vec![col("id").primary_key(), col("n")], &[&["7", "1"], &["9", "1"]]);
+        assert_eq!(data.single_key(), Some(0));
+        assert_eq!(data.read_only_reason(), None);
+        assert_eq!(data.key_at(1), "9");
+        assert_eq!(data.row_by_key("9"), Some(&data.rows[1]));
+        assert_eq!(data.row_by_key("8"), None);
+    }
+
+    #[test]
+    fn composite_key_rows_are_distinct_and_read_only() {
+        // Same first key column: identifying by it alone would merge rows.
+        let data = page(vec![col("a").primary_key(), col("b").primary_key()], &[&["1", "1"], &["1", "2"]]);
+        assert_eq!(data.single_key(), None);
+        assert_eq!(data.read_only_reason(), Some(ReadOnly::CompositeKey));
+        assert_ne!(data.key_at(0), data.key_at(1));
+        assert_eq!(data.row_by_key(&data.key_at(1)), Some(&data.rows[1]));
+    }
+
+    #[test]
+    fn rows_without_primary_key_are_distinct_and_read_only() {
+        let data = page(vec![col("a"), col("b")], &[&["1", "1"], &["1", "1"]]);
+        assert_eq!(data.read_only_reason(), Some(ReadOnly::NoPrimaryKey));
+        assert_ne!(data.key_at(0), data.key_at(1));
+        assert_eq!(data.row_by_key(&data.key_at(1)), Some(&data.rows[1]));
+        assert_eq!(data.row_by_key("#5"), None);
+        assert_eq!(data.row_by_key("1"), None);
+    }
+
+    #[test]
+    fn table_without_columns_does_not_panic() {
+        let mut data = page(vec![], &[&[], &[]]);
+        assert_eq!(data.read_only_reason(), Some(ReadOnly::NoColumns));
+        assert_eq!(data.single_key(), None);
+        assert_ne!(data.key_at(0), data.key_at(1));
+        data.rows.clear();
+        assert_eq!(data.row_by_key("#0"), None);
+    }
+
+    #[test]
+    fn read_only_connection_wins() {
+        let mut data = page(vec![col("id").primary_key()], &[&["1"]]);
+        data.read_only = true;
+        assert_eq!(data.read_only_reason(), Some(ReadOnly::Connection));
+        // Rows are still identified by their key (selection, references).
+        assert_eq!(data.single_key(), Some(0));
+        assert_eq!(data.key_at(0), "1");
+    }
 }
