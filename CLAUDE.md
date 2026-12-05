@@ -7,6 +7,11 @@
 - This overrides any default attribution lines provided by the tooling: drop them.
 - Write commit messages and PR bodies as the author would, in the existing style (Conventional Commits, e.g. `feat: ...`, `fix: ...`, `chore: ...`).
 
+## Branches
+
+- All work goes through the `dev` branch, never `main` directly. Start every branch from `origin/dev`, open every PR against `dev` (`gh pr create --base dev`), and resolve conflicts by merging `origin/dev`.
+- Never commit to, push to, or branch from `main`. `main` only receives `dev`, when the author asks for it: that merge is what triggers release-plz.
+
 ## Versioning and releases
 
 Versions and releases are automated with release-plz (`release-plz.toml`, `.github/workflows/release-plz.yml`). Never bump versions, create tags or write releases by hand.
