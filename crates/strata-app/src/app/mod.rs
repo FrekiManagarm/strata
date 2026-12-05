@@ -16,6 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::ui::*;
+use crate::views::CommandTarget;
 use crate::views::agents::{AgentsEvent, AgentsView};
 use crate::views::connection::{ConnectionDialog, ConnectionEvent};
 use crate::views::console::{ConsoleEvent, ConsoleView};
@@ -24,11 +25,10 @@ use crate::views::data::{DataEvent, DataView};
 use crate::views::palette::{CommandPalette, PaletteAction, PaletteEvent};
 use crate::views::vectors::{VectorsEvent, VectorsView};
 use crate::views::welcome::{WelcomeEvent, WelcomeView};
-use crate::views::CommandTarget;
-use strata_core::catalog::{self, CatalogNode};
-use strata_core::table::TableRef;
 use keymap::{Command, command_for};
 use sidebar::{Sidebar, SidebarEvent};
+use strata_core::catalog::{self, CatalogNode};
+use strata_core::table::TableRef;
 use update::UpdateNotice;
 
 /// The main screens.
@@ -294,27 +294,44 @@ impl Workspace {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }
-            WelcomeEvent::Open(name) => {
-                let catalog = self.sidebar.read(cx).catalog();
-                let loaded = catalog::connections(catalog).iter().any(|c| c.name() == name);
-                if !loaded {
-                    // The reload started by `Connected` hasn't landed yet.
-                    self.open_when_loaded = Some(name.clone());
-                    return;
-                }
-                let first = first_table(catalog, Some(name));
-                self.set_welcome(false, cx);
-                let name = name.clone();
-                self.sidebar.update(cx, |s, cx| s.set_scope(name, None, None, cx));
-                if let Some((table, vector)) = first {
-                    self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx);
-                }
-            }
+            WelcomeEvent::Open(name) => self.open_saved(name, window, cx),
             WelcomeEvent::OpenForm => self.open_connection(window, cx),
         }
     }
 
-    fn on_data(&mut self, _: &Entity<DataView>, event: &DataEvent, window: &mut Window, cx: &mut Context<Self>) {
+    /// Scope the explorer to a just-saved connection and open its first table.
+    fn open_saved(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let catalog = self.sidebar.read(cx).catalog();
+        let loaded = catalog::connections(catalog)
+            .iter()
+            .any(|c| c.name() == name);
+        if !loaded {
+            // The reload started after saving hasn't landed yet.
+            self.open_when_loaded = Some(name.to_string());
+            return;
+        }
+        let first = first_table(catalog, Some(name));
+        self.set_welcome(false, cx);
+        let name = name.to_string();
+        self.sidebar
+            .update(cx, |s, cx| s.set_scope(name, None, None, cx));
+        if let Some((table, vector)) = first {
+            self.on_sidebar(
+                &self.sidebar.clone(),
+                &SidebarEvent::OpenTable { table, vector },
+                window,
+                cx,
+            );
+        }
+    }
+
+    fn on_data(
+        &mut self,
+        _: &Entity<DataView>,
+        event: &DataEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             DataEvent::Navigate(route) => self.navigate(*route, cx),
             DataEvent::ConfirmApply => self.open_apply(window, cx),
@@ -370,9 +387,12 @@ impl Workspace {
         };
         self.close_overlay(window, cx);
         match action.clone() {
-            PaletteAction::OpenTable { table, vector } => {
-                self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx)
-            }
+            PaletteAction::OpenTable { table, vector } => self.on_sidebar(
+                &self.sidebar.clone(),
+                &SidebarEvent::OpenTable { table, vector },
+                window,
+                cx,
+            ),
             PaletteAction::Navigate(route) => self.navigate(route, cx),
             PaletteAction::NewConnection => self.open_connection(window, cx),
             PaletteAction::RunQuery(sql) => {
@@ -388,6 +408,10 @@ impl Workspace {
             ConnectionEvent::Saved => {
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
+            }
+            ConnectionEvent::Open(name) => {
+                self.close_overlay(window, cx);
+                self.open_saved(name, window, cx);
             }
             ConnectionEvent::Dismiss => self.close_overlay(window, cx),
         }

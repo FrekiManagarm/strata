@@ -174,6 +174,50 @@ pub fn database_url_from_env(text: &str) -> Option<String> {
     })
 }
 
+/// A PostgreSQL server found running on this machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LocalServer {
+    /// Docker container name, or `localhost` for a bare open port.
+    pub label: String,
+    /// Port on this machine.
+    pub port: u16,
+    pub from_docker: bool,
+}
+
+/// The PostgreSQL containers in the output of
+/// `docker ps --format '{{.Names}}\t{{.Image}}\t{{.Ports}}'`, by their
+/// published host port. Containers that publish no port can't be reached
+/// from Strata and are left out.
+pub fn postgres_containers(docker_ps: &str) -> Vec<LocalServer> {
+    let mut found: Vec<LocalServer> = vec![];
+    for line in docker_ps.lines() {
+        let mut cols = line.split('\t');
+        let (Some(name), Some(image), Some(ports)) = (cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        let image = image.to_lowercase();
+        if !["postgres", "pgvector", "timescale", "postgis"].iter().any(|k| image.contains(k)) {
+            continue;
+        }
+        // `0.0.0.0:5433->5432/tcp, [::]:5433->5432/tcp`
+        let port = ports.split(',').find_map(|p| {
+            let (host, inner) = p.trim().split_once("->")?;
+            inner.starts_with("5432/").then_some(())?;
+            host.rsplit(':').next()?.parse::<u16>().ok()
+        });
+        if let Some(port) = port
+            && !found.iter().any(|f| f.port == port)
+        {
+            found.push(LocalServer {
+                label: name.trim().to_string(),
+                port,
+                from_docker: true,
+            });
+        }
+    }
+    found
+}
+
 /// What a successful connection test reports.
 #[derive(Clone, Debug)]
 pub struct ServerInfo {
@@ -227,6 +271,22 @@ mod tests {
         );
         assert_eq!(database_url_from_env("DATABASE_URL=\nOTHER=1"), None);
         assert_eq!(database_url_from_env("SHADOW_DATABASE_URL=postgres://a@h/db"), None);
+    }
+
+    #[test]
+    fn finds_postgres_containers() {
+        let ps = "app-db-1\tpostgres:16\t0.0.0.0:5432->5432/tcp, [::]:5432->5432/tcp\n\
+                  vec\tpgvector/pgvector:pg17\t0.0.0.0:5433->5432/tcp\n\
+                  cache\tredis:7\t0.0.0.0:6379->6379/tcp\n\
+                  hidden\tpostgres:16\t5432/tcp\n";
+        assert_eq!(
+            postgres_containers(ps),
+            vec![
+                LocalServer { label: "app-db-1".into(), port: 5432, from_docker: true },
+                LocalServer { label: "vec".into(), port: 5433, from_docker: true },
+            ]
+        );
+        assert!(postgres_containers("").is_empty());
     }
 
     #[test]
