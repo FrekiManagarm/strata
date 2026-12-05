@@ -185,6 +185,24 @@ impl Db {
         })
     }
 
+    /// The most frequent values of `column` for a column filter.
+    pub fn column_values(
+        &self,
+        params: &ConnectParams,
+        table: &TableRef,
+        query: &TableQuery,
+        column: &str,
+        search: &str,
+    ) -> Result<Vec<(Option<String>, u64)>> {
+        let session = self.session(params);
+        let (table, query, column, search) = (table.clone(), query.clone(), column.to_string(), search.to_string());
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            read::column_values(&mut client, &table, &query, &column, &search).await
+        })
+    }
+
     /// Rows of other tables pointing at the row `key` of `table`.
     pub fn references(&self, params: &ConnectParams, table: &TableRef, key: &str) -> Result<Vec<Reference>> {
         let session = self.session(params);

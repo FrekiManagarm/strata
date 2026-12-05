@@ -17,8 +17,8 @@ use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, TableQuery};
-use strata_core::table::{Reference, TableData, TableRef};
+use strata_core::query::TableQuery;
+use strata_core::table::{Reference, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub struct PgBackend {
@@ -179,8 +179,9 @@ impl Backend for PgBackend {
         Ok(group_by_project(nodes))
     }
 
-    fn suggested_filters(&self, _table: &TableRef) -> Vec<Filter> {
-        vec![]
+    fn column_values(&self, table: &TableRef, query: &TableQuery, column: &str, search: &str) -> Result<Vec<(Value, u64)>> {
+        let (_, params) = self.connection(&table.connection)?;
+        Ok(self.db.column_values(&params, table, query, column, search)?)
     }
 
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {

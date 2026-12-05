@@ -18,9 +18,9 @@ use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
-use strata_core::query::{Filter, Page, Sort, TableQuery};
+use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
-use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, paging_key};
+use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, Value, paging_key};
 use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
 
 /// Mutable state behind the mock, as a server would hold it.
@@ -70,15 +70,13 @@ fn no_data(table: &TableRef) -> anyhow::Error {
 }
 
 /// How the mock evaluates the filters it suggests (a server would run SQL).
-fn filter_matches(filter: &Filter, row: &Row, cols: &[Column]) -> bool {
-    let get = |name: &str| row.values[cols.iter().position(|c| c.name == name).unwrap()].as_deref();
-    match filter.id.as_str() {
-        "plan_paid" => get("plan") != Some("free"),
-        "seen_null" => get("last_seen_at").is_none(),
-        "country_fr" => get("country") == Some("FR"),
-        "mrr_100" => get("mrr_cents").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0) >= 10000,
-        _ => true,
-    }
+/// Whether `row` passes the header filters of `query` (the free WHERE is
+/// not evaluated by the demo).
+fn row_matches(query: &TableQuery, row: &Row, cols: &[Column]) -> bool {
+    query.columns.iter().all(|f| match cols.iter().position(|c| c.name == f.column) {
+        Some(i) => f.matches(row.values[i].as_deref()),
+        None => true,
+    })
 }
 
 impl Backend for MockBackend {
@@ -90,7 +88,10 @@ impl Backend for MockBackend {
     fn start_view(&self) -> Option<StartView> {
         Some(StartView {
             table: fixtures::users_table(),
-            active_filters: vec!["plan_paid".into()],
+            column_filters: vec![ColumnFilter::values(
+                fixtures::users_columns().iter().find(|c| c.name == "plan").expect("plan column"),
+                vec![Some("pro".into()), Some("team".into())],
+            )],
             sort: Some(Sort {
                 column: "created_at".into(),
                 descending: true,
@@ -99,16 +100,31 @@ impl Backend for MockBackend {
         })
     }
 
-    fn suggested_filters(&self, table: &TableRef) -> Vec<Filter> {
+    fn column_values(&self, table: &TableRef, query: &TableQuery, column: &str, search: &str) -> Result<Vec<(Value, u64)>> {
         if *table != fixtures::users_table() {
-            return vec![];
+            return Err(no_data(table));
         }
-        vec![
-            Filter::new("plan_paid", "plan IN ('pro', 'team')"),
-            Filter::new("seen_null", "last_seen_at IS NULL"),
-            Filter::new("country_fr", "country = 'FR'"),
-            Filter::new("mrr_100", "mrr_cents >= 10000"),
-        ]
+        let columns = fixtures::users_columns();
+        let i = columns.iter().position(|c| c.name == column).ok_or_else(|| anyhow!("no column {column}"))?;
+        let query = query.without_column(column);
+        let search = search.trim().to_lowercase();
+        let mut counts: Vec<(Value, u64)> = vec![];
+        for u in &self.state().users {
+            if !row_matches(&query, &u.row, &columns) {
+                continue;
+            }
+            let v = u.row.values[i].clone();
+            if !search.is_empty() && !v.as_deref().unwrap_or("NULL").to_lowercase().contains(&search) {
+                continue;
+            }
+            match counts.iter_mut().find(|(x, _)| *x == v) {
+                Some((_, n)) => *n += 1,
+                None => counts.push((v, 1)),
+            }
+        }
+        counts.sort_by(|(a, n), (b, m)| a.is_none().cmp(&b.is_none()).then(m.cmp(n)).then(a.cmp(b)));
+        counts.truncate(50);
+        Ok(counts)
     }
 
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
@@ -121,7 +137,7 @@ impl Backend for MockBackend {
             .users
             .iter()
             .map(|u| u.row.clone())
-            .filter(|r| query.filters.iter().all(|f| filter_matches(f, r, &columns)))
+            .filter(|r| row_matches(query, r, &columns))
             .collect();
         if let Some(sort) = &query.sort {
             let i = columns.iter().position(|c| c.name == sort.column).unwrap_or(0);

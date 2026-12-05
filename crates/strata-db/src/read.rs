@@ -87,6 +87,47 @@ pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQue
     })
 }
 
+/// Most values a column filter lists.
+pub const COLUMN_VALUES: usize = 50;
+
+/// The most frequent values of `column` among the rows `query` keeps (its
+/// own header filter left out), with their count. `search` narrows them.
+pub async fn column_values(
+    client: &mut Client,
+    table: &TableRef,
+    query: &TableQuery,
+    column: &str,
+    search: &str,
+) -> Result<Vec<(Option<String>, u64)>> {
+    let columns = table_columns(client, table).await?;
+    let col = columns
+        .iter()
+        .find(|c| c.name == column)
+        .ok_or_else(|| Error::Refused(format!("{} has no column {column}", table.sql())))?;
+    for filter in &query.filters {
+        strata_drafts::check_condition(&filter.sql).map_err(Error::Refused)?;
+    }
+    let sql = match analyze(&query.without_column(column).values_sql(table, col, search, COLUMN_VALUES)) {
+        Ok(Analysis::Read { sql, .. }) => sql,
+        Ok(Analysis::Refused(why)) => return Err(Error::Refused(why)),
+        Ok(Analysis::Write(_)) | Err(_) => {
+            return Err(Error::Refused("The filters don't form a valid read query. Nothing was run.".into()));
+        }
+    };
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let rows = text_rows(&tx, &sql).await?;
+    tx.rollback().await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| {
+            let mut v = r.values.into_iter();
+            let value = v.next().flatten();
+            let count = v.next().flatten().and_then(|n| n.parse().ok()).unwrap_or(0);
+            (value, count)
+        })
+        .collect())
+}
+
 /// How the console labels and aligns a result column.
 fn result_column(c: &tokio_postgres::Column) -> Column {
     let ty = c.type_();
