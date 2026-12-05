@@ -30,6 +30,8 @@ pub enum SidebarEvent {
     Navigate(Route),
     OpenTable { table: TableRef, vector: bool },
     NewConnection,
+    /// Edit the saved connection with this name.
+    EditConnection(String),
     OpenPalette,
     /// The catalog was (re)loaded.
     CatalogChanged,
@@ -646,20 +648,32 @@ impl Sidebar {
                             .text_size(px(11.))
                             .child(conn.environment.tag()),
                     )
-                    .when(conn.read_only(), |d| {
-                        d.child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(11.))
-                                .text_color(c(MUTED))
-                                .child(icon(IconName::Lock, 11., MUTED))
-                                .child("Read-only"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(conn.read_only(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(11.))
+                                        .text_color(c(MUTED))
+                                        .child(icon(IconName::Lock, 11., MUTED))
+                                        .child("Read-only"),
+                                )
+                            })
+                            .child({
+                                let name = conn.name().to_string();
+                                row_icon_btn("edit-connection", IconName::Settings2, false)
+                                    .tooltip(tip("Connection settings"))
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::EditConnection(name.clone()))))
+                            }),
+                    ),
             )
             .when(scope.database.is_some(), |d| {
                 d.child(

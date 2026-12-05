@@ -1,8 +1,10 @@
-//! New connection dialog, in two columns.
+//! Connection dialog, to add a connection or edit a saved one, in two
+//! columns.
 //!
-//! Left: servers found running on this machine, the address typed in place
-//! (a URL pasted into any part is split into its parts), the name, the
-//! environment, then security and network options.
+//! Left: servers found running on this machine (new connections only), the
+//! address typed in place (a URL pasted into any part is split into its
+//! parts), the name, the environment, then the other settings: read-only,
+//! password command, explorer project and statement timeout.
 //! Right: how the connection will look in the rail, what its environment
 //! allows, and a step-by-step connection test.
 
@@ -20,7 +22,7 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
@@ -28,6 +30,13 @@ pub enum ConnectionEvent {
     /// "Open <database>" after saving: show that connection.
     Open(String),
     Dismiss,
+}
+
+/// Whether the dialog creates a connection or edits the one named.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mode {
+    New,
+    Edit(String),
 }
 
 /// Result of the last connection test.
@@ -58,13 +67,16 @@ struct Fields {
     port: Entity<InputState>,
     database: Entity<InputState>,
     name: Entity<InputState>,
-    /// `user@bastion`
-    ssh_target: Entity<InputState>,
-    ssh_key: Entity<InputState>,
+    password_command: Entity<InputState>,
+    /// How long the command's password is reused, in seconds.
+    command_expiry: Entity<InputState>,
+    project: Entity<InputState>,
+    /// Statement timeout, in seconds.
+    timeout: Entity<InputState>,
 }
 
 impl Fields {
-    fn all(&self) -> [&Entity<InputState>; 8] {
+    fn all(&self) -> [&Entity<InputState>; 10] {
         [
             &self.user,
             &self.password,
@@ -72,13 +84,16 @@ impl Fields {
             &self.port,
             &self.database,
             &self.name,
-            &self.ssh_target,
-            &self.ssh_key,
+            &self.password_command,
+            &self.command_expiry,
+            &self.project,
+            &self.timeout,
         ]
     }
 }
 
 pub struct ConnectionDialog {
+    mode: Mode,
     fields: Fields,
     /// Servers found on this machine; `None` while still looking.
     found: Option<Vec<LocalServer>>,
@@ -86,8 +101,9 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
-    ssh: bool,
     advanced: bool,
+    /// Editing: the saved settings are still loading.
+    loading: bool,
     test: TestState,
     /// Save was pressed with no host: outline the address.
     tried: bool,
@@ -95,14 +111,41 @@ pub struct ConnectionDialog {
     note: Option<String>,
     /// Name of the saved connection, once saved.
     saved: Option<String>,
-    save_error: Option<String>,
+    /// Why the settings couldn't be loaded or saved.
+    error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ConnectionEvent> for ConnectionDialog {}
 
 impl ConnectionDialog {
+    /// The dialog for a new connection.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::build(Mode::New, window, cx);
+        this.fields.user.update(cx, |s, cx| s.focus(window, cx));
+        this.discover(cx);
+        this
+    }
+
+    /// The dialog for the saved connection `name`, filled once its settings
+    /// load. Its name can't change; an empty password keeps the stored one.
+    pub fn edit(name: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut this = Self::build(Mode::Edit(name.clone()), window, cx);
+        this.loading = true;
+        this.advanced = true;
+        backend::spawn_in(window, cx, move |b| b.connection_config(&name), |this, result, window, cx| {
+            this.loading = false;
+            match result {
+                Ok(config) => this.fill_config(&config, window, cx),
+                Err(e) => this.error = Some(format!("{e:#}")),
+            }
+            cx.notify();
+        });
+        this
+    }
+
+    fn build(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editing = matches!(mode, Mode::Edit(_));
         let mut subscriptions = vec![];
         let mut field = |placeholder: &str, masked: bool, address: bool, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
@@ -117,7 +160,7 @@ impl ConnectionDialog {
                         }
                         // Any edit invalidates the last test result.
                         this.test = TestState::Idle;
-                        this.save_error = None;
+                        this.error = None;
                         cx.notify();
                     }
                     InputEvent::PressEnter { secondary: true, .. } => this.save(cx),
@@ -128,32 +171,60 @@ impl ConnectionDialog {
         };
         let fields = Fields {
             user: field("user", false, true, cx),
-            password: field("password", true, true, cx),
+            password: field(if editing { "unchanged" } else { "password" }, true, true, cx),
             host: field("host", false, true, cx),
             port: field("5432", false, true, cx),
             database: field("database", false, true, cx),
             name: field("Same as the database", false, false, cx),
-            ssh_target: field("deploy@bastion.example.com", false, false, cx),
-            ssh_key: field("~/.ssh/id_ed25519", false, false, cx),
+            password_command: field("May use %HOSTNAME% %PORT% %USERNAME%", false, false, cx),
+            command_expiry: field("0", false, false, cx),
+            project: field("Optional", false, false, cx),
+            timeout: field("No limit", false, false, cx),
         };
-        fields.user.update(cx, |s, cx| s.focus(window, cx));
-        let mut this = Self {
+        Self {
+            mode,
             fields,
             found: None,
             engine_open: false,
             environment: None,
             read_only: false,
-            ssh: false,
             advanced: false,
+            loading: false,
             test: TestState::Idle,
             tried: false,
             note: None,
             saved: None,
-            save_error: None,
+            error: None,
             _subscriptions: subscriptions,
-        };
-        this.discover(cx);
-        this
+        }
+    }
+
+    /// Put a saved connection's settings in the fields.
+    fn fill_config(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
+        let f = &self.fields;
+        let number = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
+        for (input, value) in [
+            (&f.name, config.name.clone()),
+            (&f.host, config.host.clone()),
+            (&f.port, config.port.clone()),
+            (&f.database, config.database.clone()),
+            (&f.user, config.user.clone()),
+            (&f.password_command, config.password_command.clone()),
+            (&f.command_expiry, number(Some(config.password_ttl_secs).filter(|s| *s > 0))),
+            (&f.project, config.project.clone()),
+            (&f.timeout, number(config.statement_timeout_secs)),
+        ] {
+            input.update(cx, |s, cx| s.set_value(value, window, cx));
+        }
+        self.environment = Some(config.environment);
+        self.read_only = config.read_only;
+        self.test = TestState::Idle;
+        self.note = None;
+        self.error = None;
+    }
+
+    fn editing(&self) -> bool {
+        matches!(self.mode, Mode::Edit(_))
     }
 
     fn value(&self, input: &Entity<InputState>, cx: &App) -> String {
@@ -162,6 +233,9 @@ impl ConnectionDialog {
 
     /// The name shown when none is typed: the database, else the host.
     fn display_name(&self, cx: &App) -> String {
+        if let Mode::Edit(name) = &self.mode {
+            return name.clone();
+        }
         let f = &self.fields;
         let name = self.value(&f.name, cx);
         if !name.is_empty() {
@@ -189,13 +263,19 @@ impl ConnectionDialog {
             .unwrap_or(Environment::Prod)
     }
 
-    /// The settings as currently typed.
-    fn config(&self, cx: &App) -> ConnectionConfig {
+    /// The settings as currently typed, or why they don't make sense.
+    fn config(&self, cx: &App) -> Result<ConnectionConfig, String> {
         let f = &self.fields;
         let environment = self.environment(cx);
-        let target = self.value(&f.ssh_target, cx);
-        let (ssh_user, ssh_host) = target.split_once('@').unwrap_or(("", &target));
-        ConnectionConfig {
+        let seconds = |e: &Entity<InputState>, what: &str| -> Result<Option<u64>, String> {
+            let typed = self.value(e, cx);
+            let typed = typed.trim_end_matches('s').trim();
+            if typed.is_empty() {
+                return Ok(None);
+            }
+            typed.parse::<u64>().map(Some).map_err(|_| format!("{what} must be a number of seconds, got “{typed}”."))
+        };
+        Ok(ConnectionConfig {
             engine: Engine::Postgres,
             name: self.display_name(cx),
             host: self.value(&f.host, cx),
@@ -205,12 +285,17 @@ impl ConnectionDialog {
             password: f.password.read(cx).value().to_string(),
             environment,
             read_only: self.read_only || environment.forces_read_only(),
-            ssh: self.ssh.then(|| SshTunnel {
-                host: ssh_host.to_string(),
-                user: ssh_user.to_string(),
-                key_path: self.value(&f.ssh_key, cx),
-            }),
-        }
+            password_command: self.value(&f.password_command, cx),
+            password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
+            project: self.value(&f.project, cx),
+            statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
+            // SSH tunnels aren't implemented yet: the option is hidden.
+            ssh: None,
+        })
+    }
+
+    fn has_command(&self, cx: &App) -> bool {
+        !self.value(&self.fields.password_command, cx).is_empty()
     }
 
     /// A URL typed or pasted into one part of the address: spread it over
@@ -281,8 +366,14 @@ impl ConnectionDialog {
         if matches!(self.test, TestState::Testing) {
             return;
         }
+        let config = match self.config(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                return cx.notify();
+            }
+        };
         self.test = TestState::Testing;
-        let config = self.config(cx);
         backend::spawn(cx, move |b| b.test_connection(&config), |this, result, cx| {
             this.test = match result {
                 Ok(info) => TestState::Ok(info),
@@ -297,20 +388,33 @@ impl ConnectionDialog {
     }
 
     fn save(&mut self, cx: &mut Context<Self>) {
+        if self.loading {
+            return;
+        }
         if self.value(&self.fields.host, cx).is_empty() {
             self.tried = true;
             cx.notify();
             return;
         }
-        let config = self.config(cx);
+        let config = match self.config(cx) {
+            Ok(c) => c,
+            Err(e) => {
+                self.error = Some(e);
+                return cx.notify();
+            }
+        };
         let name = config.name.clone();
-        backend::spawn(cx, move |b| b.save_connection(&config), move |this, result, cx| {
+        let editing = match &self.mode {
+            Mode::Edit(n) => Some(n.clone()),
+            Mode::New => None,
+        };
+        backend::spawn(cx, move |b| b.save_connection(&config, editing.as_deref()), move |this, result, cx| {
             match result {
                 Ok(()) => {
                     this.saved = Some(name);
                     cx.emit(ConnectionEvent::Saved);
                 }
-                Err(e) => this.save_error = Some(format!("{e:#}")),
+                Err(e) => this.error = Some(format!("{e:#}")),
             }
             cx.notify();
         });
@@ -323,12 +427,11 @@ impl ConnectionDialog {
         }
         self.environment = None;
         self.read_only = false;
-        self.ssh = false;
         self.test = TestState::Idle;
         self.tried = false;
         self.note = None;
         self.saved = None;
-        self.save_error = None;
+        self.error = None;
         self.fields.user.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
@@ -346,6 +449,12 @@ impl ConnectionDialog {
         };
         let db = self.value(&self.fields.database, cx);
         let open = name.to_string();
+        let editing = self.editing();
+        let (title, note) = if editing {
+            (format!("“{name}” updated"), format!("New sessions use these settings. {note}"))
+        } else {
+            (format!("“{name}” is in your rail"), note.to_string())
+        };
         div()
             .flex()
             .flex_col()
@@ -353,13 +462,7 @@ impl ConnectionDialog {
             .px(px(22.))
             .pt(px(26.))
             .pb(px(30.))
-            .child(
-                div()
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(c(STRONG))
-                    .child(format!("“{name}” is in your rail")),
-            )
+            .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(title))
             .child(div().text_color(c(MUTED)).line_height(rems(1.5)).child(note))
             .child(
                 div()
@@ -371,11 +474,15 @@ impl ConnectionDialog {
                             .h(px(32.))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConnectionEvent::Open(open.clone())))),
                     )
-                    .child(
+                    .child(if editing {
+                        btn("conn-done", "Done")
+                            .h(px(32.))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))
+                    } else {
                         btn("conn-another", "Add another")
                             .h(px(32.))
-                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
-                    ),
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
+                    }),
             )
             .into_any_element()
     }
@@ -525,12 +632,12 @@ impl ConnectionDialog {
                         .child(deferred(anchored().child(self.render_engine_menu(cx))).with_priority(1)),
                 )
             });
-        let url = self.config(cx);
+        let (user, host, port) = (self.value(&f.user, cx), self.value(&f.host, cx), self.value(&f.port, cx));
         let copy = format!(
             "postgres://{}{}/{}",
-            if url.user.is_empty() { String::new() } else { format!("{}@", url.user) },
-            if url.port.is_empty() { url.host.clone() } else { format!("{}:{}", url.host, url.port) },
-            url.database
+            if user.is_empty() { String::new() } else { format!("{user}@") },
+            if port.is_empty() { host } else { format!("{host}:{port}") },
+            self.value(&f.database, cx)
         );
 
         div()
@@ -584,7 +691,7 @@ impl ConnectionDialog {
                 let on = env == current;
                 let color = env_color(env);
                 div()
-                    .id(env.tag())
+                    .id(SharedString::from(format!("env-{}", env.tag())))
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -625,6 +732,7 @@ impl ConnectionDialog {
                             )
                             .child(*rule)
                     }))
+                    .test_support()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.environment = Some(env);
                         cx.notify();
@@ -637,10 +745,21 @@ impl ConnectionDialog {
         let forced_ro = self.environment(cx).forces_read_only();
         let read_only = self.read_only || forced_ro;
         let mut summary = vec![if read_only { "Read-only" } else { "Read and write" }];
-        if self.ssh {
-            summary.push("via SSH");
+        if self.has_command(cx) {
+            summary.push("password command");
         }
-        let small = |input: &Entity<InputState>| Input::new(input).h(px(28.)).font_family(mono()).text_size(px(12.));
+        if !self.value(&f.project, cx).is_empty() {
+            summary.push("in a project");
+        }
+        if !self.value(&f.timeout, cx).is_empty() {
+            summary.push("statement timeout");
+        }
+        let small = |input: &Entity<InputState>, id: &'static str| {
+            Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
+        };
+        let seconds = |input: &Entity<InputState>, id: &'static str| {
+            div().w(px(110.)).child(small(input, id).suffix(text("s", 12., SUBTLE)))
+        };
         div()
             .flex()
             .flex_col()
@@ -657,8 +776,9 @@ impl ConnectionDialog {
                     .cursor_pointer()
                     .hover(|s| s.text_color(c(STRONG)))
                     .child(icon(if self.advanced { IconName::ChevronDown } else { IconName::ChevronRight }, 12., MUTED))
-                    .child("Security and network")
+                    .child("Security and behaviour")
                     .child(text(summary.join(" · "), 11.5, DIM).ml(px(6.)))
+                    .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.advanced = !this.advanced;
                         cx.notify();
@@ -690,23 +810,38 @@ impl ConnectionDialog {
                                 )),
                         )
                         .child(
-                            option_row("SSH tunnel")
-                                .child(Switch::new("ssh").checked(self.ssh).on_click(cx.listener(|this, on: &bool, _, cx| {
-                                    this.ssh = *on;
-                                    this.test = TestState::Idle;
-                                    cx.notify();
-                                })))
-                                .when(self.ssh, |d| {
-                                    d.child(div().flex_1().min_w_0().child(small(&f.ssh_target)))
-                                        .child(div().w(px(150.)).child(small(&f.ssh_key)))
-                                })
-                                .when(!self.ssh, |d| d.child(text("Reach the database through a bastion host.", 11.5, DIM))),
+                            option_row("Password command")
+                                .child(div().flex_1().min_w_0().child(small(&f.password_command, "conn-command"))),
+                        )
+                        .when(self.has_command(cx), |d| {
+                            d.child(
+                                option_row("Expires after")
+                                    .child(seconds(&f.command_expiry, "conn-expiry"))
+                                    .child(text("Its password stays in memory this long. 0 runs it at every login.", 11.5, DIM)),
+                            )
+                        })
+                        .child(
+                            option_row("Project")
+                                .child(div().w(px(180.)).child(small(&f.project, "conn-project")))
+                                .child(text("Groups it in the explorer.", 11.5, DIM)),
+                        )
+                        .child(
+                            option_row("Statement timeout")
+                                .child(seconds(&f.timeout, "conn-timeout"))
+                                .child(text("Cancels longer queries on the server.", 11.5, DIM)),
                         ),
                 )
             })
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.editing();
+        let name: AnyElement = if editing {
+            // Renaming isn't supported: the name is shown, not edited.
+            text(self.display_name(cx), 13., MUTED).into_any_element()
+        } else {
+            Input::new(&self.fields.name).id("conn-name").h(px(34.)).text_size(px(13.)).into_any_element()
+        };
         div()
             .flex()
             .flex_col()
@@ -714,7 +849,8 @@ impl ConnectionDialog {
             .px(px(22.))
             .pt(px(14.))
             .pb(px(4.))
-            .child(self.render_found(cx))
+            .when(self.loading, |d| d.opacity(0.5))
+            .when(!editing, |d| d.child(self.render_found(cx)))
             .child(self.render_address(cx))
             .child(
                 div()
@@ -722,11 +858,11 @@ impl ConnectionDialog {
                     .flex_col()
                     .gap(px(8.))
                     .child(text("Name", 12., CELL).font_weight(FontWeight::MEDIUM))
-                    .child(Input::new(&self.fields.name).h(px(34.)).text_size(px(13.))),
+                    .child(name),
             )
             .child(self.render_environments(cx))
             .child(self.render_advanced(cx))
-            .children(self.save_error.clone().map(|e| text(e, 12., RED_SOFT)))
+            .children(self.error.clone().map(|e| div().id("conn-error").test_support().child(text(e, 12., RED_SOFT))))
             .into_any_element()
     }
 
@@ -751,9 +887,9 @@ impl ConnectionDialog {
             .child(btn("conn-cancel", "Cancel").h(px(32.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
             .child(div().ml_auto().child(text(hint, 11.5, DIM)))
             .child(
-                btn_primary("conn-save", "Save connection  ⌘↵")
+                btn_primary("conn-save", if self.editing() { "Save changes  ⌘↵" } else { "Save connection  ⌘↵" })
                     .h(px(32.))
-                    .opacity(if has_host { 1. } else { 0.5 })
+                    .opacity(if has_host && !self.loading { 1. } else { 0.5 })
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
     }
@@ -858,7 +994,7 @@ impl ConnectionDialog {
                     .flex_col()
                     .gap(px(8.))
                     .child(text("On this connection", 11.5, SUBTLE))
-                    .children(self.policy(env).into_iter().map(|(ok, rule)| {
+                    .children(self.policy(env, cx).into_iter().map(|(ok, rule)| {
                         div()
                             .flex()
                             .items_center()
@@ -884,7 +1020,7 @@ impl ConnectionDialog {
     }
 
     /// What the connection will allow, for the preview.
-    fn policy(&self, env: Environment) -> Vec<(bool, String)> {
+    fn policy(&self, env: Environment, cx: &App) -> Vec<(bool, String)> {
         let mut rules: Vec<(bool, String)> = match env {
             Environment::Prod => vec![
                 (false, "Read-only, enforced for prod".into()),
@@ -906,19 +1042,20 @@ impl ConnectionDialog {
                 (true, "Agents can be allowed to propose drafts".into()),
             ],
         };
-        if self.ssh {
-            rules.push((true, "Reached through an SSH tunnel".into()));
+        if self.has_command(cx) {
+            rules.push((true, "Password from a command".into()));
         }
         rules
     }
 
     fn steps(&self, cx: &App) -> [(Step, String); 4] {
-        let config = self.config(cx);
+        let f = &self.fields;
         let or_dash = |s: String| if s.is_empty() { "—".to_string() } else { s };
+        let port = self.value(&f.port, cx);
         let mut metas = [
-            or_dash(config.host),
-            format!(":{}", if config.port.is_empty() { "5432" } else { &config.port }),
-            or_dash(config.user),
+            or_dash(self.value(&f.host, cx)),
+            format!(":{}", if port.is_empty() { "5432" } else { &port }),
+            or_dash(self.value(&f.user, cx)),
             String::new(),
         ];
         let states: [Step; 4] = std::array::from_fn(|i| match &self.test {
@@ -1061,7 +1198,7 @@ impl Render for ConnectionDialog {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(c(STRONG))
-                            .child("New connection"),
+                            .child(if self.editing() { "Edit connection" } else { "New connection" }),
                     )
                     .child(
                         div()
@@ -1116,7 +1253,7 @@ fn option_row(label: &'static str) -> Div {
         .flex()
         .items_center()
         .gap(px(10.))
-        .child(div().w(px(110.)).flex_none().text_color(c(MUTED)).child(label))
+        .child(div().w(px(130.)).flex_none().text_color(c(MUTED)).child(label))
 }
 
 /// What each environment allows, for its card.
@@ -1265,6 +1402,10 @@ fn docker_ps() -> Option<String> {
     }
     None
 }
+
+#[cfg(test)]
+#[path = "connection_tests.rs"]
+mod ui_tests;
 
 #[cfg(test)]
 mod tests {
