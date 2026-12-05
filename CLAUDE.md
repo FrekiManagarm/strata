@@ -10,7 +10,8 @@
 ## Branches
 
 - All work goes through the `dev` branch, never `main` directly. Start every branch from `origin/dev`, open every PR against `dev` (`gh pr create --base dev`), and resolve conflicts by merging `origin/dev`.
-- Never commit to, push to, or branch from `main`. `main` only receives `dev`, when the author asks for it: that merge is what triggers release-plz.
+- Never commit to, push to, or branch from `main`. `main` only receives `dev`, when the author asks for it.
+- Releases go from `dev` to `main`: a PR from `dev` into `main`, merged when the author asks. That push to `main` makes release-plz open (or update) its "chore: release" PR on `main`; merging it publishes the release. Then merge `main` back into `dev`, so `dev` gets the version bump and the `CHANGELOG.md` entry and the two branches don't drift apart.
 
 ## Versioning and releases
 
