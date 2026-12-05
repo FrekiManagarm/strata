@@ -2,11 +2,13 @@
 //! in place (edited cells tinted and underlined, deleted rows struck through).
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use super::DataView;
+use super::lens::Popup;
 use strata_core::table::{Column, ColumnKind};
 use crate::ui::*;
 
@@ -56,35 +58,88 @@ impl DataView {
                     .text_color(c(FAINT))
                     .child("#"),
             )
-            .children(columns.iter().map(|col| {
+            .children(columns.iter().enumerate().map(|(i, col)| {
                 let sorted = self.sort.as_ref().filter(|s| s.column == col.name);
+                let filtered = self.column_filter(&col.name);
+                let open = self.popup == Some(Popup::Filter(i));
                 let clicked = col.clone();
+                // Popovers of the last columns open leftwards, inside the window.
+                let rightmost = i + 3 > columns.len();
                 div()
-                    .id(SharedString::from(format!("th-{}", col.name)))
+                    .relative()
                     .w(px(column_width(col)))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .when(col.is_number(), |d| d.justify_end())
-                    .gap(px(6.))
-                    .px(px(14.))
+                    .gap(px(4.))
+                    .pl(px(14.))
+                    .pr(px(6.))
                     .border_r_1()
                     .border_color(c(DIVIDER))
-                    .when(!col.is_json(), |d| d.cursor_pointer())
-                    .text_color(c(if sorted.is_some() { STRONG } else { CELL }))
-                    .hover(|s| s.text_color(c(STRONG)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .child(col.name.clone())
+                    .bg(if open { c(0x111218) } else { c(PANEL) })
+                    .when(filtered.is_some(), |d| d.border_b_1().border_color(ca(0x5E6AD28C)))
                     .child(
                         div()
-                            .font_weight(FontWeight::NORMAL)
-                            .text_size(px(10.5))
-                            .text_color(c(FAINT))
-                            .child(col.ty.clone()),
+                            .id(SharedString::from(format!("th-{}", col.name)))
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .flex()
+                            .items_center()
+                            .when(col.is_number(), |d| d.justify_end())
+                            .gap(px(6.))
+                            .overflow_hidden()
+                            .when(!col.is_json(), |d| d.cursor_pointer())
+                            .text_color(c(if filtered.is_some() {
+                                ACCENT_SOFT
+                            } else if sorted.is_some() {
+                                STRONG
+                            } else {
+                                CELL
+                            }))
+                            .hover(|s| s.text_color(c(STRONG)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(col.name.clone())
+                            .child(
+                                div()
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_size(px(10.5))
+                                    .text_color(c(FAINT))
+                                    .child(col.ty.clone()),
+                            )
+                            .children(sorted.map(|s| if s.descending { "↓" } else { "↑" }))
+                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(&clicked, cx)))
+                            .test_support(),
                     )
-                    .children(sorted.map(|s| if s.descending { "↓" } else { "↑" }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_sort(&clicked, cx)))
-                    .test_support()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("filter-{}", col.name)))
+                            .size(px(22.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
+                            .cursor_pointer()
+                            .text_color(c(if filtered.is_some() { ACCENT2 } else if open { STRONG } else { DIM }))
+                            .bg(if open { c(CHIP_HOVER) } else { ca(0) })
+                            .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
+                            .tooltip(tip(match filtered {
+                                Some(f) => format!("Filtered: {}", f.sql()),
+                                None => "Filter".into(),
+                            }))
+                            .child(Icon::new(IconName::Funnel).size(px(12.)))
+                            .on_click(cx.listener(move |this, _, window, cx| this.toggle_column_filter(i, window, cx)))
+                            .test_support(),
+                    )
+                    .children(self.render_filter_popover(i, cx).map(|panel| {
+                        let corner = if rightmost { Anchor::TopRight } else { Anchor::TopLeft };
+                        let holder = div().absolute().top(px(40.));
+                        let holder = if rightmost { holder.right(px(6.)) } else { holder.left(px(6.)) };
+                        holder.child(
+                            deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1),
+                        )
+                    }))
             }))
             .child(div().w(px(ACTIONS_W)).flex_none());
 

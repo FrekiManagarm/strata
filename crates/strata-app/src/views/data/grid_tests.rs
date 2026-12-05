@@ -14,7 +14,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, Page, Sort, TableQuery};
+use strata_core::query::{Page, Sort, TableQuery};
 use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
@@ -49,8 +49,8 @@ impl Backend for BigTable {
     fn catalog(&self) -> Result<Vec<CatalogNode>> {
         Ok(vec![])
     }
-    fn suggested_filters(&self, _: &TableRef) -> Vec<Filter> {
-        vec![]
+    fn column_values(&self, _: &TableRef, _: &TableQuery, _: &str, _: &str) -> Result<Vec<(Option<String>, u64)>> {
+        Ok(vec![(Some("row 1".into()), 1)])
     }
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
         self.queries.lock().unwrap().push(query.clone());
@@ -484,7 +484,7 @@ fn starts_empty_until_a_table_is_opened(cx: &mut TestAppContext) {
         assert_eq!(v.tabs.left, vec![TableRef::new("public", "big")]);
         assert_eq!(v.current_table().map(|t| t.name.as_str()), Some("big"));
         assert!(v.parked.is_empty(), "no state kept for the empty screen");
-        assert!(v.sort.is_none() && v.active_filters.is_empty(), "no demo defaults on a real table");
+        assert!(v.sort.is_none() && v.column_filters.is_empty(), "no demo defaults on a real table");
     });
     assert_eq!(loaded(&view, cx), 500);
 }
@@ -493,7 +493,7 @@ fn starts_empty_until_a_table_is_opened(cx: &mut TestAppContext) {
 fn a_backend_can_choose_the_first_table(cx: &mut TestAppContext) {
     let start = StartView {
         table: TableRef::new("public", "big"),
-        active_filters: vec![],
+        column_filters: vec![],
         sort: Some(Sort { column: "name".into(), descending: true }),
         selected: Some("42".into()),
     };
@@ -565,6 +565,13 @@ fn a_failed_reference_lookup_is_shown_not_hidden(cx: &mut TestAppContext) {
         assert_eq!(Some(key), v.selected.clone());
         assert!(error.contains("permission denied"), "{error}");
     });
+    // It lives in the Related tab of the row details.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("itab-related", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("references-error").visible());
@@ -574,4 +581,26 @@ fn a_failed_reference_lookup_is_shown_not_hidden(cx: &mut TestAppContext) {
     // A table where it works clears it.
     open_table(handle, &view, "big", cx);
     view.read_with(cx, |v, _| assert!(v.references_error.is_none()));
+}
+
+#[gpui_kit::test]
+fn ticking_a_value_in_a_column_filter_filters_the_grid(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("filter-name", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(("fv", 0usize), cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.column_filters.len(), 1);
+        assert_eq!(v.column_filters[0].sql(), "name = 'row 1'");
+        assert!(v.popup.is_some(), "the popover stays open to tick more");
+    });
 }

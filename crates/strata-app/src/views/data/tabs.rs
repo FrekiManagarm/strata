@@ -80,6 +80,19 @@ impl Tabs {
         }
     }
 
+    /// Show `table` in the right pane, splitting the view if needed. The
+    /// left pane keeps its table; focus stays there.
+    pub fn show_right(&mut self, table: TableRef) {
+        if table == self.left_active {
+            return;
+        }
+        self.left.retain(|t| *t != table);
+        if !self.right.contains(&table) {
+            self.right.push(table.clone());
+        }
+        self.right_active = Some(table);
+    }
+
     /// Make `table` the active tab of `side`.
     pub fn pick(&mut self, side: Side, table: &TableRef) {
         match side {
