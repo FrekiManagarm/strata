@@ -77,6 +77,7 @@ impl Fields {
 fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, ConnectionDialog::new);
     assert!(!shown(handle, "ssh", cx), "no SSH option until tunnels exist");
+    click(handle, "advanced", cx);
 
     set(handle, &view, |f| &f.host, "db.acme.io", cx);
     set(handle, &view, |f| &f.port, "6543", cx);
@@ -91,7 +92,6 @@ fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
     set(handle, &view, |f| &f.project, "Acme", cx);
     set(handle, &view, |f| &f.timeout, "30 s", cx);
     click(handle, "env-local", cx);
-    click(handle, "access-rw", cx);
     click(handle, "conn-save", cx);
 
     // Named after the database, every setting kept.
@@ -131,7 +131,7 @@ fn editing_loads_the_saved_settings_and_replaces_them(cx: &mut TestAppContext) {
     view.read_with(cx, |v, cx| {
         assert!(!v.loading);
         assert_eq!(v.fields.host.read(cx).value().as_ref(), "staging.db.internal");
-        assert_eq!(v.environment, Environment::Staging);
+        assert_eq!(v.environment, Some(Environment::Staging));
     });
     assert!(!shown(handle, "conn-name", cx), "the name can't be edited");
 
@@ -147,7 +147,7 @@ fn editing_loads_the_saved_settings_and_replaces_them(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn prod_stays_read_only(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("prod-eu".into(), w, cx));
-    click(handle, "access-rw", cx);
+    click(handle, "read-only", cx);
     click(handle, "conn-save", cx);
     let saved = cx.update(|cx| backend::get(cx).connection_config("prod-eu")).unwrap();
     assert!(saved.read_only);
@@ -157,15 +157,19 @@ fn prod_stays_read_only(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn a_pasted_url_fills_the_fields_and_guesses_the_environment(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, ConnectionDialog::new);
-    set(handle, &view, |f| &f.url, "postgres://bob:pw@localhost:5433/shop", cx);
-    click(handle, "fill-in", cx);
+    // What pasting into any part of the address does.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| v.split_url("postgres://bob:pw@localhost:5433/shop", window, cx));
+    })
+    .unwrap();
+    cx.run_until_parked();
     view.read_with(cx, |v, cx| {
         let f = &v.fields;
         assert_eq!(f.host.read(cx).value().as_ref(), "localhost");
         assert_eq!(f.port.read(cx).value().as_ref(), "5433");
         assert_eq!(f.database.read(cx).value().as_ref(), "shop");
         assert_eq!(f.user.read(cx).value().as_ref(), "bob");
-        assert_eq!(v.environment, Environment::Local);
-        assert!(f.url.read(cx).value().is_empty(), "the URL is consumed");
+        assert_eq!(f.password.read(cx).value().as_ref(), "pw");
+        assert_eq!(v.environment(cx), Environment::Local);
     });
 }

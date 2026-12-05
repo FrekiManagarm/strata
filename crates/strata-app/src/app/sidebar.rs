@@ -111,19 +111,23 @@ impl Sidebar {
 
     /// Reload the catalog from the backend.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        backend::spawn(cx, |b| b.catalog(), |this, result, cx| {
-            match result {
-                Ok(catalog) => {
-                    this.catalog = catalog;
-                    if let Some(t) = this.current.clone() {
-                        this.follow_table(&t);
+        backend::spawn(
+            cx,
+            |b| b.catalog(),
+            |this, result, cx| {
+                match result {
+                    Ok(catalog) => {
+                        this.catalog = catalog;
+                        if let Some(t) = this.current.clone() {
+                            this.follow_table(&t);
+                        }
+                        cx.emit(SidebarEvent::CatalogChanged);
                     }
-                    cx.emit(SidebarEvent::CatalogChanged);
+                    Err(e) => eprintln!("strata: could not load the catalog: {e:#}"),
                 }
-                Err(e) => eprintln!("strata: could not load the catalog: {e:#}"),
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
     }
 
     pub fn catalog(&self) -> &[CatalogNode] {
@@ -301,11 +305,15 @@ impl Sidebar {
                 let route = *route;
                 let on = self.route == route && !self.welcome;
                 if self.welcome {
-                    return rail_button(SharedString::from(format!("rail-{label}")), *ic, false)
-                        .opacity(0.35)
-                        .cursor_not_allowed()
-                        .hover(|s| s.bg(ca(0)).text_color(c(SUBTLE)))
-                        .tooltip(tip(format!("{label}: connect a database first")));
+                    return rail_button_base(
+                        SharedString::from(format!("rail-{label}")),
+                        *ic,
+                        false,
+                    )
+                    .opacity(0.35)
+                    .cursor_not_allowed()
+                    .hover(|s| s.bg(ca(0)).text_color(c(SUBTLE)))
+                    .tooltip(tip(format!("{label}: connect a database first")));
                 }
                 rail_button(SharedString::from(format!("rail-{label}")), *ic, on)
                     .tooltip(tip(*label))
@@ -366,7 +374,9 @@ impl Sidebar {
                             .h(px(if on { 22. } else { 0. }))
                             .rounded_r(px(3.))
                             .bg(c(STRONG))
-                            .when(!on, |d| d.group_hover(group.clone(), |s| s.top(px(10.)).h(px(14.)))),
+                            .when(!on, |d| {
+                                d.group_hover(group.clone(), |s| s.top(px(10.)).h(px(14.)))
+                            }),
                     )
                     .child(conn.initials())
                     .child(env_dot(env, 10.).absolute().right(px(-3.)).bottom(px(-3.)))
@@ -439,7 +449,7 @@ impl Sidebar {
                 let route = *route;
                 let on = self.route == route && !self.welcome;
                 if self.welcome {
-                    return rail_row(SharedString::from(format!("rail-w-{label}")), false)
+                    return rail_row_base(SharedString::from(format!("rail-w-{label}")), false)
                         .opacity(0.35)
                         .cursor_not_allowed()
                         .hover(|s| s.bg(ca(0)))
@@ -450,7 +460,15 @@ impl Sidebar {
                 rail_row(SharedString::from(format!("rail-w-{label}")), on)
                     .child(Icon::new(*ic).size(px(14.)))
                     .child(*label)
-                    .when_some(*key, |d, k| d.child(div().ml_auto().text_size(px(10.5)).text_color(c(DIM)).child(k)))
+                    .when_some(*key, |d, k| {
+                        d.child(
+                            div()
+                                .ml_auto()
+                                .text_size(px(10.5))
+                                .text_color(c(DIM))
+                                .child(k),
+                        )
+                    })
                     .when(route == Route::Agents && self.pending_agents > 0, |d| {
                         d.child(
                             div()
@@ -828,7 +846,9 @@ impl Render for Sidebar {
             .h_full()
             .flex()
             .child(self.render_rail(cx))
-            .when(self.route == Route::Data && !self.welcome, |d| d.child(self.render_panel(cx)))
+            .when(self.route == Route::Data && !self.welcome, |d| {
+                d.child(self.render_panel(cx))
+            })
     }
 }
 
@@ -841,6 +861,12 @@ struct Scope<'a> {
 
 /// A 34px icon link of the compact rail.
 fn rail_button(id: impl Into<ElementId>, ic: IconName, on: bool) -> Stateful<Div> {
+    rail_button_base(id, ic, on).when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
+}
+
+/// `rail_button` without a hover style, so callers can set their own
+/// (GPUI panics if `hover` is set twice on one element).
+fn rail_button_base(id: impl Into<ElementId>, ic: IconName, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .relative()
@@ -852,12 +878,16 @@ fn rail_button(id: impl Into<ElementId>, ic: IconName, on: bool) -> Stateful<Div
         .cursor_pointer()
         .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
         .text_color(c(if on { STRONG } else { SUBTLE }))
-        .when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
         .child(Icon::new(ic).size(px(15.)))
 }
 
 /// A 32px labelled row of the wide rail.
 fn rail_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
+    rail_row_base(id, on).when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
+}
+
+/// `rail_row` without a hover style (see `rail_button_base`).
+fn rail_row_base(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
@@ -870,7 +900,6 @@ fn rail_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
         .text_size(px(13.))
         .bg(if on { c(NAV_ACTIVE) } else { ca(0) })
         .text_color(c(if on { STRONG } else { CELL }))
-        .when(!on, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
 }
 
 /// A small section title (`Tables 6`).

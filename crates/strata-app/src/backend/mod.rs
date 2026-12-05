@@ -28,8 +28,8 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::QueryOutcome;
-use strata_core::query::{Filter, Sort, TableQuery};
-use strata_core::table::{Reference, RowKey, TableData, TableRef};
+use strata_core::query::{ColumnFilter, Sort, TableQuery};
+use strata_core::table::{Reference, RowKey, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub use mock::MockBackend;
@@ -71,8 +71,8 @@ pub struct ApplyReport {
 #[derive(Clone, Debug)]
 pub struct StartView {
     pub table: TableRef,
-    /// Ids of the suggested filters to turn on.
-    pub active_filters: Vec<String>,
+    /// Filters set in the column headers.
+    pub column_filters: Vec<ColumnFilter>,
     pub sort: Option<Sort>,
     pub selected: Option<RowKey>,
 }
@@ -98,8 +98,10 @@ pub trait Backend: Send + Sync + 'static {
     fn start_view(&self) -> Option<StartView> {
         None
     }
-    /// Filters worth offering as chips for `table`.
-    fn suggested_filters(&self, table: &TableRef) -> Vec<Filter>;
+    /// The most frequent values of `column` among the rows `query` keeps
+    /// (its own header filter left out), with their count, for the column's
+    /// filter. `search` narrows them to values containing it.
+    fn column_values(&self, table: &TableRef, query: &TableQuery, column: &str, search: &str) -> Result<Vec<(Value, u64)>>;
     /// One page of `table` for `query`.
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData>;
     /// Rows in other tables pointing at the row `key` of `table`.

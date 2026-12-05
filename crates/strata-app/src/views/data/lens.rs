@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -23,6 +24,8 @@ pub enum Popup {
     Crumb(usize),
     /// The "More actions" menu.
     Menu,
+    /// The filter of column `n` (index in the table's columns).
+    Filter(usize),
 }
 
 /// A tab being dragged to the other pane.
@@ -232,7 +235,7 @@ impl DataView {
 
     // ------------------------------------------------------------ popups
 
-    fn toggle_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
+    pub(super) fn toggle_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
         let just_closed = self
             .popup_closed
             .is_some_and(|(p, at)| p == popup && at.elapsed() < Duration::from_millis(250));
@@ -242,7 +245,7 @@ impl DataView {
     }
 
     /// The floating box of `popup`, closed by a click outside it.
-    fn popup_panel(&self, popup: Popup, cx: &mut Context<Self>) -> Div {
+    pub(super) fn popup_panel(&self, popup: Popup, cx: &mut Context<Self>) -> Div {
         div()
             .occlude()
             .p(px(4.))
@@ -639,7 +642,6 @@ impl DataView {
                         let panel = self
                             .popup_panel(popup, cx)
                             .min_w(px(220.))
-                            .max_h(px(360.))
                             .child(
                                 div()
                                     .px(px(8.))
@@ -650,7 +652,10 @@ impl DataView {
                                     .text_color(c(SUBTLE))
                                     .child(crumb.kind),
                             )
-                            .children(crumb.options.into_iter().enumerate().map(|(j, o)| {
+                            // Long lists (a schema with dozens of tables) scroll
+                            // inside the panel instead of spilling over the grid.
+                            .child(div().id(SharedString::from(format!("crumb-{i}-options"))).max_h(px(330.)).overflow_y_scrollbar().children(
+                                crumb.options.into_iter().enumerate().map(|(j, o)| {
                                 let action = o.action.clone();
                                 div()
                                     .id(SharedString::from(format!("crumb-{i}-opt-{j}")))
@@ -670,7 +675,7 @@ impl DataView {
                                     .child(o.label)
                                     .child(div().ml_auto().pl(px(16.)).text_size(px(10.5)).text_color(c(DIM)).child(o.meta))
                                     .on_click(cx.listener(move |this, _, window, cx| this.run_crumb(action.clone(), window, cx)))
-                            }));
+                            })));
                         d.child(floating(panel, Anchor::TopLeft))
                     })
             }))

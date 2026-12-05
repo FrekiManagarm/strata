@@ -1,25 +1,34 @@
-//! Connection dialog, to add a connection or edit a saved one.
+//! Connection dialog, to add a connection or edit a saved one, in two
+//! columns.
 //!
-//! Three cards: Connection (a pasted URL, credentials, the password
-//! command and how long its password is reused), Security (the
-//! environment) and Behaviour (read-only, explorer project, statement
-//! timeout). Labels on the left, inline fields on the right. A connection
-//! test, then save.
+//! Left: servers found running on this machine (new connections only), the
+//! address typed in place (a URL pasted into any part is split into its
+//! parts), the name, the environment, then the other settings: read-only,
+//! password command, explorer project and statement timeout.
+//! Right: how the connection will look in the rail, what its environment
+//! allows, and a step-by-step connection test.
+
+use std::io::Read;
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Disableable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, ServerInfo};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
     Saved,
+    /// "Open <database>" after saving: show that connection.
+    Open(String),
     Dismiss,
 }
 
@@ -30,54 +39,91 @@ pub enum Mode {
     Edit(String),
 }
 
-/// Result of the last "Test".
+/// Result of the last connection test.
 enum TestState {
     Idle,
     Testing,
     Ok(ServerInfo),
-    Failed(String),
+    /// `step` indexes [`STEPS`]: the one the error points at.
+    Failed { step: usize, message: String },
+}
+
+/// The steps of a connection test, as shown in the preview.
+const STEPS: [&str; 4] = ["Resolve host", "Open TCP connection", "Authenticate", "Read server version"];
+
+#[derive(Clone, Copy, PartialEq)]
+enum Step {
+    Pending,
+    Running,
+    Done,
+    Failed,
 }
 
 /// One text field per connection setting.
 struct Fields {
-    url: Entity<InputState>,
-    name: Entity<InputState>,
+    user: Entity<InputState>,
+    password: Entity<InputState>,
     host: Entity<InputState>,
     port: Entity<InputState>,
     database: Entity<InputState>,
-    user: Entity<InputState>,
-    password: Entity<InputState>,
+    name: Entity<InputState>,
     password_command: Entity<InputState>,
+    /// How long the command's password is reused, in seconds.
     command_expiry: Entity<InputState>,
     project: Entity<InputState>,
+    /// Statement timeout, in seconds.
     timeout: Entity<InputState>,
+}
+
+impl Fields {
+    fn all(&self) -> [&Entity<InputState>; 10] {
+        [
+            &self.user,
+            &self.password,
+            &self.host,
+            &self.port,
+            &self.database,
+            &self.name,
+            &self.password_command,
+            &self.command_expiry,
+            &self.project,
+            &self.timeout,
+        ]
+    }
 }
 
 pub struct ConnectionDialog {
     mode: Mode,
     fields: Fields,
-    environment: Environment,
+    /// Servers found on this machine; `None` while still looking.
+    found: Option<Vec<LocalServer>>,
+    engine_open: bool,
+    /// Picked by hand; `None` follows the guess from the host and database.
+    environment: Option<Environment>,
     read_only: bool,
+    advanced: bool,
     /// Editing: the saved settings are still loading.
     loading: bool,
     test: TestState,
+    /// Save was pressed with no host: outline the address.
+    tried: bool,
+    /// What the last paste or pick filled in.
+    note: Option<String>,
     /// Name of the saved connection, once saved.
     saved: Option<String>,
-    /// Why the settings couldn't be loaded, tested or saved.
+    /// Why the settings couldn't be loaded or saved.
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<ConnectionEvent> for ConnectionDialog {}
 
-/// Width of the label column.
-const LABEL_W: f32 = 150.;
-
 impl ConnectionDialog {
     /// The dialog for a new connection.
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let this = Self::build(Mode::New, window, cx);
-        this.fields.url.update(cx, |s, cx| s.focus(window, cx));
+        let mut this = Self::build(Mode::New, window, cx);
+        this.fields.user.update(cx, |s, cx| s.focus(window, cx));
+        this.discover(cx);
         this
     }
 
@@ -86,10 +132,11 @@ impl ConnectionDialog {
     pub fn edit(name: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::build(Mode::Edit(name.clone()), window, cx);
         this.loading = true;
+        this.advanced = true;
         backend::spawn_in(window, cx, move |b| b.connection_config(&name), |this, result, window, cx| {
             this.loading = false;
             match result {
-                Ok(config) => this.fill(&config, window, cx),
+                Ok(config) => this.fill_config(&config, window, cx),
                 Err(e) => this.error = Some(format!("{e:#}")),
             }
             cx.notify();
@@ -98,45 +145,54 @@ impl ConnectionDialog {
     }
 
     fn build(mode: Mode, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let editing = matches!(mode, Mode::Edit(_));
         let mut subscriptions = vec![];
-        let mut field = |placeholder: &str, masked: bool, cx: &mut Context<Self>| {
+        let mut field = |placeholder: &str, masked: bool, address: bool, cx: &mut Context<Self>| {
             let placeholder = placeholder.to_string();
             let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).masked(masked));
-            // Any edit invalidates the last test result.
-            subscriptions.push(cx.subscribe(&input, |this, _, event: &InputEvent, cx| {
-                if let InputEvent::Change = event {
-                    this.test = TestState::Idle;
-                    this.error = None;
+            subscriptions.push(cx.subscribe_in(&input, window, move |this, input, event: &InputEvent, window, cx| {
+                match event {
+                    InputEvent::Change => {
+                        let value = input.read(cx).value().to_string();
+                        this.note = None;
+                        if address && value.contains("://") {
+                            this.split_url(&value, window, cx);
+                        }
+                        // Any edit invalidates the last test result.
+                        this.test = TestState::Idle;
+                        this.error = None;
+                        cx.notify();
+                    }
+                    InputEvent::PressEnter { secondary: true, .. } => this.save(cx),
+                    _ => {}
                 }
-                cx.notify();
             }));
             input
         };
-        let editing = matches!(mode, Mode::Edit(_));
         let fields = Fields {
-            url: field("Paste a connection URL", false, cx),
-            name: field("Named after the database", false, cx),
-            host: field("localhost", false, cx),
-            port: field("5432", false, cx),
-            database: field("postgres", false, cx),
-            user: field("Required", false, cx),
-            password: field(
-                if editing { "Unchanged, kept in the keychain" } else { "Optional, kept in the keychain" },
-                true,
-                cx,
-            ),
-            password_command: field("May use %HOSTNAME% %PORT% %USERNAME%", false, cx),
-            command_expiry: field("0", false, cx),
-            project: field("Optional", false, cx),
-            timeout: field("No limit", false, cx),
+            user: field("user", false, true, cx),
+            password: field(if editing { "unchanged" } else { "password" }, true, true, cx),
+            host: field("host", false, true, cx),
+            port: field("5432", false, true, cx),
+            database: field("database", false, true, cx),
+            name: field("Same as the database", false, false, cx),
+            password_command: field("May use %HOSTNAME% %PORT% %USERNAME%", false, false, cx),
+            command_expiry: field("0", false, false, cx),
+            project: field("Optional", false, false, cx),
+            timeout: field("No limit", false, false, cx),
         };
         Self {
             mode,
             fields,
-            environment: Environment::Staging,
-            read_only: true,
+            found: None,
+            engine_open: false,
+            environment: None,
+            read_only: false,
+            advanced: false,
             loading: false,
             test: TestState::Idle,
+            tried: false,
+            note: None,
             saved: None,
             error: None,
             _subscriptions: subscriptions,
@@ -144,7 +200,7 @@ impl ConnectionDialog {
     }
 
     /// Put a saved connection's settings in the fields.
-    fn fill(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
+    fn fill_config(&mut self, config: &ConnectionConfig, window: &mut Window, cx: &mut Context<Self>) {
         let f = &self.fields;
         let number = |n: Option<u64>| n.map(|n| n.to_string()).unwrap_or_default();
         for (input, value) in [
@@ -160,81 +216,156 @@ impl ConnectionDialog {
         ] {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
-        self.environment = config.environment;
+        self.environment = Some(config.environment);
         self.read_only = config.read_only;
         self.test = TestState::Idle;
+        self.note = None;
         self.error = None;
     }
 
-    /// The settings as typed, or why they don't make sense.
+    fn editing(&self) -> bool {
+        matches!(self.mode, Mode::Edit(_))
+    }
+
+    fn value(&self, input: &Entity<InputState>, cx: &App) -> String {
+        input.read(cx).value().trim().to_string()
+    }
+
+    /// The name shown when none is typed: the database, else the host.
+    fn display_name(&self, cx: &App) -> String {
+        if let Mode::Edit(name) = &self.mode {
+            return name.clone();
+        }
+        let f = &self.fields;
+        let name = self.value(&f.name, cx);
+        if !name.is_empty() {
+            return name;
+        }
+        let db = self.value(&f.database, cx);
+        if !db.is_empty() {
+            return db;
+        }
+        let host = self.value(&f.host, cx);
+        match host.split('.').next() {
+            Some(h) if !h.is_empty() => h.to_string(),
+            _ => "New connection".into(),
+        }
+    }
+
+    fn guessed_environment(&self, cx: &App) -> Option<Environment> {
+        connection::guess_environment(&self.value(&self.fields.host, cx), &self.value(&self.fields.database, cx))
+    }
+
+    /// The picked environment, else the guessed one, else prod.
+    fn environment(&self, cx: &App) -> Environment {
+        self.environment
+            .or_else(|| self.guessed_environment(cx))
+            .unwrap_or(Environment::Prod)
+    }
+
+    /// The settings as currently typed, or why they don't make sense.
     fn config(&self, cx: &App) -> Result<ConnectionConfig, String> {
         let f = &self.fields;
-        let v = |e: &Entity<InputState>| e.read(cx).value().trim().to_string();
+        let environment = self.environment(cx);
         let seconds = |e: &Entity<InputState>, what: &str| -> Result<Option<u64>, String> {
-            let typed = v(e);
+            let typed = self.value(e, cx);
             let typed = typed.trim_end_matches('s').trim();
             if typed.is_empty() {
                 return Ok(None);
             }
             typed.parse::<u64>().map(Some).map_err(|_| format!("{what} must be a number of seconds, got “{typed}”."))
         };
-        let database = v(&f.database);
-        let name = match &self.mode {
-            Mode::Edit(name) => name.clone(),
-            Mode::New => Some(v(&f.name)).filter(|n| !n.is_empty()).unwrap_or_else(|| database.clone()),
-        };
         Ok(ConnectionConfig {
             engine: Engine::Postgres,
-            name,
-            host: v(&f.host),
-            port: v(&f.port),
-            database,
-            user: v(&f.user),
+            name: self.display_name(cx),
+            host: self.value(&f.host, cx),
+            port: self.value(&f.port, cx),
+            database: self.value(&f.database, cx),
+            user: self.value(&f.user, cx),
             password: f.password.read(cx).value().to_string(),
-            environment: self.environment,
-            read_only: self.read_only || self.environment.forces_read_only(),
-            password_command: v(&f.password_command),
+            environment,
+            read_only: self.read_only || environment.forces_read_only(),
+            password_command: self.value(&f.password_command, cx),
             password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
-            project: v(&f.project),
+            project: self.value(&f.project, cx),
             statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
+            // SSH tunnels aren't implemented yet: the option is hidden.
             ssh: None,
         })
     }
 
     fn has_command(&self, cx: &App) -> bool {
-        !self.fields.password_command.read(cx).value().trim().is_empty()
+        !self.value(&self.fields.password_command, cx).is_empty()
     }
 
-    /// Fill the fields from the pasted URL, guessing the environment.
-    fn fill_from_url(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(p) = connection::parse_url(&self.fields.url.read(cx).value()) else {
-            self.error = Some("This is not a PostgreSQL URL: postgres://user:password@host:5432/database.".into());
-            return cx.notify();
+    /// A URL typed or pasted into one part of the address: spread it over
+    /// all the parts.
+    fn split_url(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = connection::parse_url(url) else {
+            self.note = Some(if url.trim_start().starts_with("postgres") {
+                "This URL is incomplete: it needs at least a user, a host and a database.".into()
+            } else {
+                "Only PostgreSQL URLs work for now.".into()
+            });
+            return;
         };
-        if let Some(env) = connection::guess_environment(&p.host, &p.database) {
-            self.environment = env;
-        }
+        let note = if p.password.is_empty() {
+            "URL split into its parts."
+        } else {
+            "URL split into its parts. The password goes to the keychain when you save."
+        };
+        self.fill(&p.user, &p.password, &p.host, &p.port, &p.database, window, cx);
+        self.note = Some(note.into());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fill(&mut self, user: &str, password: &str, host: &str, port: &str, db: &str, window: &mut Window, cx: &mut Context<Self>) {
         let f = &self.fields;
-        let mut values = vec![
-            (&f.user, p.user),
-            (&f.password, p.password),
-            (&f.host, p.host),
-            (&f.port, p.port),
-            (&f.database, p.database),
-        ];
-        if self.mode == Mode::New {
-            values.push((&f.name, String::new()));
-        }
-        for (input, value) in values {
+        for (input, value) in [
+            (&f.user, user),
+            (&f.password, password),
+            (&f.host, host),
+            (&f.port, port),
+            (&f.database, db),
+        ] {
+            let value = value.to_string();
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
-        f.url.update(cx, |s, cx| s.set_value("", window, cx));
+        self.environment = None;
         self.test = TestState::Idle;
-        self.error = None;
+        self.tried = false;
         cx.notify();
     }
 
+    fn pick_found(&mut self, server: LocalServer, window: &mut Window, cx: &mut Context<Self>) {
+        self.fill("postgres", "", "localhost", &server.port.to_string(), "postgres", window, cx);
+        let name = if server.from_docker { server.label.clone() } else { String::new() };
+        self.fields.name.update(cx, |s, cx| s.set_value(name, window, cx));
+        self.note = Some(if server.from_docker {
+            format!("Filled from the running container {}. Add its password if it has one.", server.label)
+        } else {
+            format!("Filled from the server on localhost:{}. Add its password if it has one.", server.port)
+        });
+    }
+
+    /// Look for PostgreSQL servers on this machine, off the UI thread.
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async { discover_local() });
+        cx.spawn(async move |this, cx| {
+            let found = task.await;
+            this.update(cx, |this, cx| {
+                this.found = Some(found);
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     fn test_connection(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.test, TestState::Testing) {
+            return;
+        }
         let config = match self.config(cx) {
             Ok(c) => c,
             Err(e) => {
@@ -246,7 +377,10 @@ impl ConnectionDialog {
         backend::spawn(cx, move |b| b.test_connection(&config), |this, result, cx| {
             this.test = match result {
                 Ok(info) => TestState::Ok(info),
-                Err(e) => TestState::Failed(format!("{e:#}")),
+                Err(e) => {
+                    let message = format!("{e:#}");
+                    TestState::Failed { step: failed_step(&message), message }
+                }
             };
             cx.notify();
         });
@@ -255,6 +389,11 @@ impl ConnectionDialog {
 
     fn save(&mut self, cx: &mut Context<Self>) {
         if self.loading {
+            return;
+        }
+        if self.value(&self.fields.host, cx).is_empty() {
+            self.tried = true;
+            cx.notify();
             return;
         }
         let config = match self.config(cx) {
@@ -281,353 +420,1010 @@ impl ConnectionDialog {
         });
     }
 
+    /// Back to an empty form, for another connection.
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for input in self.fields.all() {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.environment = None;
+        self.read_only = false;
+        self.test = TestState::Idle;
+        self.tried = false;
+        self.note = None;
+        self.saved = None;
+        self.error = None;
+        self.fields.user.update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+    }
+
     // ------------------------------------------------------------ rendering
 
     fn render_saved(&self, name: &str, cx: &mut Context<Self>) -> AnyElement {
-        let note = if self.environment.forces_read_only() {
-            "It is read-only and closed to agent writes."
+        let env = self.environment(cx);
+        let note = if env.forces_read_only() {
+            "It opens read-only. Agents connected through MCP can read it but never write to it."
         } else if self.read_only {
-            "It is read-only."
+            "It opens read-only. Agents connected through MCP can read it."
         } else {
-            "Changes will always go through a draft."
+            "Agents connected through MCP can read it. You can let them propose drafts from Agent review."
         };
-        let (title, body) = match self.mode {
-            Mode::New => (format!("Connection “{name}” saved"), format!("It now shows up in the explorer. {note}")),
-            Mode::Edit(_) => (format!("Connection “{name}” updated"), format!("New sessions use these settings. {note}")),
+        let db = self.value(&self.fields.database, cx);
+        let open = name.to_string();
+        let editing = self.editing();
+        let (title, note) = if editing {
+            (format!("“{name}” updated"), format!("New sessions use these settings. {note}"))
+        } else {
+            (format!("“{name}” is in your rail"), note.to_string())
         };
         div()
             .flex()
             .flex_col()
             .gap(px(12.))
-            .px(px(24.))
-            .pt(px(8.))
-            .pb(px(24.))
-            .child(div().text_color(c(GREEN_SOFT)).font_weight(FontWeight::MEDIUM).child(title))
-            .child(text(body, 13., MUTED))
+            .px(px(22.))
+            .pt(px(26.))
+            .pb(px(30.))
+            .child(div().text_size(px(15.)).font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(title))
+            .child(div().text_color(c(MUTED)).line_height(rems(1.5)).child(note))
             .child(
-                div().flex().gap(px(6.)).child(
-                    btn_primary("conn-done", "Done").on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))),
-                ),
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .mt(px(4.))
+                    .child(
+                        btn_primary("conn-open", format!("Open {}", if db.is_empty() { "it" } else { &db }))
+                            .h(px(32.))
+                            .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConnectionEvent::Open(open.clone())))),
+                    )
+                    .child(if editing {
+                        btn("conn-done", "Done")
+                            .h(px(32.))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))
+                    } else {
+                        btn("conn-another", "Add another")
+                            .h(px(32.))
+                            .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
+                    }),
             )
             .into_any_element()
     }
 
-    fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
-        let f = &self.fields;
-        let editing = matches!(self.mode, Mode::Edit(_));
-        let auth_failed = matches!(self.test, TestState::Failed(_));
-        let prod = self.environment.forces_read_only();
-        let has_url = !f.url.read(cx).value().trim().is_empty();
-
-        // ---- Connection
-        let url_row = div()
+    fn render_found(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let host = self.value(&self.fields.host, cx);
+        let port = self.value(&self.fields.port, cx);
+        let chips: AnyElement = match &self.found {
+            None => text("Looking…", 12., DIM).into_any_element(),
+            Some(found) if found.is_empty() => text("No PostgreSQL server running here.", 12., DIM).into_any_element(),
+            Some(found) => div()
+                .flex()
+                .flex_wrap()
+                .gap(px(6.))
+                .children(found.iter().enumerate().map(|(i, server)| {
+                    let on = host == "localhost" && port == server.port.to_string();
+                    let color = engine_color(Engine::Postgres);
+                    let picked = server.clone();
+                    div()
+                        .id(("found", i))
+                        .h(px(32.))
+                        .pl(px(6.))
+                        .pr(px(10.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(if on { ca(color << 8 | 0x99) } else { c(LINE) })
+                        .bg(if on { ca(color << 8 | 0x12) } else { c(PANEL) })
+                        .cursor_pointer()
+                        .when(!on, |d| d.hover(|s| s.border_color(c(CONTROL))))
+                        .child(engine_tile(Engine::Postgres, 22., 0x29))
+                        .child(text(server.label.clone(), 12.5, STRONG))
+                        .child(mono_text(
+                            format!("{} · :{}", if server.from_docker { "Docker" } else { "Port" }, server.port),
+                            11.,
+                            DIM,
+                        ))
+                        .on_click(cx.listener(move |this, _, window, cx| this.pick_found(picked.clone(), window, cx)))
+                }))
+                .into_any_element(),
+        };
+        div()
             .flex()
-            .items_center()
+            .flex_col()
             .gap(px(8.))
-            .h(px(40.))
-            .child(icon(IconName::Link, 14., SUBTLE))
-            .child(div().flex_1().min_w_0().child(inline(&f.url).id("conn-url").font_family(mono())))
-            .when(has_url, |d| {
+            .child(section_label(
+                "Found on this machine",
+                "Running Docker containers and open local ports. Strata never reads .env or other secret files.",
+            ))
+            .child(chips)
+    }
+
+    fn render_engine_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(300.))
+            .p(px(4.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(c(0x23252B))
+            .bg(c(MODAL))
+            .shadow_lg()
+            .font_family(sans())
+            .text_size(px(12.5))
+            .children(Engine::ALL.into_iter().map(|engine| {
+                let on = engine == Engine::Postgres;
+                let available = engine.available();
+                div()
+                    .id(SharedString::from(format!("engine-{}", engine.label())))
+                    .h(px(40.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .rounded(px(6.))
+                    .bg(if on { c(HOVER) } else { ca(0) })
+                    .when(!available, |d| d.opacity(0.5))
+                    .when(available, |d| {
+                        d.cursor_pointer()
+                            .hover(|s| s.bg(c(HOVER)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.engine_open = false;
+                                cx.notify();
+                            }))
+                    })
+                    .child(engine_tile(engine, 24., 0x33))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.))
+                            .child(text(engine.label(), 12.5, STRONG))
+                            .child(text(
+                                if available { "Full support" } else { "Coming soon" },
+                                11.,
+                                if available { GREEN } else { DIM },
+                            )),
+                    )
+                    .child(div().ml_auto().child(mono_text(engine_scheme(engine), 11., DIM)))
+            }))
+    }
+
+    fn render_address(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &self.fields;
+        let missing_host = self.tried && self.value(&f.host, cx).is_empty();
+        let segment = |input: &Entity<InputState>| {
+            Input::new(input)
+                .appearance(false)
+                .h(px(28.))
+                .font_family(mono())
+                .text_size(px(13.5))
+        };
+        let sep = |s: &'static str| div().text_color(c(FAINT)).child(s);
+        let color = engine_color(Engine::Postgres);
+        let engine_button = div()
+            .relative()
+            .child(
+                div()
+                    .id("engine")
+                    .h(px(28.))
+                    .pl(px(5.))
+                    .pr(px(6.))
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .rounded(px(6.))
+                    .bg(if self.engine_open { c(HOVER) } else { ca(0) })
+                    .text_color(c(color))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(HOVER)))
+                    .tooltip(tip("Database engine"))
+                    .child(engine_tile(Engine::Postgres, 18., 0x2E))
+                    .child("postgres://")
+                    .child(icon(IconName::ChevronDown, 10., DIM))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.engine_open = !this.engine_open;
+                        cx.notify();
+                    })),
+            )
+            .when(self.engine_open, |d| {
                 d.child(
-                    btn_primary("fill-in", "Fill in")
-                        .h(px(26.))
-                        .on_click(cx.listener(|this, _, window, cx| this.fill_from_url(window, cx))),
+                    div()
+                        .absolute()
+                        .top(px(34.))
+                        .left_0()
+                        .child(deferred(anchored().child(self.render_engine_menu(cx))).with_priority(1)),
                 )
             });
-        let host_row = row(
-            "Host",
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(div().flex_1().min_w_0().child(inline(&f.host).id("conn-host")))
-                .child(div().w(px(1.)).h(px(16.)).bg(c(LINE)))
-                .child(text(":", 13., SUBTLE))
-                .child(div().w(px(52.)).child(inline(&f.port).id("conn-port").font_family(mono()))),
+        let (user, host, port) = (self.value(&f.user, cx), self.value(&f.host, cx), self.value(&f.port, cx));
+        let copy = format!(
+            "postgres://{}{}/{}",
+            if user.is_empty() { String::new() } else { format!("{user}@") },
+            if port.is_empty() { host } else { format!("{host}:{port}") },
+            self.value(&f.database, cx)
         );
-        let mut connection_rows: Vec<AnyElement> = vec![
-            url_row.into_any_element(),
-            row(
-                "Name",
-                if editing {
-                    // Renaming isn't supported: the name is shown, not edited.
-                    text(f.name.read(cx).value().to_string(), 13., MUTED).into_any_element()
-                } else {
-                    inline(&f.name).id("conn-name").into_any_element()
-                },
-            ),
-            host_row,
-            row("Database", inline(&f.database).id("conn-database")),
-            row("User", inline(&f.user).id("conn-user")),
-            row(
-                "Password",
-                inline(&f.password)
-                    .id("conn-password")
-                    .mask_toggle()
-                    .when(auth_failed, |i| i.text_color(c(RED_SOFT))),
-            ),
-            row("Password command", inline(&f.password_command).id("conn-command").font_family(mono())),
-        ];
-        if self.has_command(cx) {
-            connection_rows.push(setting(
-                "Expires after",
-                "Its password stays in memory this long. 0 runs it at every login.",
-                boxed(&f.command_expiry, "conn-expiry", 120., Some("s")),
-            ));
-        }
-
-        // ---- Security
-        let env_switch = seg_group().children(Environment::ALL.into_iter().map(|env| {
-            let on = self.environment == env;
-            // `seg`, with the environment's dot before the label.
-            div()
-                .id(SharedString::from(format!("env-{}", env.tag())))
-                .h(px(22.))
-                .px(px(10.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .bg(if on { c(SEG_ON) } else { ca(0) })
-                .text_color(c(if on { STRONG } else { MUTED }))
-                .when(!on, |d| d.hover(|s| s.text_color(c(STRONG))))
-                .child(div().size(px(7.)).rounded_full().bg(c(env_color(env))))
-                .child(env.label())
-                .test_support()
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.environment = env;
-                    this.test = TestState::Idle;
-                    cx.notify();
-                }))
-        }));
-        let env_note = match self.environment {
-            Environment::Local => "Your machine. Changes go through a draft.",
-            Environment::Staging => "Shared with the team. Changes go through a draft.",
-            Environment::Prod => "Always read-only, and never writable by agents.",
-        };
-
-        // ---- Behaviour
-        let read_only = self.read_only || prod;
-        let access = seg_group().opacity(if prod { 0.6 } else { 1. }).children([(true, "Read-only"), (false, "Read-write")].map(
-            |(ro, label)| {
-                seg(if ro { "access-ro" } else { "access-rw" }, label, read_only == ro).test_support().on_click(cx.listener(
-                    move |this, _, _, cx| {
-                        if !this.environment.forces_read_only() {
-                            this.read_only = ro;
-                            cx.notify();
-                        }
-                    },
-                ))
-            },
-        ));
-        let access_note = if prod {
-            "Enforced on prod."
-        } else if read_only {
-            "No changes possible from Strata."
-        } else {
-            "Changes go through a draft, then Apply."
-        };
 
         div()
             .flex()
             .flex_col()
             .gap(px(8.))
-            .px(px(24.))
-            .pb(px(16.))
+            .child(section_label("Address", "Fill it in place, or paste a full URL into any part."))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .min_h(px(46.))
+                    .px(px(10.))
+                    .py(px(6.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if missing_host { ca(0xEB575799) } else { c(0x23252B) })
+                    .bg(c(BG))
+                    .font_family(mono())
+                    .text_size(px(13.5))
+                    .child(engine_button)
+                    .child(div().w(px(64.)).child(segment(&f.user)))
+                    .child(sep(":"))
+                    .child(div().w(px(80.)).child(segment(&f.password)))
+                    .child(sep("@"))
+                    .child(div().flex_1().min_w(px(70.)).child(segment(&f.host)))
+                    .child(sep(":"))
+                    .child(div().w(px(52.)).child(segment(&f.port)))
+                    .child(sep("/"))
+                    .child(div().w(px(92.)).child(segment(&f.database)))
+                    .child(
+                        icon_btn("copy-url", IconName::Copy)
+                            .size(px(26.))
+                            .tooltip(tip("Copy the URL (without the password)"))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+                    ),
+            )
+            .children(self.note.clone().map(|n| text(n, 12., ACCENT2)))
+    }
+
+    fn render_environments(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.environment(cx);
+        let guessed = self.environment.is_none() && self.guessed_environment(cx).is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(text("Environment", 12., CELL).font_weight(FontWeight::MEDIUM))
+            .child(div().flex().gap(px(8.)).children(Environment::ALL.into_iter().map(|env| {
+                let on = env == current;
+                let color = env_color(env);
+                div()
+                    .id(SharedString::from(format!("env-{}", env.tag())))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .p(px(12.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(if on { ca(color << 8 | 0x99) } else { c(LINE) })
+                    .bg(if on { ca(color << 8 | 0x12) } else { ca(0) })
+                    .cursor_pointer()
+                    .when(!on, |d| d.hover(|s| s.border_color(c(CONTROL))))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(c(STRONG))
+                            .child(div().size(px(8.)).rounded_full().bg(c(color)))
+                            .child(env.label())
+                            .when(on && guessed, |d| {
+                                d.child(div().ml_auto().child(text("guessed", 10.5, SUBTLE).font_weight(FontWeight::NORMAL)))
+                            }),
+                    )
+                    .children(env_rules(env).iter().map(|(ok, rule)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .text_size(px(11.5))
+                            .text_color(c(if on { TEXT } else { SUBTLE }))
+                            .child(
+                                div()
+                                    .w(px(12.))
+                                    .text_color(c(if *ok { GREEN } else { 0xEB8A8A }))
+                                    .child(if *ok { "✓" } else { "✕" }),
+                            )
+                            .child(*rule)
+                    }))
+                    .test_support()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.environment = Some(env);
+                        cx.notify();
+                    }))
+            })))
+    }
+
+    fn render_advanced(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let f = &self.fields;
+        let forced_ro = self.environment(cx).forces_read_only();
+        let read_only = self.read_only || forced_ro;
+        let mut summary = vec![if read_only { "Read-only" } else { "Read and write" }];
+        if self.has_command(cx) {
+            summary.push("password command");
+        }
+        if !self.value(&f.project, cx).is_empty() {
+            summary.push("in a project");
+        }
+        if !self.value(&f.timeout, cx).is_empty() {
+            summary.push("statement timeout");
+        }
+        let small = |input: &Entity<InputState>, id: &'static str| {
+            Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
+        };
+        let seconds = |input: &Entity<InputState>, id: &'static str| {
+            div().w(px(110.)).child(small(input, id).suffix(text("s", 12., SUBTLE)))
+        };
+        div()
+            .flex()
+            .flex_col()
+            .border_t_1()
+            .border_color(c(DIVIDER))
+            .child(
+                div()
+                    .id("advanced")
+                    .h(px(40.))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_color(c(CELL))
+                    .cursor_pointer()
+                    .hover(|s| s.text_color(c(STRONG)))
+                    .child(icon(if self.advanced { IconName::ChevronDown } else { IconName::ChevronRight }, 12., MUTED))
+                    .child("Security and behaviour")
+                    .child(text(summary.join(" · "), 11.5, DIM).ml(px(6.)))
+                    .test_support()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.advanced = !this.advanced;
+                        cx.notify();
+                    })),
+            )
+            .when(self.advanced, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(12.))
+                        .pl(px(20.))
+                        .pb(px(8.))
+                        .child(
+                            option_row("Read-only")
+                                .opacity(if forced_ro { 0.6 } else { 1. })
+                                .child(Switch::new("read-only").checked(read_only).on_click(cx.listener(
+                                    move |this, on: &bool, _, cx| {
+                                        if !forced_ro {
+                                            this.read_only = *on;
+                                            cx.notify();
+                                        }
+                                    },
+                                )))
+                                .child(text(
+                                    if forced_ro { "Enforced for a prod database." } else { "No changes possible from Strata." },
+                                    11.5,
+                                    DIM,
+                                )),
+                        )
+                        .child(
+                            option_row("Password command")
+                                .child(div().flex_1().min_w_0().child(small(&f.password_command, "conn-command"))),
+                        )
+                        .when(self.has_command(cx), |d| {
+                            d.child(
+                                option_row("Expires after")
+                                    .child(seconds(&f.command_expiry, "conn-expiry"))
+                                    .child(text("Its password stays in memory this long. 0 runs it at every login.", 11.5, DIM)),
+                            )
+                        })
+                        .child(
+                            option_row("Project")
+                                .child(div().w(px(180.)).child(small(&f.project, "conn-project")))
+                                .child(text("Groups it in the explorer.", 11.5, DIM)),
+                        )
+                        .child(
+                            option_row("Statement timeout")
+                                .child(seconds(&f.timeout, "conn-timeout"))
+                                .child(text("Cancels longer queries on the server.", 11.5, DIM)),
+                        ),
+                )
+            })
+    }
+
+    fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
+        let editing = self.editing();
+        let name: AnyElement = if editing {
+            // Renaming isn't supported: the name is shown, not edited.
+            text(self.display_name(cx), 13., MUTED).into_any_element()
+        } else {
+            Input::new(&self.fields.name).id("conn-name").h(px(34.)).text_size(px(13.)).into_any_element()
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(22.))
+            .px(px(22.))
+            .pt(px(14.))
+            .pb(px(4.))
             .when(self.loading, |d| d.opacity(0.5))
-            .child(section("Connection", connection_rows))
-            .child(section("Security", vec![setting("Environment", env_note, env_switch)]))
-            .child(section(
-                "Behaviour",
-                vec![
-                    setting("Access", access_note, access),
-                    row_right("Project", boxed(&f.project, "conn-project", 180., None)),
-                    row_right("Statement timeout", boxed(&f.timeout, "conn-timeout", 120., Some("s"))),
-                ],
-            ))
+            .when(!editing, |d| d.child(self.render_found(cx)))
+            .child(self.render_address(cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(text("Name", 12., CELL).font_weight(FontWeight::MEDIUM))
+                    .child(name),
+            )
+            .child(self.render_environments(cx))
+            .child(self.render_advanced(cx))
+            .children(self.error.clone().map(|e| div().id("conn-error").test_support().child(text(e, 12., RED_SOFT))))
+            .into_any_element()
+    }
+
+    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let has_host = !self.value(&self.fields.host, cx).is_empty();
+        let hint = if !has_host {
+            "Add a host to save"
+        } else if matches!(self.test, TestState::Ok(_)) {
+            "Test passed"
+        } else {
+            "You can save without testing"
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .mt_auto()
+            .px(px(22.))
+            .py(px(14.))
+            .border_t_1()
+            .border_color(c(DIVIDER))
+            .child(btn("conn-cancel", "Cancel").h(px(32.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
+            .child(div().ml_auto().child(text(hint, 11.5, DIM)))
+            .child(
+                btn_primary("conn-save", if self.editing() { "Save changes  ⌘↵" } else { "Save connection  ⌘↵" })
+                    .h(px(32.))
+                    .opacity(if has_host && !self.loading { 1. } else { 0.5 })
+                    .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
+            )
+    }
+
+    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let env = self.environment(cx);
+        let tint = env_color(env);
+        let name = self.display_name(cx);
+        let db = self.value(&self.fields.database, cx);
+        div()
+            .w(px(300.))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .px(px(20.))
+            .py(px(18.))
+            .bg(c(PANEL))
+            .border_l_1()
+            .border_color(c(DIVIDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(text("Preview", 12., CELL).font_weight(FontWeight::MEDIUM))
+                    .child(
+                        div()
+                            .ml_auto()
+                            .child(icon_btn("conn-close", IconName::X).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))),
+                    ),
+            )
+            // The connection as it will sit in the rail.
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(14.))
+                    .p(px(14.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(c(DIVIDER))
+                    .bg(c(BG))
+                    .child(
+                        div()
+                            .w(px(56.))
+                            .flex_none()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(8.))
+                            .py(px(8.))
+                            .border_r_1()
+                            .border_color(c(DIVIDER))
+                            .child(div().size(px(28.)).rounded_full().bg(c(ROWLINE)).border_1().border_color(c(LINE)).opacity(0.5))
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(36.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(10.))
+                                    .bg(ca(tint << 8 | 0x24))
+                                    .text_color(c(STRONG))
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(initials(&name))
+                                    .child(div().absolute().left(px(-11.)).top(px(7.)).w(px(3.)).h(px(22.)).rounded_r(px(3.)).bg(c(STRONG)))
+                                    .child(
+                                        div()
+                                            .absolute()
+                                            .right(px(-3.))
+                                            .bottom(px(-3.))
+                                            .size(px(10.))
+                                            .rounded_full()
+                                            .bg(c(tint))
+                                            .border_2()
+                                            .border_color(c(BG)),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(name.clone()))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family(mono())
+                                    .text_size(px(11.5))
+                                    .text_color(c(MUTED))
+                                    .child(format!("{name} / {} / public", if db.is_empty() { "database" } else { &db })),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(text("On this connection", 11.5, SUBTLE))
+                    .children(self.policy(env, cx).into_iter().map(|(ok, rule)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .text_color(c(TEXT))
+                            .child(
+                                div()
+                                    .size(px(16.))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(ca(if ok { 0x62C07324 } else { 0xE2B34024 }))
+                                    .text_color(c(if ok { GREEN } else { YELLOW }))
+                                    .text_size(px(10.))
+                                    .child(if ok { "✓" } else { "!" }),
+                            )
+                            .child(rule)
+                    })),
+            )
+            .child(self.render_test(cx))
+    }
+
+    /// What the connection will allow, for the preview.
+    fn policy(&self, env: Environment, cx: &App) -> Vec<(bool, String)> {
+        let mut rules: Vec<(bool, String)> = match env {
+            Environment::Prod => vec![
+                (false, "Read-only, enforced for prod".into()),
+                (false, "Changes need a dedicated confirmation".into()),
+                (false, "Agents can read, never write".into()),
+            ],
+            _ if self.read_only => vec![
+                (false, "Read-only: no changes from Strata".into()),
+                (true, "Agents can read through MCP".into()),
+            ],
+            Environment::Staging => vec![
+                (true, "Edits go through drafts and one transaction".into()),
+                (true, "Orange banner: shared with the team".into()),
+                (true, "Agents can be allowed to propose drafts".into()),
+            ],
+            Environment::Local => vec![
+                (true, "Edits go through drafts and one transaction".into()),
+                (true, "Apply with ⌘S".into()),
+                (true, "Agents can be allowed to propose drafts".into()),
+            ],
+        };
+        if self.has_command(cx) {
+            rules.push((true, "Password from a command".into()));
+        }
+        rules
+    }
+
+    fn steps(&self, cx: &App) -> [(Step, String); 4] {
+        let f = &self.fields;
+        let or_dash = |s: String| if s.is_empty() { "—".to_string() } else { s };
+        let port = self.value(&f.port, cx);
+        let mut metas = [
+            or_dash(self.value(&f.host, cx)),
+            format!(":{}", if port.is_empty() { "5432" } else { &port }),
+            or_dash(self.value(&f.user, cx)),
+            String::new(),
+        ];
+        let states: [Step; 4] = std::array::from_fn(|i| match &self.test {
+            TestState::Idle => Step::Pending,
+            TestState::Testing => {
+                if i == 0 {
+                    Step::Running
+                } else {
+                    Step::Pending
+                }
+            }
+            TestState::Ok(_) => Step::Done,
+            TestState::Failed { step, .. } => match i.cmp(step) {
+                std::cmp::Ordering::Less => Step::Done,
+                std::cmp::Ordering::Equal => Step::Failed,
+                std::cmp::Ordering::Greater => Step::Pending,
+            },
+        });
+        if let TestState::Ok(info) = &self.test {
+            metas[3] = format!("{} · {} ms", info.version, info.latency_ms);
+        }
+        std::array::from_fn(|i| {
+            let shown = matches!(states[i], Step::Done | Step::Failed);
+            (states[i], if shown { metas[i].clone() } else { String::new() })
+        })
+    }
+
+    fn render_test(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match self.test {
+            TestState::Testing => "Testing…",
+            TestState::Idle => "Test",
+            _ => "Test again",
+        };
+        let spin = !cx.reduce_motion();
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .mt_auto()
+            .pt(px(16.))
+            .border_t_1()
+            .border_color(c(DIVIDER))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .child(text("Connection test", 11.5, SUBTLE))
+                    .child(
+                        div().ml_auto().child(
+                            btn("test-conn", label)
+                                .h(px(28.))
+                                .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
+                        ),
+                    ),
+            )
+            .child(div().flex().flex_col().gap(px(7.)).children(self.steps(cx).into_iter().enumerate().map(
+                |(i, (state, meta))| {
+                    let (fg, ring, bg) = match state {
+                        Step::Done => (TEXT, GREEN, Some(GREEN)),
+                        Step::Failed => (0xEB8A8A, RED, Some(RED)),
+                        Step::Running => (STRONG, ACCENT2, None),
+                        Step::Pending => (DIM, CONTROL, None),
+                    };
+                    let mark: AnyElement = match state {
+                        Step::Done => div().child("✓").into_any_element(),
+                        Step::Failed => div().child("✕").into_any_element(),
+                        Step::Running if spin => Icon::new(IconName::RefreshCw)
+                            .size(px(10.))
+                            .text_color(c(ACCENT2))
+                            .with_animation(
+                                "step-spin",
+                                Animation::new(Duration::from_millis(700)).repeat(),
+                                |icon, t| icon.rotate(radians(t * std::f32::consts::TAU)),
+                            )
+                            .into_any_element(),
+                        _ => div().into_any_element(),
+                    };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .text_color(c(fg))
+                        .child(
+                            div()
+                                .size(px(16.))
+                                .flex_none()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded_full()
+                                .border_1()
+                                .border_color(c(ring))
+                                .when_some(bg, |d, bg| d.bg(c(bg)))
+                                .text_color(c(BG))
+                                .text_size(px(10.))
+                                .child(mark),
+                        )
+                        .child(STEPS[i])
+                        .child(div().ml_auto().child(mono_text(meta, 11., DIM)))
+                },
+            )))
             .children(match &self.test {
-                TestState::Ok(info) => Some(
-                    notice(0x62C07314, None).mt(px(8.)).child(mono_text(
-                        format!("Connected · {} · {} tables in public · {} ms", info.version, info.public_tables, info.latency_ms),
-                        12.,
-                        GREEN_SOFT,
-                    )),
-                ),
-                TestState::Failed(message) => Some(
-                    notice(0xEB57570F, Some(0xEB57574D))
-                        .mt(px(8.))
-                        .gap(px(4.))
-                        .child(div().text_color(c(RED_SOFT)).child("Connection failed"))
-                        .child(mono_text(message.clone(), 12., CELL)),
+                TestState::Failed { step, message } => Some(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .px(px(10.))
+                        .py(px(9.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(ca(0xEB575759))
+                        .bg(ca(0xEB57570F))
+                        .line_height(rems(1.45))
+                        .child(mono_text(message.clone(), 11.5, 0xEB8A8A))
+                        .child(text(step_fix(*step), 12., CELL)),
                 ),
                 _ => None,
             })
-            .children(self.error.clone().map(|e| div().id("conn-error").test_support().mt(px(8.)).child(text(e, 12., RED_SOFT))))
-            .into_any_element()
     }
 }
 
 impl Render for ConnectionDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let body = match self.saved.clone() {
-            Some(name) => self.render_saved(&name, cx),
-            None => self.render_form(cx),
+        let left = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .px(px(22.))
+                    .pt(px(18.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(STRONG))
+                            .child(if self.editing() { "Edit connection" } else { "New connection" }),
+                    )
+                    .child(
+                        div()
+                            .h(px(20.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .rounded(px(5.))
+                            .border_1()
+                            .border_color(c(LINE))
+                            .text_size(px(11.))
+                            .text_color(c(MUTED))
+                            .child(div().size(px(6.)).rounded(px(2.)).bg(c(engine_color(Engine::Postgres))))
+                            .child(Engine::Postgres.label()),
+                    ),
+            );
+        let left = match self.saved.clone() {
+            Some(name) => left.child(self.render_saved(&name, cx)),
+            None => left.child(self.render_form(cx)).child(self.render_footer(cx)),
         };
-        let editing = matches!(self.mode, Mode::Edit(_));
-        let footer = self.saved.is_none().then(|| {
-            div()
-                .flex()
-                .flex_none()
-                .items_center()
-                .gap(px(8.))
-                .px(px(24.))
-                .py(px(14.))
-                .border_t_1()
-                .border_color(c(DIVIDER))
-                .child(
-                    btn("test-conn", if matches!(self.test, TestState::Testing) { "Testing…" } else { "Test" })
-                        .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
-                )
-                .child(div().flex_1())
-                .child(Button::new("conn-cancel").ghost().label("Cancel").h(px(30.)).px(px(10.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
-                .child(
-                    btn_primary("conn-save", if editing { "Save changes" } else { "Save" })
-                        .disabled(self.loading)
-                        .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
-                )
-        });
-        let title = if editing { "Edit connection" } else { "New connection" };
 
-        backdrop("conn-backdrop", 0xB3)
+        backdrop("conn-backdrop", 0xB8)
             .flex()
             .justify_center()
             .items_center()
             .p(px(24.))
             .child(
-                dialog(600.)
+                dialog(940.)
                     .id("conn-dialog")
+                    .rounded(px(14.))
                     .max_h_full()
-                    .child(
-                        div()
-                            .flex()
-                            .flex_none()
-                            .items_center()
-                            .gap(px(12.))
-                            .px(px(24.))
-                            .pt(px(20.))
-                            .pb(px(12.))
-                            .child(
-                                div()
-                                    .size(px(36.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(8.))
-                                    .bg(c(CHIP_HOVER))
-                                    .child(icon(IconName::Database, 16., TEXT)),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(title))
-                                    .child(text(Engine::Postgres.label(), 12., SUBTLE)),
-                            )
-                            .child(div().ml_auto().child(
-                                icon_btn("conn-close", IconName::X).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))),
-                            )),
-                    )
-                    .child(div().id("conn-body").flex_1().min_h_0().overflow_y_scroll().child(body))
-                    .children(footer),
+                    .overflow_y_scroll()
+                    .child(div().flex().overflow_hidden().rounded(px(14.)).child(left).child(self.render_preview(cx))),
             )
     }
 }
 
-/// A titled card of rows, with inset dividers between them.
-fn section(title: &'static str, rows: Vec<AnyElement>) -> Div {
-    let last = rows.len().saturating_sub(1);
+/// A form label with its help text beside it.
+fn section_label(label: &'static str, help: &'static str) -> impl IntoElement {
     div()
         .flex()
-        .flex_col()
-        .gap(px(6.))
-        .pt(px(8.))
-        .child(div().pl(px(2.)).text_size(px(11.)).text_color(c(SUBTLE)).child(title.to_uppercase()))
-        .child(
-            div()
-                .flex()
-                .flex_col()
-                .px(px(14.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(c(LINE))
-                .bg(c(PANEL))
-                .children(rows.into_iter().enumerate().map(move |(i, r)| {
-                    div().when(i < last, |d| d.border_b_1().border_color(c(DIVIDER))).child(r)
-                })),
-        )
+        .items_baseline()
+        .gap(px(8.))
+        .child(text(label, 12., CELL).font_weight(FontWeight::MEDIUM).flex_none())
+        .child(text(help, 11.5, DIM).min_w_0().truncate())
 }
 
-/// Label on the left, a field filling the rest.
-fn row(label: &'static str, control: impl IntoElement) -> AnyElement {
+/// A row of the "Security and network" section, with its label.
+fn option_row(label: &'static str) -> Div {
     div()
         .flex()
         .items_center()
-        .h(px(38.))
-        .child(div().w(px(LABEL_W)).flex_none().text_size(px(13.)).text_color(c(TEXT)).child(label))
-        .child(div().flex_1().min_w_0().child(control))
-        .into_any_element()
+        .gap(px(10.))
+        .child(div().w(px(130.)).flex_none().text_color(c(MUTED)).child(label))
 }
 
-/// Label on the left, a compact control on the right.
-fn row_right(label: &'static str, control: impl IntoElement) -> AnyElement {
+/// What each environment allows, for its card.
+fn env_rules(env: Environment) -> &'static [(bool, &'static str)] {
+    match env {
+        Environment::Local => &[(true, "Writes, always as a draft"), (true, "Agents may propose drafts")],
+        Environment::Staging => &[(true, "Writes, with an orange banner"), (true, "Agents may propose drafts")],
+        Environment::Prod => &[(false, "Read-only by default"), (false, "Agents can read, never write")],
+    }
+}
+
+fn engine_color(engine: Engine) -> u32 {
+    match engine {
+        Engine::Postgres => 0x6C9BD2,
+        Engine::MySql => 0xE4A04C,
+        Engine::Sqlite => 0x7FB6E0,
+        Engine::Qdrant => 0xD9677E,
+    }
+}
+
+fn engine_scheme(engine: Engine) -> &'static str {
+    match engine {
+        Engine::Postgres => "postgres",
+        Engine::MySql => "mysql",
+        Engine::Sqlite => ".db",
+        Engine::Qdrant => "http",
+    }
+}
+
+/// The engine's two-letter tile.
+fn engine_tile(engine: Engine, size: f32, alpha: u32) -> Div {
+    let glyph = match engine {
+        Engine::Postgres => "Pg",
+        Engine::MySql => "My",
+        Engine::Sqlite => "Sq",
+        Engine::Qdrant => "Qd",
+    };
+    let color = engine_color(engine);
     div()
+        .size(px(size))
+        .flex_none()
         .flex()
         .items_center()
-        .justify_between()
-        .h(px(42.))
-        .child(div().text_size(px(13.)).text_color(c(TEXT)).child(label))
-        .child(control)
-        .into_any_element()
+        .justify_center()
+        .rounded(px(size / 4.5))
+        .bg(ca(color << 8 | alpha))
+        .text_color(c(color))
+        .font_family(mono())
+        .text_size(px(size * 0.44))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(glyph)
 }
 
-/// A setting with its explanation under the label, control on the right.
-fn setting(label: &'static str, note: &'static str, control: impl IntoElement) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(16.))
-        .py(px(10.))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(div().text_size(px(13.)).text_color(c(TEXT)).child(label))
-                .child(text(note, 12., SUBTLE)),
-        )
-        .child(div().flex_none().child(control))
-        .into_any_element()
+/// `analytics prod` → `AP`, `analytics` → `AN`.
+fn initials(name: &str) -> String {
+    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    let s: String = match words.as_slice() {
+        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
+        [a] => a.chars().take(2).collect(),
+        [] => "?".into(),
+    };
+    s.to_uppercase()
 }
 
-/// A borderless field that reads as part of its row.
-fn inline(state: &Entity<InputState>) -> Input {
-    Input::new(state).appearance(false).h(px(30.)).px(px(0.)).text_size(px(13.))
+/// The test step an error message points at (see [`STEPS`]).
+fn failed_step(message: &str) -> usize {
+    let m = message.to_lowercase();
+    let any = |keys: &[&str]| keys.iter().any(|k| m.contains(k));
+    if any(&["translate host", "lookup", "resolve", "nodename", "name or service", "host and database are required"]) {
+        0
+    } else if any(&["refused", "timed out", "timeout", "unreachable", "invalid port", "port must be", "ssh", "error connecting"]) {
+        1
+    } else if any(&["password", "authentication", "role", "does not exist", "permission denied"]) {
+        2
+    } else {
+        3
+    }
 }
 
-/// A small outlined field, with an optional unit after the value.
-fn boxed(state: &Entity<InputState>, id: &'static str, width: f32, unit: Option<&'static str>) -> impl IntoElement {
-    div().w(px(width)).child(
-        Input::new(state)
-            .id(id)
-            .h(px(28.))
-            .text_size(px(12.5))
-            .when_some(unit, |i, u| i.suffix(text(u, 12., SUBTLE))),
-    )
+fn step_fix(step: usize) -> &'static str {
+    match step {
+        0 => "Check the spelling of the host, or your VPN.",
+        1 => "Check the port, and that the server accepts connections from this machine.",
+        2 => "Check the user, the password and the database. The password is stored in your system keychain.",
+        _ => "The server answered but could not be read. Check that it is PostgreSQL.",
+    }
+}
+
+/// PostgreSQL servers on this machine: Docker containers first, then
+/// common ports nothing else claimed.
+fn discover_local() -> Vec<LocalServer> {
+    let mut found = docker_ps().map(|out| connection::postgres_containers(&out)).unwrap_or_default();
+    for port in [5432, 5433] {
+        if found.iter().any(|f| f.port == port) {
+            continue;
+        }
+        let addr: SocketAddr = ([127, 0, 0, 1], port).into();
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok() {
+            found.push(LocalServer {
+                label: "localhost".into(),
+                port,
+                from_docker: false,
+            });
+        }
+    }
+    found
+}
+
+/// `docker ps` output, if Docker is installed and running. Gives up after
+/// two seconds (a stopped daemon can hang the CLI).
+fn docker_ps() -> Option<String> {
+    // Apps opened from the Finder don't get the shell's PATH.
+    const BINARIES: [&str; 4] = [
+        "docker",
+        "/usr/local/bin/docker",
+        "/opt/homebrew/bin/docker",
+        "/Applications/Docker.app/Contents/Resources/bin/docker",
+    ];
+    for bin in BINARIES {
+        let Ok(mut child) = Command::new(bin)
+            .args(["ps", "--format", "{{.Names}}\t{{.Image}}\t{{.Ports}}"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        let started = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) if status.success() => {
+                    let mut out = String::new();
+                    child.stdout.take()?.read_to_string(&mut out).ok()?;
+                    return Some(out);
+                }
+                Ok(None) if started.elapsed() < Duration::from_secs(2) => std::thread::sleep(Duration::from_millis(25)),
+                Ok(None) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                _ => return None,
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
 #[path = "connection_tests.rs"]
-mod tests;
+mod ui_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{failed_step, initials};
+
+    #[test]
+    fn errors_point_at_a_step() {
+        assert_eq!(failed_step("error connecting to server: failed to lookup address information"), 0);
+        assert_eq!(failed_step("error connecting to server: Connection refused (os error 61)"), 1);
+        assert_eq!(failed_step("FATAL: password authentication failed for user \"bob\""), 2);
+        assert_eq!(failed_step("db error: FATAL: database \"nope\" does not exist"), 2);
+        assert_eq!(failed_step("unexpected message from server"), 3);
+    }
+
+    #[test]
+    fn initials_from_names() {
+        assert_eq!(initials("analytics"), "AN");
+        assert_eq!(initials("app-db-1"), "AD");
+        assert_eq!(initials(""), "?");
+    }
+}

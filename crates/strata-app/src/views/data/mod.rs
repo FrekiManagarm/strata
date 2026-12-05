@@ -1,12 +1,13 @@
 //! Data viewer: tables as editable grids, in tabs, optionally split.
 //!
-//! Flow: the view builds a [`TableQuery`] from the active filter chips and
-//! the sort, the backend returns a page ([`TableData`]), and the grid shows
+//! Flow: the view builds a [`TableQuery`] from the column filters, the
+//! typed `WHERE` condition and the sort, the backend returns a page ([`TableData`]), and the grid shows
 //! it with the [`ChangeSet`] overlaid. Edits made in the inspector and row
 //! deletions only go into the changeset; Apply (⌘S) opens the confirmation
 //! dialog, and confirming sends everything in one transaction.
 //!
 //! - [`grid`]: the table itself
+//! - [`column_filter`]: the filter popover of a column header
 //! - [`inspector`]: the row panel and its editor
 //! - [`apply_dialog`]: the confirmation overlay
 //! - [`tabs`]: which tables are open in which pane
@@ -14,17 +15,19 @@
 //! - [`side_pane`]: the split view's read-only right pane
 
 pub mod apply_dialog;
+mod column_filter;
 mod grid;
+#[cfg(test)]
+mod grid_tests;
 mod inspector;
 mod lens;
 mod side_pane;
 mod tabs;
-#[cfg(test)]
-mod grid_tests;
 
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputEvent, InputState};
@@ -34,17 +37,20 @@ use gpui_kit::*;
 use crate::app::Route;
 use crate::app::keymap::Command;
 use crate::backend;
-use strata_core::catalog::CatalogNode;
-use strata_core::changeset::ChangeSet;
-use strata_core::query::{Filter, Sort, TableQuery};
-use strata_core::sql;
-use strata_core::table::{Column, ReadOnly, Reference, Row, RowKey, TableData, TableRef, paging_key};
 use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
-use inspector::RowEditor;
+use column_filter::FilterPopover;
+use inspector::{InspectorTab, RowEditor};
 use lens::Popup;
 use side_pane::SidePane;
+use strata_core::catalog::CatalogNode;
+use strata_core::changeset::ChangeSet;
+use strata_core::query::{ColumnFilter, Filter, Sort, TableQuery};
+use strata_core::sql;
+use strata_core::table::{
+    Column, ReadOnly, Reference, Row, RowKey, TableData, TableRef, paging_key,
+};
 use tabs::{Side, Tabs};
 
 /// Requests for the workspace.
@@ -70,7 +76,7 @@ pub enum DataEvent {
 /// What a left-pane tab keeps while another tab is shown.
 #[derive(Default)]
 struct Parked {
-    active_filters: Vec<String>,
+    column_filters: Vec<ColumnFilter>,
     custom_where: String,
     sort: Option<Sort>,
     selected: Option<RowKey>,
@@ -131,10 +137,10 @@ pub struct DataView {
     dragging_tab: bool,
 
     // ---- query
-    /// Filter chips offered for this table.
-    suggested_filters: Vec<Filter>,
-    /// Ids of the chips that are on.
-    active_filters: Vec<String>,
+    /// Filters set from the column headers, in the order they were set.
+    column_filters: Vec<ColumnFilter>,
+    /// The open column filter, while `popup` is `Popup::Filter`.
+    filter_popover: Option<FilterPopover>,
     /// Free-form condition typed above the grid, applied with Enter.
     where_input: Entity<InputState>,
     /// The condition currently applied (what was in the field at Enter).
@@ -163,6 +169,9 @@ pub struct DataView {
     references_error: Option<(RowKey, String)>,
     /// Set while the inspector is in edit mode.
     editor: Option<RowEditor>,
+    inspector_tab: InspectorTab,
+    /// Column whose value titles the inspector (picked by the user).
+    title_column: Option<String>,
 
     // ---- drafts
     changes: ChangeSet,
@@ -177,7 +186,10 @@ impl EventEmitter<DataEvent> for DataView {}
 
 impl DataView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let where_input = cx.new(|cx| InputState::new(window, cx).placeholder("plan = 'pro' AND created_at > now() - interval '7 days'"));
+        let where_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Add a condition, e.g. created_at > now() - interval '7 days'")
+        });
         let _where_events = cx.subscribe(&where_input, |this, input, event: &InputEvent, cx| {
             match event {
                 InputEvent::PressEnter { .. } => {
@@ -206,8 +218,8 @@ impl DataView {
             split_pct: 55.,
             follow: true,
             dragging_tab: false,
-            suggested_filters: vec![],
-            active_filters: vec![],
+            column_filters: vec![],
+            filter_popover: None,
             sort: None,
             data: None,
             loading: false,
@@ -221,16 +233,17 @@ impl DataView {
             references: None,
             references_error: None,
             editor: None,
+            inspector_tab: InspectorTab::Fields,
+            title_column: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
             show_pending_sql: false,
             toast: None,
         };
         if let Some(start) = start {
-            this.active_filters = start.active_filters;
+            this.column_filters = start.column_filters;
             this.sort = start.sort;
             this.selected = start.selected;
-            this.load_filters(cx);
             this.reload(cx);
         }
         this
@@ -279,7 +292,7 @@ impl DataView {
         self.parked.insert(
             leaving,
             Parked {
-                active_filters: std::mem::take(&mut self.active_filters),
+                column_filters: std::mem::take(&mut self.column_filters),
                 custom_where: std::mem::take(&mut self.custom_where),
                 sort: self.sort.take(),
                 selected: self.selected.take(),
@@ -288,7 +301,7 @@ impl DataView {
             },
         );
         let back = self.parked.remove(&table).unwrap_or_default();
-        self.active_filters = back.active_filters;
+        self.column_filters = back.column_filters;
         self.custom_where = back.custom_where;
         self.sort = back.sort;
         self.selected = back.selected;
@@ -296,7 +309,8 @@ impl DataView {
         self.originals = back.originals;
         let typed = self.custom_where.clone();
         self.where_input.update(cx, |input, cx| input.set_value(typed, window, cx));
-        self.suggested_filters.clear();
+        self.filter_popover = None;
+        self.title_column = None;
         self.data = None;
         self.load_error = None;
         self.references = None;
@@ -304,7 +318,6 @@ impl DataView {
         self.editor = None;
         self.show_pending_sql = false;
         self.toast = None;
-        self.load_filters(cx);
         self.reload(cx);
     }
 
@@ -322,28 +335,11 @@ impl DataView {
     fn query(&self) -> TableQuery {
         let custom = Some(Filter::new("where", self.custom_where.clone())).filter(|_| !self.custom_where.is_empty());
         TableQuery {
-            filters: self
-                .suggested_filters
-                .iter()
-                .filter(|f| self.active_filters.contains(&f.id))
-                .cloned()
-                .chain(custom)
-                .collect(),
+            filters: custom.into_iter().collect(),
+            columns: self.column_filters.clone(),
             sort: self.sort.clone(),
             ..TableQuery::default()
         }
-    }
-
-    fn load_filters(&mut self, cx: &mut Context<Self>) {
-        let table = self.table.clone();
-        backend::spawn(cx, move |b| b.suggested_filters(&table), |this, filters, cx| {
-            this.suggested_filters = filters;
-            // Filters arrive after the first page: refetch with the chips on.
-            if !this.active_filters.is_empty() {
-                this.reload(cx);
-            }
-            cx.notify();
-        });
     }
 
     /// Fetch the first page for the current query, from the top.
@@ -355,31 +351,35 @@ impl DataView {
         let generation = self.generation;
         self.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
         let (table, query) = (self.table.clone(), self.query());
-        backend::spawn(cx, move |b| (b.fetch_table(&table, &query), query), move |this, (result, query), cx| {
-            // A page for a table, filter or sort the user has since left.
-            if generation != this.generation {
-                return;
-            }
-            match result {
-                Ok(data) => {
-                    this.loading = false;
-                    this.load_error = None;
-                    if this.selected.is_none() && !data.rows.is_empty() {
-                        this.selected = Some(data.key_at(0));
+        backend::spawn(
+            cx,
+            move |b| (b.fetch_table(&table, &query), query),
+            move |this, (result, query), cx| {
+                // A page for a table, filter or sort the user has since left.
+                if generation != this.generation {
+                    return;
+                }
+                match result {
+                    Ok(data) => {
+                        this.loading = false;
+                        this.load_error = None;
+                        if this.selected.is_none() && !data.rows.is_empty() {
+                            this.selected = Some(data.key_at(0));
+                        }
+                        this.next_page = next_query(&query, &data, data.rows.len());
+                        this.data = Some(data);
+                        this.load_references(cx);
+                        this.sync_side(cx);
                     }
-                    this.next_page = next_query(&query, &data, data.rows.len());
-                    this.data = Some(data);
-                    this.load_references(cx);
-                    this.sync_side(cx);
+                    Err(e) => {
+                        this.loading = false;
+                        this.data = None;
+                        this.load_error = Some(format!("{e:#}"));
+                    }
                 }
-                Err(e) => {
-                    this.loading = false;
-                    this.data = None;
-                    this.load_error = Some(format!("{e:#}"));
-                }
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
@@ -390,30 +390,36 @@ impl DataView {
         if self.loading || self.loading_more || visible_end + LOAD_AHEAD < loaded {
             return;
         }
-        let Some(query) = self.next_page.clone() else { return };
+        let Some(query) = self.next_page.clone() else {
+            return;
+        };
         self.loading_more = true;
         let (generation, table) = (self.generation, self.table.clone());
-        backend::spawn(cx, move |b| (b.fetch_table(&table, &query), query), move |this, (result, query), cx| {
-            if generation != this.generation {
-                return;
-            }
-            this.loading_more = false;
-            match (result, this.data.as_mut()) {
-                (Ok(page), Some(data)) => {
-                    data.rows.extend(page.rows);
-                    data.has_more = page.has_more;
-                    data.elapsed_ms = page.elapsed_ms;
-                    let loaded = data.rows.len();
-                    this.next_page = next_query(&query, data, loaded);
+        backend::spawn(
+            cx,
+            move |b| (b.fetch_table(&table, &query), query),
+            move |this, (result, query), cx| {
+                if generation != this.generation {
+                    return;
                 }
-                (Err(e), _) => {
-                    // Keep what is loaded; scrolling again retries.
-                    this.toast = Some(Toast::Error(format!("Next page failed: {e:#}")));
+                this.loading_more = false;
+                match (result, this.data.as_mut()) {
+                    (Ok(page), Some(data)) => {
+                        data.rows.extend(page.rows);
+                        data.has_more = page.has_more;
+                        data.elapsed_ms = page.elapsed_ms;
+                        let loaded = data.rows.len();
+                        this.next_page = next_query(&query, data, loaded);
+                    }
+                    (Err(e), _) => {
+                        // Keep what is loaded; scrolling again retries.
+                        this.toast = Some(Toast::Error(format!("Next page failed: {e:#}")));
+                    }
+                    (Ok(_), None) => {}
                 }
-                (Ok(_), None) => {}
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
         cx.notify();
     }
 
@@ -429,7 +435,9 @@ impl DataView {
     }
 
     fn load_references(&mut self, cx: &mut Context<Self>) {
-        let Some(key) = self.selected.clone() else { return };
+        let Some(key) = self.selected.clone() else {
+            return;
+        };
         if self.references.as_ref().is_some_and(|(k, _)| *k == key) {
             return;
         }
@@ -442,24 +450,28 @@ impl DataView {
         }
         let table = self.table.clone();
         let (t, k) = (table.clone(), key.clone());
-        backend::spawn(cx, move |b| b.references(&t, &k), move |this, result, cx| {
-            // Another table since: the same key may exist there too.
-            if this.table != table {
-                return;
-            }
-            match result {
-                Ok(refs) => {
-                    this.references_error = None;
-                    this.references = Some((key, refs));
+        backend::spawn(
+            cx,
+            move |b| b.references(&t, &k),
+            move |this, result, cx| {
+                // Another table since: the same key may exist there too.
+                if this.table != table {
+                    return;
                 }
-                Err(e) => {
-                    this.references_error = Some((key.clone(), format!("{e:#}")));
-                    this.references = Some((key, vec![]));
+                match result {
+                    Ok(refs) => {
+                        this.references_error = None;
+                        this.references = Some((key, refs));
+                    }
+                    Err(e) => {
+                        this.references_error = Some((key.clone(), format!("{e:#}")));
+                        this.references = Some((key, vec![]));
+                    }
                 }
-            }
-            this.sync_side(cx);
-            cx.notify();
-        });
+                this.sync_side(cx);
+                cx.notify();
+            },
+        );
     }
 
     // ------------------------------------------------------------ rows
@@ -499,12 +511,20 @@ impl DataView {
         self.reload(cx);
     }
 
-    fn toggle_filter(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(i) = self.active_filters.iter().position(|f| f == id) {
-            self.active_filters.remove(i);
-        } else {
-            self.active_filters.push(id.to_string());
-        }
+    fn set_sort(&mut self, column: &str, descending: bool, cx: &mut Context<Self>) {
+        self.sort = Some(Sort {
+            column: column.to_string(),
+            descending,
+        });
+        self.reload(cx);
+    }
+
+    /// Clear every filter: the column ones and the typed condition.
+    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.column_filters.clear();
+        self.custom_where.clear();
+        self.where_input.update(cx, |i, cx| i.set_value("", window, cx));
+        self.popup = None;
         self.reload(cx);
     }
 
@@ -536,7 +556,9 @@ impl DataView {
         let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
             return;
         };
-        let Some(mut row) = self.stored_row(&key) else { return };
+        let Some(mut row) = self.stored_row(&key) else {
+            return;
+        };
         self.changes.apply_to(&key, &mut row, &data.columns);
         let columns = data.columns.clone();
         self.editor = Some(RowEditor::new(key, &row, &columns, window, cx));
@@ -559,7 +581,9 @@ impl DataView {
         let key = editor.key.clone();
         let columns = data.columns.clone();
         self.remember_original(&key);
-        let Some(stored) = self.stored_row(&key) else { return };
+        let Some(stored) = self.stored_row(&key) else {
+            return;
+        };
         self.changes.stage_row(&key, draft, &stored, &columns);
         self.editor = None;
         self.toast = None;
@@ -592,84 +616,141 @@ impl DataView {
     /// Send the changeset in one transaction, then reload the page.
     pub fn apply(&mut self, cx: &mut Context<Self>) {
         let (table, changes) = (self.table.clone(), self.changes.clone());
-        backend::spawn(cx, move |b| b.apply(&table, &changes), |this, result, cx| {
-            match result {
-                Ok(report) => {
-                    this.changes.clear();
-                    this.originals.clear();
-                    this.references = None;
-                    this.toast = Some(Toast::Success(format!(
-                        "Transaction applied: {} update(s), {} delete(s).",
-                        report.updated, report.deleted
-                    )));
-                    this.reload(cx);
+        backend::spawn(
+            cx,
+            move |b| b.apply(&table, &changes),
+            |this, result, cx| {
+                match result {
+                    Ok(report) => {
+                        this.changes.clear();
+                        this.originals.clear();
+                        this.references = None;
+                        this.toast = Some(Toast::Success(format!(
+                            "Transaction applied: {} update(s), {} delete(s).",
+                            report.updated, report.deleted
+                        )));
+                        this.reload(cx);
+                    }
+                    Err(e) => {
+                        this.toast = Some(Toast::Error(format!(
+                            "Apply failed, nothing changed: {e:#}"
+                        )))
+                    }
                 }
-                Err(e) => this.toast = Some(Toast::Error(format!("Apply failed, nothing changed: {e:#}"))),
-            }
-            cx.notify();
-        });
+                cx.notify();
+            },
+        );
     }
 
     // ------------------------------------------------------------ rendering
 
+    /// The `WHERE` and `ORDER BY` boxes above the grid. `WHERE` lists the
+    /// column filters, then takes a free condition applied with Enter.
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let column_sql: Vec<String> = self.column_filters.iter().map(|f| f.sql()).collect();
+        let typed = self.where_input.read(cx).value().trim().to_string();
+        let pending = typed != self.custom_where;
+        let count = column_sql.len() + usize::from(!self.custom_where.is_empty());
+        let order = match (&self.sort, self.data.as_ref().and_then(|d| d.single_key().map(|k| d.columns[k].name.clone()))) {
+            (Some(s), _) => format!("{} {}", sql::ident(&s.column), if s.descending { "DESC" } else { "ASC" }),
+            (None, Some(key)) => format!("{} ASC", sql::ident(&key)),
+            (None, None) => "—".into(),
+        };
+        let label = |l: &'static str| {
+            div()
+                .h_full()
+                .flex()
+                .flex_none()
+                .items_center()
+                .px(px(10.))
+                .border_r_1()
+                .border_color(c(DIVIDER))
+                .text_color(c(ACCENT2))
+                .child(l)
+        };
+        let boxed = || {
+            div()
+                .h(px(30.))
+                .min_w_0()
+                .flex()
+                .items_center()
+                .overflow_hidden()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c(LINE))
+                .bg(c(PANEL))
+        };
         div()
             .flex()
             .flex_none()
             .flex_wrap()
             .items_center()
-            .gap(px(6.))
+            .gap(px(8.))
             .px(px(20.))
             .pt(px(12.))
-            .pb(px(6.))
-            .child({
-                let typed = self.where_input.read(cx).value().trim().to_string();
-                let applied = !self.custom_where.is_empty() && typed == self.custom_where;
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .w_full()
-                    .mb(px(4.))
-                    .child(div().font_family(mono()).text_size(px(12.)).text_color(c(SUBTLE)).child("WHERE"))
+            .pb(px(10.))
+            .font_family(mono())
+            .text_size(px(12.))
+            .opacity(if self.loading { 0.7 } else { 1. })
+            .child(
+                boxed()
+                    .flex_grow(3.)
+                    .flex_basis(px(360.))
+                    .child(label("WHERE"))
+                    .when(!column_sql.is_empty(), |d| {
+                        let joined = column_sql.join(" AND ");
+                        d.child(
+                            div()
+                                .id("column-filters-sql")
+                                .flex_shrink(1.)
+                                .min_w(px(60.))
+                                .max_w(relative(0.6))
+                                .pl(px(10.))
+                                .truncate()
+                                .text_color(c(TEXT))
+                                .tooltip(tip(joined.clone()))
+                                .child(joined),
+                        )
+                        .child(div().px(px(6.)).text_color(c(FAINT)).child("AND"))
+                    })
                     .child(
-                        div().flex_1().child(
+                        div().flex_1().min_w(px(140.)).child(
                             Input::new(&self.where_input)
                                 .id("where")
+                                .appearance(false)
                                 .h(px(28.))
                                 .font_family(mono())
                                 .text_size(px(12.))
-                                .when(applied, |i| i.border_color(ca(0x5E6AD280))),
+                                .when(!self.custom_where.is_empty() && !pending, |i| i.text_color(c(ACCENT_SOFT))),
                         ),
                     )
-                    .child(text(if applied { "Applied · clear and ↵ to remove" } else { "↵ to apply" }, 12., SUBTLE))
-            })
-            .children(self.suggested_filters.iter().map(|f| {
-                let on = self.active_filters.contains(&f.id);
-                let id = f.id.clone();
-                div()
-                    .id(SharedString::from(format!("filter-{}", f.id)))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .rounded(px(6.))
-                    .border_1()
-                    .cursor_pointer()
-                    .border_color(if on { ca(0x5E6AD280) } else { c(LINE) })
-                    .bg(if on { ca(0x5E6AD229) } else { ca(0) })
-                    .text_color(c(if on { ACCENT_SOFT } else { MUTED }))
-                    .when(!on, |d| d.hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG))))
-                    .font_family(mono())
-                    .text_size(px(12.))
-                    .child(f.sql.clone())
-                    .child(div().font_family(sans()).text_color(c(SUBTLE)).child(if on { "×" } else { "+" }))
-                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_filter(&id, cx)))
-            }))
-            .when(!self.suggested_filters.is_empty(), |d| {
-                d.child(div().ml(px(6.)).child(text("Click a filter to toggle it", 12., SUBTLE)))
-            })
+                    .when(pending, |d| d.child(div().flex_none().px(px(8.)).font_family(sans()).text_size(px(11.)).text_color(c(DIM)).child("↵ to apply")))
+                    .when(count > 0, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .font_family(sans())
+                                .text_size(px(11.))
+                                .text_color(c(SUBTLE))
+                                .child(if count > 1 { format!("{count} filters") } else { "1 filter".into() }),
+                        )
+                        .child(
+                            div().mr(px(3.)).child(
+                                row_icon_btn("clear-filters", IconName::X, false)
+                                    .tooltip(tip("Clear all filters"))
+                                    .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx))),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                boxed()
+                    .flex_grow(1.)
+                    .flex_basis(px(220.))
+                    .child(label("ORDER BY"))
+                    .child(div().flex_1().min_w_0().px(px(10.)).truncate().text_color(c(TEXT)).child(order)),
+            )
     }
 
     fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -706,14 +787,23 @@ impl DataView {
                         .child(format!("{pending} pending")),
                 )
                 .child(
-                    btn_ghost("toggle-sql", if self.show_pending_sql { "Hide SQL" } else { "Show SQL" }).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.show_pending_sql = !this.show_pending_sql;
-                            cx.notify();
-                        }),
-                    ),
+                    btn_ghost(
+                        "toggle-sql",
+                        if self.show_pending_sql {
+                            "Hide SQL"
+                        } else {
+                            "Show SQL"
+                        },
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.show_pending_sql = !this.show_pending_sql;
+                        cx.notify();
+                    })),
                 )
-                .child(btn_ghost("discard", "Cancel").on_click(cx.listener(|this, _, _, cx| this.discard_all(cx))))
+                .child(
+                    btn_ghost("discard", "Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| this.discard_all(cx))),
+                )
                 .child(
                     Button::new("apply")
                         .primary()
@@ -783,7 +873,6 @@ impl Render for DataView {
                 .child(text("Pick a table in the explorer, or press ⌘K to search for one.", 13., SUBTLE))
                 .into_any_element();
         }
-        let query_sql = self.query().to_sql(&self.table);
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
                 .flex_1()
@@ -807,22 +896,6 @@ impl Render for DataView {
             .child(self.render_tab_bar(Side::Left, cx))
             .child(self.render_header(cx))
             .child(self.render_filters(cx))
-            .child(
-                div().flex_none().px(px(20.)).pb(px(10.)).child(
-                    div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(6.))
-                        .bg(c(SIDEBAR))
-                        .border_1()
-                        .border_color(c(DIVIDER))
-                        .font_family(mono())
-                        .text_size(px(12.))
-                        .text_color(c(MUTED))
-                        .opacity(if self.loading { 0.6 } else { 1. })
-                        .child(sql_text(query_sql)),
-                ),
-            )
             .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(c(DIVIDER)).child(body))
             .children(pending_sql.map(|s| {
                 div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().bg(c(PANEL)).child(sql_text(s)))
