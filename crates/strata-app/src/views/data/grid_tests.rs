@@ -111,7 +111,10 @@ impl Backend for BigTable {
     fn test_connection(&self, _: &ConnectionConfig) -> Result<ServerInfo> {
         bail!("not in this test")
     }
-    fn save_connection(&self, _: &ConnectionConfig) -> Result<()> {
+    fn connection_config(&self, _: &str) -> Result<ConnectionConfig> {
+        bail!("not in this test")
+    }
+    fn save_connection(&self, _: &ConnectionConfig, _: Option<&str>) -> Result<()> {
         bail!("not in this test")
     }
     fn agent_sessions(&self) -> Result<Vec<AgentSession>> {

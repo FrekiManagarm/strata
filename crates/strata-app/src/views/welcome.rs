@@ -128,7 +128,7 @@ impl WelcomeView {
             password: parsed.password.clone(),
             environment: env,
             read_only: env.forces_read_only(),
-            ssh: None,
+            ..ConnectionConfig::default()
         };
         let (name, read_only) = (config.name.clone(), config.read_only);
         self.error = None;
@@ -137,7 +137,7 @@ impl WelcomeView {
             cx,
             move |b| {
                 let info = b.test_connection(&config)?;
-                b.save_connection(&config)?;
+                b.save_connection(&config, None)?;
                 anyhow::Ok(info)
             },
             move |this, result, cx| {
