@@ -24,6 +24,8 @@ pub enum Popup {
     Crumb(usize),
     /// The "More actions" menu.
     Menu,
+    /// The filter of column `n` (index in the table's columns).
+    Filter(usize),
 }
 
 /// A tab being dragged to the other pane.
@@ -233,7 +235,7 @@ impl DataView {
 
     // ------------------------------------------------------------ popups
 
-    fn toggle_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
+    pub(super) fn toggle_popup(&mut self, popup: Popup, cx: &mut Context<Self>) {
         let just_closed = self
             .popup_closed
             .is_some_and(|(p, at)| p == popup && at.elapsed() < Duration::from_millis(250));
@@ -243,7 +245,7 @@ impl DataView {
     }
 
     /// The floating box of `popup`, closed by a click outside it.
-    fn popup_panel(&self, popup: Popup, cx: &mut Context<Self>) -> Div {
+    pub(super) fn popup_panel(&self, popup: Popup, cx: &mut Context<Self>) -> Div {
         div()
             .occlude()
             .p(px(4.))
