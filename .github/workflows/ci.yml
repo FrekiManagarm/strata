@@ -28,7 +28,12 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-      - name: Test (unit, snapshots, properties, live Postgres)
+      - name: Start sshd (SSH tunnel test)
+        run: |
+          sudo mkdir -p /run/sshd
+          scripts/sshd-for-tests.sh "$RUNNER_TEMP/sshd" >> "$GITHUB_ENV" \
+            || echo "::warning::Couldn't start sshd: the SSH tunnel test is skipped."
+      - name: Test (unit, snapshots, properties, live Postgres, SSH tunnel)
         run: cargo test --locked -p strata-core -p strata-drafts -p strata-db -p strata-mcp
       - name: Longer fuzzing run
         run: PROPTEST_CASES=20000 cargo test --locked --release -p strata-drafts --test properties

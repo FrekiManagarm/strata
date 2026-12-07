@@ -15,6 +15,7 @@ futures-util.workspace = true
 tokio-postgres-rustls.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true
+russh.workspace = true
 
 [dev-dependencies]
 tokio.workspace = true

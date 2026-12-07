@@ -30,4 +30,5 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros", "process", "io-util"] }
 tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.13"
+russh = "0.66"
 tracing = "0.1"

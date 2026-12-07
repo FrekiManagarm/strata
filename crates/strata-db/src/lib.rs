@@ -20,6 +20,7 @@ mod error;
 mod introspect;
 mod password;
 mod read;
+mod tunnel;
 mod write;
 
 use std::collections::HashMap;
@@ -38,6 +39,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::Client;
 
 pub use error::{Error, Result};
+pub use tunnel::SshParams;
 
 /// Everything needed to open a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +53,8 @@ pub struct ConnectParams {
     pub password: Secret,
     /// Server-side `statement_timeout` for the session. `None`: no limit.
     pub statement_timeout_secs: Option<u64>,
+    /// Reach `host:port` through this bastion. `None`: directly.
+    pub ssh: Option<SshParams>,
 }
 
 /// Where the password comes from.
