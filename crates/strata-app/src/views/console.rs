@@ -99,6 +99,11 @@ impl ConsoleView {
         self.run_sql(sql, cx);
     }
 
+    /// The connection the next statements run on (empty: the default).
+    pub fn connection(&self) -> &str {
+        &self.connection
+    }
+
     /// Run the next statements on `connection`.
     pub fn set_connection(&mut self, connection: String) {
         self.connection = connection;

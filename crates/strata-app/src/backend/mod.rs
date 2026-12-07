@@ -126,9 +126,12 @@ pub trait Backend: Send + Sync + 'static {
     /// password is left empty: it stays in the keychain.
     fn connection_config(&self, name: &str) -> Result<ConnectionConfig>;
     /// Save a new connection (`editing: None`; its name must be free), or
-    /// replace the one named `editing`. The password goes to the system
-    /// keychain; an empty one keeps the stored password.
+    /// replace the one named `editing`. A different name renames it (the new
+    /// name must be free) and its stored password moves with it. The password
+    /// goes to the system keychain; an empty one keeps the stored password.
     fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()>;
+    /// Remove the saved connection `name`, its password and its agent access.
+    fn delete_connection(&self, name: &str) -> Result<()>;
 
     // ---- agents (MCP)
     fn agent_sessions(&self) -> Result<Vec<AgentSession>>;

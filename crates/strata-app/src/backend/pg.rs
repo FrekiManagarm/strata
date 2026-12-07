@@ -289,10 +289,30 @@ impl Backend for PgBackend {
         let saved = SavedConnection::from_config(config)?;
         let name = saved.name.clone();
         self.store.save(saved, &config.password, editing)?;
+        if let Some(old) = editing.filter(|old| *old != name) {
+            // Renamed: what was cached under the old name moves or goes.
+            let cached = self.passwords.lock().unwrap().remove(old);
+            if let Some(p) = cached {
+                self.passwords.lock().unwrap().insert(name.clone(), p);
+            }
+            let access = self.access.lock().unwrap().remove(old);
+            if let Some(a) = access {
+                self.access.lock().unwrap().insert(name.clone(), a);
+            }
+            self.db.forget(old);
+        }
         if !config.password.is_empty() {
             self.passwords.lock().unwrap().insert(name.clone(), config.password.clone());
         }
         self.db.forget(&name);
+        Ok(())
+    }
+
+    fn delete_connection(&self, name: &str) -> Result<()> {
+        self.store.remove(name)?;
+        self.passwords.lock().unwrap().remove(name);
+        self.access.lock().unwrap().remove(name);
+        self.db.forget(name);
         Ok(())
     }
 
@@ -429,6 +449,34 @@ mod tests {
     }
 
     #[test]
+    fn renaming_and_deleting_carry_the_cached_state() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let config = backend.connection_config("prod-db").unwrap();
+        let dev = "dev".to_string();
+        backend.passwords.lock().unwrap().insert(dev.clone(), "cached".into());
+        backend.set_agent_access(&dev, Access::Draft).unwrap();
+
+        let renamed = ConnectionConfig { name: "renamed".into(), ..backend.connection_config(&dev).unwrap() };
+        backend.save_connection(&renamed, Some(&dev)).unwrap();
+        assert!(backend.connection_config(&dev).is_err(), "the old name is gone");
+        assert_eq!(backend.passwords.lock().unwrap().get("renamed").map(String::as_str), Some("cached"));
+        let access = backend.agent_access();
+        let entry = access.iter().find(|e| e.connection == "renamed").expect("listed under its new name");
+        assert_eq!(entry.access, Access::Draft, "agent access follows the rename");
+        // Renaming onto another connection's name is refused.
+        let clash = ConnectionConfig { name: "prod-db".into(), ..renamed.clone() };
+        assert!(backend.save_connection(&clash, Some("renamed")).unwrap_err().to_string().contains("already exists"));
+
+        backend.delete_connection("renamed").unwrap();
+        assert!(backend.connection_config("renamed").is_err());
+        assert!(backend.passwords.lock().unwrap().get("renamed").is_none());
+        assert!(backend.agent_access().iter().all(|e| e.connection != "renamed"));
+        assert!(backend.delete_connection("renamed").is_err(), "already gone");
+        assert!(backend.connection_config(&config.name).is_ok(), "the others stay");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
     fn a_test_while_editing_keeps_the_stored_password() {
         let toml = "[[connection]]\nname = \"kept\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"app\"\nuser = \"me\"\nenvironment = \"local\"\n";
         let (backend, dir) = offline_backend(toml);
@@ -456,7 +504,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("strata-rules-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("connections.toml"), toml).unwrap();
-        (PgBackend::with_store(Store::in_dir(&dir)).unwrap(), dir)
+        let secrets = std::sync::Arc::new(super::super::store::tests::MemorySecrets::default());
+        (PgBackend::with_store(Store::with_secrets(&dir, secrets)).unwrap(), dir)
     }
 
     const CONNECTIONS: &str = r#"

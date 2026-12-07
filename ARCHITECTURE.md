@@ -111,9 +111,12 @@ through the `views::CommandTarget` trait.
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
   The connection dialog (`views/connection.rs`) shows and saves every
   setting. A new connection can't take an existing name; editing (the gear
-  in the schema panel's header) replaces the connection in place, can't
-  rename it, and an empty password field keeps the stored password (a test
-  uses it too). A missing or unknown `environment` is prod, and prod is
+  in the schema panel's header) replaces the connection in place, and an
+  empty password field keeps the stored password (a test uses it too).
+  Renaming moves its keychain entry and agent access with it, and its open
+  tabs follow, drafts included. Deleting (from the same dialog, after a
+  confirmation) removes its settings, its password and its tabs. Neither is
+  allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
   read-only. Debug builds open the dialog at launch with
   `STRATA_DEV_OPEN=connection` or `STRATA_DEV_OPEN=edit:<name>`.
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
