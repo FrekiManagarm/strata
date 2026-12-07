@@ -181,6 +181,28 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// The connection `old` was renamed `new`: keep the panel on it.
+    pub fn rename_connection(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if self.connection.as_deref() == Some(old) {
+            self.connection = Some(new.to_string());
+        }
+        if let Some(t) = self.current.as_mut().filter(|t| t.connection == old) {
+            t.connection = new.to_string();
+        }
+        cx.notify();
+    }
+
+    /// The connection `name` was deleted: the panel moves to another one.
+    pub fn forget_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.connection.as_deref() == Some(name) {
+            (self.connection, self.database, self.schema) = (None, None, None);
+        }
+        if self.current.as_ref().is_some_and(|t| t.connection == name) {
+            self.current = None;
+        }
+        cx.notify();
+    }
+
     fn follow_table(&mut self, table: &TableRef) {
         if let Some(path) = catalog::locate(&self.catalog, table) {
             self.connection = Some(path.connection.name().to_string());

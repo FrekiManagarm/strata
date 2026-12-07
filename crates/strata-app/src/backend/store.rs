@@ -10,6 +10,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -110,8 +111,42 @@ struct File {
     connections: Vec<SavedConnection>,
 }
 
+/// Where passwords live: the system keychain, or memory in tests.
+pub trait Secrets: Send + Sync {
+    /// The password stored for `name`, or empty if there is none.
+    fn get(&self, name: &str) -> Result<String>;
+    fn set(&self, name: &str, password: &str) -> Result<()>;
+    /// Forget the password of `name`. Nothing stored is fine.
+    fn delete(&self, name: &str) -> Result<()>;
+}
+
+/// The system keychain, one entry per connection name.
+struct Keychain;
+
+impl Secrets for Keychain {
+    fn get(&self, name: &str) -> Result<String> {
+        match keychain_entry(name)?.get_password() {
+            Ok(p) => Ok(p),
+            Err(keyring::Error::NoEntry) => Ok(String::new()),
+            Err(e) => Err(e).context("reading the password from the keychain"),
+        }
+    }
+
+    fn set(&self, name: &str, password: &str) -> Result<()> {
+        keychain_entry(name)?.set_password(password).context("saving the password to the keychain")
+    }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        match keychain_entry(name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("removing the password from the keychain"),
+        }
+    }
+}
+
 pub struct Store {
     path: PathBuf,
+    secrets: Arc<dyn Secrets>,
 }
 
 impl Store {
@@ -128,10 +163,16 @@ impl Store {
         Ok(Self::in_dir(dir))
     }
 
-    /// The store kept in `dir`.
+    /// The store kept in `dir`, with passwords in the system keychain.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::with_secrets(dir, Arc::new(Keychain))
+    }
+
+    /// The store kept in `dir`, with passwords in `secrets`.
+    pub fn with_secrets(dir: impl Into<PathBuf>, secrets: Arc<dyn Secrets>) -> Self {
         Self {
             path: dir.into().join("connections.toml"),
+            secrets,
         }
     }
 
@@ -145,27 +186,60 @@ impl Store {
     }
 
     /// Add a connection (`editing: None`), or replace the one named
-    /// `editing`, in place. Its password goes to the keychain when one is
-    /// given; an empty one keeps the stored password.
+    /// `editing`, in place. A new name renames it, and its stored password
+    /// moves with it. A password given goes to the keychain; an empty one
+    /// keeps the stored password.
     pub fn save(&self, connection: SavedConnection, password: &str, editing: Option<&str>) -> Result<()> {
         let mut connections = self.list()?;
-        let existing = connections.iter().position(|c| c.name == connection.name);
-        let slot = match (editing, existing) {
-            (None, Some(_)) => bail!("A connection named “{}” already exists. Pick another name.", connection.name),
-            (None, None) => None,
-            (Some(old), _) if old != connection.name => bail!("Renaming a connection isn't supported yet."),
-            (Some(old), None) => bail!("No saved connection named “{old}”."),
-            (Some(_), Some(i)) => Some(i),
+        let position = |name: &str| connections.iter().position(|c| c.name == name);
+        let taken = || anyhow!("A connection named “{}” already exists. Pick another name.", connection.name);
+        let (slot, renamed_from) = match editing {
+            None if position(&connection.name).is_some() => return Err(taken()),
+            None => (None, None),
+            Some(old) => {
+                let slot = position(old).ok_or_else(|| anyhow!("No saved connection named “{old}”."))?;
+                if old == connection.name {
+                    (Some(slot), None)
+                } else if position(&connection.name).is_some() {
+                    return Err(taken());
+                } else {
+                    (Some(slot), Some(old.to_string()))
+                }
+            }
+        };
+        // The new entry is written before the file and the old one removed
+        // after it: a failure in between never loses the password.
+        let password = match (&renamed_from, password.is_empty()) {
+            (Some(old), true) => self.secrets.get(old)?,
+            _ => password.to_string(),
         };
         if !password.is_empty() {
-            keychain_entry(&connection.name)?
-                .set_password(password)
-                .context("saving the password to the keychain")?;
+            self.secrets.set(&connection.name, &password)?;
         }
         match slot {
             Some(i) => connections[i] = connection,
             None => connections.push(connection),
         }
+        self.write(connections)?;
+        if let Some(old) = renamed_from {
+            self.secrets.delete(&old)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the connection `name` and its stored password.
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let mut connections = self.list()?;
+        let before = connections.len();
+        connections.retain(|c| c.name != name);
+        if connections.len() == before {
+            bail!("No saved connection named “{name}”.");
+        }
+        self.write(connections)?;
+        self.secrets.delete(name)
+    }
+
+    fn write(&self, connections: Vec<SavedConnection>) -> Result<()> {
         let text = toml::to_string_pretty(&File { connections })?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
@@ -179,11 +253,7 @@ impl Store {
 
     /// The password stored for `name`, or empty if there is none.
     pub fn password(&self, name: &str) -> Result<String> {
-        match keychain_entry(name)?.get_password() {
-            Ok(p) => Ok(p),
-            Err(keyring::Error::NoEntry) => Ok(String::new()),
-            Err(e) => Err(e).context("reading the password from the keychain"),
-        }
+        self.secrets.get(name)
     }
 }
 
@@ -192,7 +262,7 @@ fn keychain_entry(name: &str) -> Result<keyring::Entry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -240,11 +310,82 @@ mod tests {
         }
     }
 
-    /// A store in a fresh temporary directory.
+    /// Passwords in memory, so tests never touch the real keychain.
+    #[derive(Default)]
+    pub(crate) struct MemorySecrets(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+    impl Secrets for MemorySecrets {
+        fn get(&self, name: &str) -> Result<String> {
+            Ok(self.0.lock().unwrap().get(name).cloned().unwrap_or_default())
+        }
+        fn set(&self, name: &str, password: &str) -> Result<()> {
+            self.0.lock().unwrap().insert(name.into(), password.into());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    /// A store in a fresh temporary directory, with in-memory passwords.
     fn temp_store(tag: &str) -> (Store, PathBuf) {
         let dir = std::env::temp_dir().join(format!("strata-store-{tag}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        (Store::in_dir(&dir), dir)
+        (Store::with_secrets(&dir, Arc::new(MemorySecrets::default())), dir)
+    }
+
+    fn names(store: &Store) -> Vec<String> {
+        store.list().unwrap().into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn renaming_moves_the_connection_and_its_password() {
+        let (store, dir) = temp_store("rename");
+        for name in ["first", "app", "last"] {
+            let config = ConnectionConfig { name: name.into(), ..form() };
+            store.save(SavedConnection::from_config(&config).unwrap(), &format!("pw-{name}"), None).unwrap();
+        }
+        let renamed = ConnectionConfig { name: "renamed".into(), project: "Moved".into(), ..form() };
+        store.save(SavedConnection::from_config(&renamed).unwrap(), "", Some("app")).unwrap();
+        assert_eq!(names(&store), ["first", "renamed", "last"], "renamed in place");
+        assert_eq!(store.list().unwrap()[1].project.as_deref(), Some("Moved"), "other edits saved too");
+        assert_eq!(store.password("renamed").unwrap(), "pw-app", "the password follows");
+        assert_eq!(store.password("app").unwrap(), "", "nothing left under the old name");
+
+        // A password typed while renaming replaces the stored one.
+        let again = ConnectionConfig { name: "again".into(), ..form() };
+        store.save(SavedConnection::from_config(&again).unwrap(), "typed", Some("renamed")).unwrap();
+        assert_eq!(store.password("again").unwrap(), "typed");
+        assert_eq!(store.password("renamed").unwrap(), "");
+
+        // The new name must be free, and nothing changes when it isn't.
+        let clash = ConnectionConfig { name: "first".into(), ..form() };
+        let err = store.save(SavedConnection::from_config(&clash).unwrap(), "", Some("again")).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(names(&store), ["first", "again", "last"]);
+        assert_eq!(store.password("first").unwrap(), "pw-first");
+        assert_eq!(store.password("again").unwrap(), "typed");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn removing_forgets_the_settings_and_the_password() {
+        let (store, dir) = temp_store("remove");
+        for name in ["keep", "drop"] {
+            let config = ConnectionConfig { name: name.into(), ..form() };
+            store.save(SavedConnection::from_config(&config).unwrap(), "pw", None).unwrap();
+        }
+        store.remove("drop").unwrap();
+        assert_eq!(names(&store), ["keep"]);
+        assert_eq!(store.password("drop").unwrap(), "");
+        assert_eq!(store.password("keep").unwrap(), "pw");
+        assert!(store.remove("drop").unwrap_err().to_string().contains("drop"), "already gone");
+        // The name is free again.
+        let back = ConnectionConfig { name: "drop".into(), ..form() };
+        store.save(SavedConnection::from_config(&back).unwrap(), "", None).unwrap();
+        assert_eq!(names(&store), ["keep", "drop"]);
+        fs::remove_dir_all(dir).ok();
     }
 
     #[test]
@@ -307,9 +448,7 @@ mod tests {
         assert_eq!(list[1].project, None);
         assert_eq!(list[1].statement_timeout_secs, None);
 
-        // Renaming isn't supported, and the edited connection must exist.
-        let renamed = SavedConnection::from_config(&ConnectionConfig { name: "renamed".into(), ..form() }).unwrap();
-        assert!(store.save(renamed, "", Some("app")).unwrap_err().to_string().contains("Renaming"));
+        // The edited connection must exist.
         let ghost = SavedConnection::from_config(&ConnectionConfig { name: "ghost".into(), ..form() }).unwrap();
         assert!(store.save(ghost, "", Some("ghost")).unwrap_err().to_string().contains("ghost"));
         fs::remove_dir_all(dir).ok();

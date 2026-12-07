@@ -166,7 +166,8 @@ impl Workspace {
     }
 
     fn edit_connection(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = cx.new(|cx| ConnectionDialog::edit(name, window, cx));
+        let drafts_pending = self.data.read(cx).has_drafts_on(&name);
+        let dialog = cx.new(|cx| ConnectionDialog::edit(name, drafts_pending, window, cx));
         cx.subscribe_in(&dialog, window, Self::on_connection).detach();
         self.overlay = Some(Overlay::Connection(dialog));
         cx.notify();
@@ -405,7 +406,25 @@ impl Workspace {
 
     fn on_connection(&mut self, _: &Entity<ConnectionDialog>, event: &ConnectionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ConnectionEvent::Saved => {
+            ConnectionEvent::Saved { name, renamed_from } => {
+                if let Some(old) = renamed_from {
+                    self.data.update(cx, |v, cx| v.rename_connection(old, name, cx));
+                    self.sidebar.update(cx, |s, cx| s.rename_connection(old, name, cx));
+                    if self.console.read(cx).connection() == old {
+                        self.console.update(cx, |v, _| v.set_connection(name.clone()));
+                    }
+                }
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.agents.update(cx, |a, cx| a.reload(cx));
+            }
+            ConnectionEvent::Deleted(name) => {
+                self.close_overlay(window, cx);
+                self.data.update(cx, |v, cx| v.forget_connection(name, window, cx));
+                self.sidebar.update(cx, |s, cx| s.forget_connection(name, cx));
+                if self.console.read(cx).connection() == name {
+                    // Back to the default connection.
+                    self.console.update(cx, |v, _| v.set_connection(String::new()));
+                }
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }

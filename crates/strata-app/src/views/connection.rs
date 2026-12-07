@@ -26,7 +26,10 @@ use strata_core::connection::{self, ConnectionConfig, Engine, Environment, Local
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
-    Saved,
+    /// `renamed_from`: its name before this edit, when it changed.
+    Saved { name: String, renamed_from: Option<String> },
+    /// The connection was deleted from the edit dialog.
+    Deleted(String),
     /// "Open <database>" after saving: show that connection.
     Open(String),
     Dismiss,
@@ -111,8 +114,17 @@ pub struct ConnectionDialog {
     note: Option<String>,
     /// Name of the saved connection, once saved.
     saved: Option<String>,
-    /// Why the settings couldn't be loaded or saved.
+    /// Why the settings couldn't be loaded, saved or deleted.
     error: Option<String>,
+    /// Editing: tables on this connection have drafts not yet applied, so
+    /// it can't be renamed or deleted.
+    drafts_pending: bool,
+    /// Its name before the last save, when that save renamed it.
+    renamed_from: Option<String>,
+    /// Editing: "Delete connection" was pressed and awaits confirmation.
+    confirm_delete: bool,
+    /// The deletion is running.
+    deleting: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,9 +140,11 @@ impl ConnectionDialog {
     }
 
     /// The dialog for the saved connection `name`, filled once its settings
-    /// load. Its name can't change; an empty password keeps the stored one.
-    pub fn edit(name: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// load. An empty password keeps the stored one. With `drafts_pending`
+    /// (drafts on its tables), it can't be renamed or deleted.
+    pub fn edit(name: String, drafts_pending: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::build(Mode::Edit(name.clone()), window, cx);
+        this.drafts_pending = drafts_pending;
         this.loading = true;
         this.advanced = true;
         backend::spawn_in(window, cx, move |b| b.connection_config(&name), |this, result, window, cx| {
@@ -195,6 +209,10 @@ impl ConnectionDialog {
             note: None,
             saved: None,
             error: None,
+            drafts_pending: false,
+            renamed_from: None,
+            confirm_delete: false,
+            deleting: false,
             _subscriptions: subscriptions,
         }
     }
@@ -231,13 +249,14 @@ impl ConnectionDialog {
         input.read(cx).value().trim().to_string()
     }
 
-    /// The name shown when none is typed: the database, else the host.
+    /// The name typed, else (new connection) the database or the host, or
+    /// (editing) the saved name.
     fn display_name(&self, cx: &App) -> String {
-        if let Mode::Edit(name) = &self.mode {
-            return name.clone();
-        }
         let f = &self.fields;
         let name = self.value(&f.name, cx);
+        if let Mode::Edit(saved) = &self.mode {
+            return if name.is_empty() || self.drafts_pending { saved.clone() } else { name };
+        }
         if !name.is_empty() {
             return name;
         }
@@ -408,16 +427,44 @@ impl ConnectionDialog {
             Mode::Edit(n) => Some(n.clone()),
             Mode::New => None,
         };
+        let renamed_from = editing.clone().filter(|old| *old != name);
         backend::spawn(cx, move |b| b.save_connection(&config, editing.as_deref()), move |this, result, cx| {
             match result {
                 Ok(()) => {
-                    this.saved = Some(name);
-                    cx.emit(ConnectionEvent::Saved);
+                    this.saved = Some(name.clone());
+                    this.renamed_from = renamed_from.clone();
+                    if renamed_from.is_some() {
+                        // Later saves edit it under its new name.
+                        this.mode = Mode::Edit(name.clone());
+                    }
+                    cx.emit(ConnectionEvent::Saved { name, renamed_from });
                 }
                 Err(e) => this.error = Some(format!("{e:#}")),
             }
             cx.notify();
         });
+    }
+
+    /// Delete the connection being edited (after confirmation).
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        let Mode::Edit(name) = self.mode.clone() else { return };
+        if self.deleting || self.drafts_pending {
+            return;
+        }
+        self.deleting = true;
+        self.error = None;
+        backend::spawn(cx, move |b| b.delete_connection(&name).map(|()| name), |this, result, cx| {
+            this.deleting = false;
+            match result {
+                Ok(name) => cx.emit(ConnectionEvent::Deleted(name)),
+                Err(e) => {
+                    this.confirm_delete = false;
+                    this.error = Some(format!("{e:#}"));
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
     }
 
     /// Back to an empty form, for another connection.
@@ -451,7 +498,11 @@ impl ConnectionDialog {
         let open = name.to_string();
         let editing = self.editing();
         let (title, note) = if editing {
-            (format!("“{name}” updated"), format!("New sessions use these settings. {note}"))
+            let title = match &self.renamed_from {
+                Some(old) => format!("“{old}” is now “{name}”"),
+                None => format!("“{name}” updated"),
+            };
+            (title, format!("New sessions use these settings. {note}"))
         } else {
             (format!("“{name}” is in your rail"), note.to_string())
         };
@@ -836,9 +887,15 @@ impl ConnectionDialog {
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.editing();
-        let name: AnyElement = if editing {
-            // Renaming isn't supported: the name is shown, not edited.
-            text(self.display_name(cx), 13., MUTED).into_any_element()
+        let name: AnyElement = if editing && self.drafts_pending {
+            // Renaming would strand the drafts on its open tables.
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(text(self.display_name(cx), 13., MUTED))
+                .child(text("Apply or cancel its drafts to rename it.", 11.5, DIM))
+                .into_any_element()
         } else {
             Input::new(&self.fields.name).id("conn-name").h(px(34.)).text_size(px(13.)).into_any_element()
         };
@@ -866,7 +923,10 @@ impl ConnectionDialog {
             .into_any_element()
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.confirm_delete {
+            return self.render_confirm_delete(cx);
+        }
         let has_host = !self.value(&self.fields.host, cx).is_empty();
         let hint = if !has_host {
             "Add a host to save"
@@ -875,16 +935,23 @@ impl ConnectionDialog {
         } else {
             "You can save without testing"
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .mt_auto()
-            .px(px(22.))
-            .py(px(14.))
-            .border_t_1()
-            .border_color(c(DIVIDER))
+        let can_delete = self.editing() && !self.loading && !self.drafts_pending;
+        footer_bar()
             .child(btn("conn-cancel", "Cancel").h(px(32.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
+            .when(self.editing(), |d| {
+                d.child(
+                    btn_ghost("conn-delete", "Delete connection…")
+                        .text_color(c(RED_SOFT))
+                        .opacity(if can_delete { 1. } else { 0.5 })
+                        .when(self.drafts_pending, |b| b.tooltip("Apply or cancel its drafts to delete it."))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if can_delete {
+                                this.confirm_delete = true;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(div().ml_auto().child(text(hint, 11.5, DIM)))
             .child(
                 btn_primary("conn-save", if self.editing() { "Save changes  ⌘↵" } else { "Save connection  ⌘↵" })
@@ -892,6 +959,42 @@ impl ConnectionDialog {
                     .opacity(if has_host && !self.loading { 1. } else { 0.5 })
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
+            .into_any_element()
+    }
+
+    /// The footer asking to confirm a deletion.
+    fn render_confirm_delete(&self, cx: &mut Context<Self>) -> AnyElement {
+        let name = match &self.mode {
+            Mode::Edit(name) => name.clone(),
+            Mode::New => String::new(),
+        };
+        footer_bar()
+            .bg(ca(RED << 8 | 0x0F))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .child(text(format!("Delete “{name}”?"), 12.5, STRONG).font_weight(FontWeight::MEDIUM))
+                    .child(text("Its settings and saved password are removed. The database itself is untouched.", 11.5, MUTED)),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .gap(px(8.))
+                    .child(btn("conn-delete-cancel", "Keep it").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_delete = false;
+                        cx.notify();
+                    })))
+                    .child(
+                        btn_danger("conn-delete-confirm", if self.deleting { "Deleting…" } else { "Delete" })
+                            .h(px(32.))
+                            .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1401,6 +1504,19 @@ fn docker_ps() -> Option<String> {
         }
     }
     None
+}
+
+/// The dialog's bottom bar.
+fn footer_bar() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .mt_auto()
+        .px(px(22.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(c(DIVIDER))
 }
 
 #[cfg(test)]

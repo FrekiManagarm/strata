@@ -194,6 +194,52 @@ impl Tabs {
         self.focus = Side::Left;
     }
 
+    /// Point every tab on the connection `old` at `new` (a renamed
+    /// connection), keeping the tabs where they are.
+    pub fn rename_connection(&mut self, old: &str, new: &str) {
+        let fix = |t: &mut TableRef| {
+            if t.connection == old {
+                t.connection = new.to_string();
+            }
+        };
+        self.left.iter_mut().for_each(fix);
+        self.right.iter_mut().for_each(fix);
+        fix(&mut self.left_active);
+        self.right_active.as_mut().map(fix);
+    }
+
+    /// The tabs without those on the connection `name` (a deleted
+    /// connection), or `None` when none would be left.
+    pub fn without_connection(&self, name: &str) -> Option<Tabs> {
+        let keep = |tabs: &[TableRef]| tabs.iter().filter(|t| t.connection != name).cloned().collect::<Vec<_>>();
+        let (left, right) = (keep(&self.left), keep(&self.right));
+        let kept = |active: &TableRef, tabs: &[TableRef]| {
+            if tabs.contains(active) { Some(active.clone()) } else { tabs.first().cloned() }
+        };
+        let mut tabs = match (left.is_empty(), right.is_empty()) {
+            (true, true) => return None,
+            // Only right tabs remain: they come back left.
+            (true, false) => Tabs {
+                left_active: self.right_active.as_ref().and_then(|a| kept(a, &right)).unwrap_or_else(|| right[0].clone()),
+                left: right,
+                right: vec![],
+                right_active: None,
+                focus: Side::Left,
+            },
+            (false, _) => Tabs {
+                left_active: kept(&self.left_active, &left).unwrap_or_else(|| left[0].clone()),
+                right_active: self.right_active.as_ref().and_then(|a| kept(a, &right)),
+                left,
+                right,
+                focus: self.focus,
+            },
+        };
+        if !tabs.split() {
+            tabs.focus = Side::Left;
+        }
+        Some(tabs)
+    }
+
     /// Exchange the two panes' tabs.
     pub fn swap(&mut self) {
         let Some(right_active) = self.right_active.take() else { return };
@@ -209,6 +255,52 @@ mod tests {
 
     fn t(name: &str) -> TableRef {
         TableRef::new("public", name)
+    }
+
+    fn on(connection: &str, name: &str) -> TableRef {
+        t(name).on(connection)
+    }
+
+    #[test]
+    fn renaming_a_connection_keeps_its_tabs_in_place() {
+        let mut tabs = Tabs::new(on("a", "users"));
+        tabs.open(on("b", "orders"));
+        tabs.show_right(on("a", "plans"));
+        tabs.rename_connection("a", "z");
+        assert_eq!(tabs.left, [on("z", "users"), on("b", "orders")]);
+        assert_eq!(tabs.left_active, on("b", "orders"));
+        assert_eq!(tabs.right, [on("z", "plans")]);
+        assert_eq!(tabs.right_active, Some(on("z", "plans")));
+    }
+
+    #[test]
+    fn deleting_a_connection_closes_its_tabs() {
+        let mut tabs = Tabs::new(on("a", "users"));
+        tabs.open(on("b", "orders"));
+        tabs.open(on("a", "plans"));
+        tabs.show_right(on("b", "events"));
+        tabs.focus = Side::Right;
+
+        let rest = tabs.without_connection("a").unwrap();
+        assert_eq!(rest.left, [on("b", "orders")]);
+        assert_eq!(rest.left_active, on("b", "orders"), "the active tab was closed: a neighbour");
+        assert_eq!(rest.right_active, Some(on("b", "events")));
+        assert_eq!(rest.focus, Side::Right);
+
+        // Only the right pane survives: it comes back left, unsplit.
+        let rest = tabs.without_connection("b").unwrap();
+        assert_eq!(rest.left, [on("a", "users"), on("a", "plans")]);
+        assert_eq!(rest.left_active, on("a", "plans"));
+        assert!(!rest.split());
+        assert_eq!(rest.focus, Side::Left);
+
+        let mut right_only = Tabs::new(on("a", "users"));
+        right_only.show_right(on("b", "events"));
+        let rest = right_only.without_connection("a").unwrap();
+        assert_eq!((&rest.left[..], &rest.left_active), (&[on("b", "events")][..], &on("b", "events")));
+        assert!(!rest.split());
+
+        assert!(Tabs::new(on("a", "users")).without_connection("a").is_none(), "nothing left");
     }
 
     #[test]
