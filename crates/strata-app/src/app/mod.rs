@@ -94,7 +94,8 @@ impl Workspace {
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
 
-        Self {
+        #[allow(unused_mut)]
+        let mut this = Self {
             focus,
             route: Route::Data,
             sidebar,
@@ -108,6 +109,25 @@ impl Workspace {
             overlay: None,
             update,
             _subscriptions: subscriptions,
+        };
+        #[cfg(debug_assertions)]
+        this.dev_open(window, cx);
+        this
+    }
+
+    /// Debug builds: `STRATA_DEV_OPEN=connection` opens the new-connection
+    /// dialog at launch, `STRATA_DEV_OPEN=edit:<name>` the edit dialog (to
+    /// capture screenshots without driving the UI).
+    #[cfg(debug_assertions)]
+    fn dev_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match std::env::var("STRATA_DEV_OPEN").ok().as_deref() {
+            Some("connection") => self.open_connection(window, cx),
+            Some(other) => {
+                if let Some(name) = other.strip_prefix("edit:") {
+                    self.edit_connection(name.to_string(), window, cx);
+                }
+            }
+            None => {}
         }
     }
 
@@ -140,6 +160,14 @@ impl Workspace {
 
     fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let dialog = cx.new(|cx| ConnectionDialog::new(window, cx));
+        cx.subscribe_in(&dialog, window, Self::on_connection).detach();
+        self.overlay = Some(Overlay::Connection(dialog));
+        cx.notify();
+    }
+
+    fn edit_connection(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
+        let drafts_pending = self.data.read(cx).has_drafts_on(&name);
+        let dialog = cx.new(|cx| ConnectionDialog::edit(name, drafts_pending, window, cx));
         cx.subscribe_in(&dialog, window, Self::on_connection).detach();
         self.overlay = Some(Overlay::Connection(dialog));
         cx.notify();
@@ -221,6 +249,7 @@ impl Workspace {
                 }
             }
             SidebarEvent::NewConnection => self.open_connection(window, cx),
+            SidebarEvent::EditConnection(name) => self.edit_connection(name.clone(), window, cx),
             SidebarEvent::OpenPalette => self.open_palette(window, cx),
             SidebarEvent::CatalogChanged => {
                 let catalog = self.sidebar.read(cx).catalog().to_vec();
@@ -377,7 +406,25 @@ impl Workspace {
 
     fn on_connection(&mut self, _: &Entity<ConnectionDialog>, event: &ConnectionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ConnectionEvent::Saved => {
+            ConnectionEvent::Saved { name, renamed_from } => {
+                if let Some(old) = renamed_from {
+                    self.data.update(cx, |v, cx| v.rename_connection(old, name, cx));
+                    self.sidebar.update(cx, |s, cx| s.rename_connection(old, name, cx));
+                    if self.console.read(cx).connection() == old {
+                        self.console.update(cx, |v, _| v.set_connection(name.clone()));
+                    }
+                }
+                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.agents.update(cx, |a, cx| a.reload(cx));
+            }
+            ConnectionEvent::Deleted(name) => {
+                self.close_overlay(window, cx);
+                self.data.update(cx, |v, cx| v.forget_connection(name, window, cx));
+                self.sidebar.update(cx, |s, cx| s.forget_connection(name, cx));
+                if self.console.read(cx).connection() == name {
+                    // Back to the default connection.
+                    self.console.update(cx, |v, _| v.set_connection(String::new()));
+                }
                 self.sidebar.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }

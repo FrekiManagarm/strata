@@ -1,9 +1,8 @@
 //! Saved connections: settings in a TOML file, passwords in the system
 //! keychain. The file never contains a secret.
 //!
-//! The connection form fills the basic fields. `password_command`,
-//! `password_ttl_secs`, `project` and `statement_timeout_secs` are set by
-//! hand in the file for now, and saving from the form keeps them.
+//! The connection form shows and saves every setting; the file can also be
+//! edited by hand.
 //!
 //! File: `~/Library/Application Support/dev.strata.Strata/connections.toml`
 //! on macOS (the platform's config directory elsewhere, or
@@ -11,6 +10,7 @@
 
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
@@ -68,6 +68,7 @@ impl SavedConnection {
             bail!("Give the connection a name.");
         }
         let port = if config.port.trim().is_empty() { "5432" } else { config.port.trim() };
+        let password_command = Some(config.password_command.trim().to_string()).filter(|c| !c.is_empty());
         Ok(Self {
             name: name.to_string(),
             host: config.host.trim().to_string(),
@@ -76,11 +77,31 @@ impl SavedConnection {
             user: config.user.trim().to_string(),
             environment: Some(config.environment.tag().to_string()),
             read_only: config.read_only || config.environment.forces_read_only(),
-            password_command: None,
-            password_ttl_secs: 0,
-            project: None,
-            statement_timeout_secs: None,
+            password_command: password_command.clone(),
+            // An expiry only applies to a command's password.
+            password_ttl_secs: if password_command.is_some() { config.password_ttl_secs } else { 0 },
+            project: Some(config.project.trim().to_string()).filter(|p| !p.is_empty()),
+            statement_timeout_secs: config.statement_timeout_secs.filter(|s| *s > 0),
         })
+    }
+
+    /// The settings as the connection form shows them. The password stays
+    /// in the keychain: the form leaves it empty to keep it.
+    pub fn to_config(&self) -> ConnectionConfig {
+        ConnectionConfig {
+            name: self.name.clone(),
+            host: self.host.clone(),
+            port: self.port.to_string(),
+            database: self.database.clone(),
+            user: self.user.clone(),
+            environment: self.environment(),
+            read_only: self.read_only(),
+            password_command: self.password_command.clone().unwrap_or_default(),
+            password_ttl_secs: self.password_ttl_secs,
+            project: self.project.clone().unwrap_or_default(),
+            statement_timeout_secs: self.statement_timeout_secs,
+            ..ConnectionConfig::default()
+        }
     }
 }
 
@@ -90,8 +111,42 @@ struct File {
     connections: Vec<SavedConnection>,
 }
 
+/// Where passwords live: the system keychain, or memory in tests.
+pub trait Secrets: Send + Sync {
+    /// The password stored for `name`, or empty if there is none.
+    fn get(&self, name: &str) -> Result<String>;
+    fn set(&self, name: &str, password: &str) -> Result<()>;
+    /// Forget the password of `name`. Nothing stored is fine.
+    fn delete(&self, name: &str) -> Result<()>;
+}
+
+/// The system keychain, one entry per connection name.
+struct Keychain;
+
+impl Secrets for Keychain {
+    fn get(&self, name: &str) -> Result<String> {
+        match keychain_entry(name)?.get_password() {
+            Ok(p) => Ok(p),
+            Err(keyring::Error::NoEntry) => Ok(String::new()),
+            Err(e) => Err(e).context("reading the password from the keychain"),
+        }
+    }
+
+    fn set(&self, name: &str, password: &str) -> Result<()> {
+        keychain_entry(name)?.set_password(password).context("saving the password to the keychain")
+    }
+
+    fn delete(&self, name: &str) -> Result<()> {
+        match keychain_entry(name)?.delete_credential() {
+            Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e).context("removing the password from the keychain"),
+        }
+    }
+}
+
 pub struct Store {
     path: PathBuf,
+    secrets: Arc<dyn Secrets>,
 }
 
 impl Store {
@@ -108,10 +163,16 @@ impl Store {
         Ok(Self::in_dir(dir))
     }
 
-    /// The store kept in `dir`.
+    /// The store kept in `dir`, with passwords in the system keychain.
     pub fn in_dir(dir: impl Into<PathBuf>) -> Self {
+        Self::with_secrets(dir, Arc::new(Keychain))
+    }
+
+    /// The store kept in `dir`, with passwords in `secrets`.
+    pub fn with_secrets(dir: impl Into<PathBuf>, secrets: Arc<dyn Secrets>) -> Self {
         Self {
             path: dir.into().join("connections.toml"),
+            secrets,
         }
     }
 
@@ -124,21 +185,61 @@ impl Store {
         Ok(file.connections)
     }
 
-    /// Add or replace (by name) a connection, and store its password in the
-    /// keychain when one is given. Settings the form doesn't show are kept
-    /// from the previous version of the connection.
-    pub fn save(&self, mut connection: SavedConnection, password: &str) -> Result<()> {
+    /// Add a connection (`editing: None`), or replace the one named
+    /// `editing`, in place. A new name renames it, and its stored password
+    /// moves with it. A password given goes to the keychain; an empty one
+    /// keeps the stored password.
+    pub fn save(&self, connection: SavedConnection, password: &str, editing: Option<&str>) -> Result<()> {
         let mut connections = self.list()?;
-        if let Some(old) = connections.iter().find(|c| c.name == connection.name) {
-            keep_file_only_settings(&mut connection, old);
-        }
-        connections.retain(|c| c.name != connection.name);
+        let position = |name: &str| connections.iter().position(|c| c.name == name);
+        let taken = || anyhow!("A connection named “{}” already exists. Pick another name.", connection.name);
+        let (slot, renamed_from) = match editing {
+            None if position(&connection.name).is_some() => return Err(taken()),
+            None => (None, None),
+            Some(old) => {
+                let slot = position(old).ok_or_else(|| anyhow!("No saved connection named “{old}”."))?;
+                if old == connection.name {
+                    (Some(slot), None)
+                } else if position(&connection.name).is_some() {
+                    return Err(taken());
+                } else {
+                    (Some(slot), Some(old.to_string()))
+                }
+            }
+        };
+        // The new entry is written before the file and the old one removed
+        // after it: a failure in between never loses the password.
+        let password = match (&renamed_from, password.is_empty()) {
+            (Some(old), true) => self.secrets.get(old)?,
+            _ => password.to_string(),
+        };
         if !password.is_empty() {
-            keychain_entry(&connection.name)?
-                .set_password(password)
-                .context("saving the password to the keychain")?;
+            self.secrets.set(&connection.name, &password)?;
         }
-        connections.push(connection);
+        match slot {
+            Some(i) => connections[i] = connection,
+            None => connections.push(connection),
+        }
+        self.write(connections)?;
+        if let Some(old) = renamed_from {
+            self.secrets.delete(&old)?;
+        }
+        Ok(())
+    }
+
+    /// Remove the connection `name` and its stored password.
+    pub fn remove(&self, name: &str) -> Result<()> {
+        let mut connections = self.list()?;
+        let before = connections.len();
+        connections.retain(|c| c.name != name);
+        if connections.len() == before {
+            bail!("No saved connection named “{name}”.");
+        }
+        self.write(connections)?;
+        self.secrets.delete(name)
+    }
+
+    fn write(&self, connections: Vec<SavedConnection>) -> Result<()> {
         let text = toml::to_string_pretty(&File { connections })?;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
@@ -152,22 +253,8 @@ impl Store {
 
     /// The password stored for `name`, or empty if there is none.
     pub fn password(&self, name: &str) -> Result<String> {
-        match keychain_entry(name)?.get_password() {
-            Ok(p) => Ok(p),
-            Err(keyring::Error::NoEntry) => Ok(String::new()),
-            Err(e) => Err(e).context("reading the password from the keychain"),
-        }
+        self.secrets.get(name)
     }
-}
-
-/// Copy into `new` the settings only the file can set.
-fn keep_file_only_settings(new: &mut SavedConnection, old: &SavedConnection) {
-    new.password_command = new.password_command.take().or_else(|| old.password_command.clone());
-    if new.password_ttl_secs == 0 {
-        new.password_ttl_secs = old.password_ttl_secs;
-    }
-    new.project = new.project.take().or_else(|| old.project.clone());
-    new.statement_timeout_secs = new.statement_timeout_secs.or(old.statement_timeout_secs);
 }
 
 fn keychain_entry(name: &str) -> Result<keyring::Entry> {
@@ -175,7 +262,7 @@ fn keychain_entry(name: &str) -> Result<keyring::Entry> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -207,29 +294,163 @@ mod tests {
         assert_eq!(dev.statement_timeout_secs, None);
     }
 
+    fn form() -> ConnectionConfig {
+        ConnectionConfig {
+            name: "app".into(),
+            host: "db.acme.io".into(),
+            port: "6543".into(),
+            database: "app".into(),
+            user: "me".into(),
+            environment: Environment::Staging,
+            password_command: "  op read op://db/%HOSTNAME%  ".into(),
+            password_ttl_secs: 900,
+            project: " Acme ".into(),
+            statement_timeout_secs: Some(30),
+            ..ConnectionConfig::default()
+        }
+    }
+
+    /// Passwords in memory, so tests never touch the real keychain.
+    #[derive(Default)]
+    pub(crate) struct MemorySecrets(std::sync::Mutex<std::collections::HashMap<String, String>>);
+
+    impl Secrets for MemorySecrets {
+        fn get(&self, name: &str) -> Result<String> {
+            Ok(self.0.lock().unwrap().get(name).cloned().unwrap_or_default())
+        }
+        fn set(&self, name: &str, password: &str) -> Result<()> {
+            self.0.lock().unwrap().insert(name.into(), password.into());
+            Ok(())
+        }
+        fn delete(&self, name: &str) -> Result<()> {
+            self.0.lock().unwrap().remove(name);
+            Ok(())
+        }
+    }
+
+    /// A store in a fresh temporary directory, with in-memory passwords.
+    fn temp_store(tag: &str) -> (Store, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("strata-store-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        (Store::with_secrets(&dir, Arc::new(MemorySecrets::default())), dir)
+    }
+
+    fn names(store: &Store) -> Vec<String> {
+        store.list().unwrap().into_iter().map(|c| c.name).collect()
+    }
+
     #[test]
-    fn saving_from_the_form_keeps_file_only_settings() {
-        let old: SavedConnection = toml::from_str::<File>(
-            r#"
-            [[connection]]
-            name = "prod"
-            host = "db"
-            port = 5432
-            database = "app"
-            user = "me"
-            password_command = "op read op://db/pw"
-            project = "Acme"
-            statement_timeout_secs = 30
-        "#,
-        )
-        .unwrap()
-        .connections
-        .remove(0);
-        let mut new = SavedConnection { host: "db2".into(), password_command: None, project: None, statement_timeout_secs: None, ..old.clone() };
-        keep_file_only_settings(&mut new, &old);
-        assert_eq!(new.host, "db2");
-        assert_eq!(new.password_command.as_deref(), Some("op read op://db/pw"));
-        assert_eq!(new.project.as_deref(), Some("Acme"));
-        assert_eq!(new.statement_timeout_secs, Some(30));
+    fn renaming_moves_the_connection_and_its_password() {
+        let (store, dir) = temp_store("rename");
+        for name in ["first", "app", "last"] {
+            let config = ConnectionConfig { name: name.into(), ..form() };
+            store.save(SavedConnection::from_config(&config).unwrap(), &format!("pw-{name}"), None).unwrap();
+        }
+        let renamed = ConnectionConfig { name: "renamed".into(), project: "Moved".into(), ..form() };
+        store.save(SavedConnection::from_config(&renamed).unwrap(), "", Some("app")).unwrap();
+        assert_eq!(names(&store), ["first", "renamed", "last"], "renamed in place");
+        assert_eq!(store.list().unwrap()[1].project.as_deref(), Some("Moved"), "other edits saved too");
+        assert_eq!(store.password("renamed").unwrap(), "pw-app", "the password follows");
+        assert_eq!(store.password("app").unwrap(), "", "nothing left under the old name");
+
+        // A password typed while renaming replaces the stored one.
+        let again = ConnectionConfig { name: "again".into(), ..form() };
+        store.save(SavedConnection::from_config(&again).unwrap(), "typed", Some("renamed")).unwrap();
+        assert_eq!(store.password("again").unwrap(), "typed");
+        assert_eq!(store.password("renamed").unwrap(), "");
+
+        // The new name must be free, and nothing changes when it isn't.
+        let clash = ConnectionConfig { name: "first".into(), ..form() };
+        let err = store.save(SavedConnection::from_config(&clash).unwrap(), "", Some("again")).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(names(&store), ["first", "again", "last"]);
+        assert_eq!(store.password("first").unwrap(), "pw-first");
+        assert_eq!(store.password("again").unwrap(), "typed");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn removing_forgets_the_settings_and_the_password() {
+        let (store, dir) = temp_store("remove");
+        for name in ["keep", "drop"] {
+            let config = ConnectionConfig { name: name.into(), ..form() };
+            store.save(SavedConnection::from_config(&config).unwrap(), "pw", None).unwrap();
+        }
+        store.remove("drop").unwrap();
+        assert_eq!(names(&store), ["keep"]);
+        assert_eq!(store.password("drop").unwrap(), "");
+        assert_eq!(store.password("keep").unwrap(), "pw");
+        assert!(store.remove("drop").unwrap_err().to_string().contains("drop"), "already gone");
+        // The name is free again.
+        let back = ConnectionConfig { name: "drop".into(), ..form() };
+        store.save(SavedConnection::from_config(&back).unwrap(), "", None).unwrap();
+        assert_eq!(names(&store), ["keep", "drop"]);
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn every_form_setting_is_saved_and_read_back() {
+        let saved = SavedConnection::from_config(&form()).unwrap();
+        assert_eq!(saved.password_command.as_deref(), Some("op read op://db/%HOSTNAME%"));
+        assert_eq!(saved.password_ttl_secs, 900);
+        assert_eq!(saved.project.as_deref(), Some("Acme"));
+        assert_eq!(saved.statement_timeout_secs, Some(30));
+        assert_eq!(saved.port, 6543);
+
+        let back = saved.to_config();
+        assert_eq!(back.password_command, "op read op://db/%HOSTNAME%");
+        assert_eq!((back.password_ttl_secs, back.project.as_str()), (900, "Acme"));
+        assert_eq!(back.statement_timeout_secs, Some(30));
+        assert_eq!((back.port.as_str(), back.environment), ("6543", Environment::Staging));
+        assert!(back.password.is_empty(), "the password never leaves the keychain this way");
+    }
+
+    #[test]
+    fn empty_form_settings_mean_none() {
+        let saved = SavedConnection::from_config(&ConnectionConfig {
+            password_command: "  ".into(),
+            password_ttl_secs: 600,
+            project: String::new(),
+            statement_timeout_secs: Some(0),
+            ..form()
+        })
+        .unwrap();
+        assert_eq!(saved.password_command, None);
+        assert_eq!(saved.password_ttl_secs, 0, "an expiry means nothing without a command");
+        assert_eq!(saved.project, None);
+        assert_eq!(saved.statement_timeout_secs, None, "0 is no limit");
+    }
+
+    #[test]
+    fn a_new_connection_never_replaces_an_existing_one() {
+        let (store, dir) = temp_store("dup");
+        store.save(SavedConnection::from_config(&form()).unwrap(), "", None).unwrap();
+        let again = SavedConnection::from_config(&ConnectionConfig { host: "other".into(), ..form() }).unwrap();
+        let err = store.save(again, "", None).unwrap_err().to_string();
+        assert!(err.contains("already exists"), "{err}");
+        assert_eq!(store.list().unwrap()[0].host, "db.acme.io");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn editing_replaces_every_setting_in_place() {
+        let (store, dir) = temp_store("edit");
+        let other = ConnectionConfig { name: "first".into(), ..form() };
+        store.save(SavedConnection::from_config(&other).unwrap(), "", None).unwrap();
+        store.save(SavedConnection::from_config(&form()).unwrap(), "", None).unwrap();
+
+        // Clearing a setting in the form clears it in the file.
+        let edited = ConnectionConfig { password_command: String::new(), project: String::new(), statement_timeout_secs: None, ..form() };
+        store.save(SavedConnection::from_config(&edited).unwrap(), "", Some("app")).unwrap();
+        let list = store.list().unwrap();
+        assert_eq!(list.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["first", "app"], "order kept");
+        assert_eq!(list[1].password_command, None);
+        assert_eq!(list[1].project, None);
+        assert_eq!(list[1].statement_timeout_secs, None);
+
+        // The edited connection must exist.
+        let ghost = SavedConnection::from_config(&ConnectionConfig { name: "ghost".into(), ..form() }).unwrap();
+        assert!(store.save(ghost, "", Some("ghost")).unwrap_err().to_string().contains("ghost"));
+        fs::remove_dir_all(dir).ok();
     }
 }

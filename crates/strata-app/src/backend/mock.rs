@@ -29,6 +29,8 @@ struct State {
     catalog: Vec<CatalogNode>,
     sessions: Vec<AgentSession>,
     access: Vec<AgentAccessEntry>,
+    /// Settings of the connections saved or edited through the form.
+    configs: Vec<ConnectionConfig>,
 }
 
 pub struct MockBackend {
@@ -55,6 +57,7 @@ impl MockBackend {
                 catalog: fixtures::catalog(),
                 sessions: fixtures::sessions(),
                 access,
+                configs: vec![],
             }),
         }
     }
@@ -370,7 +373,9 @@ impl Backend for MockBackend {
                 bail!("the SSH tunnel needs a bastion host, a user and a private key");
             }
         }
-        if config.password.is_empty() {
+        // Editing keeps the stored password; a command prints one.
+        let known = self.connection_config(&config.name).is_ok();
+        if config.password.is_empty() && config.password_command.trim().is_empty() && !known {
             bail!("FATAL: password authentication failed for user \"{}\"", config.user);
         }
         Ok(ServerInfo {
@@ -380,14 +385,70 @@ impl Backend for MockBackend {
         })
     }
 
-    fn save_connection(&self, config: &ConnectionConfig) -> Result<()> {
+    fn connection_config(&self, name: &str) -> Result<ConnectionConfig> {
+        let state = self.state();
+        if let Some(config) = state.configs.iter().find(|c| c.name == name) {
+            return Ok(ConnectionConfig { password: String::new(), ..config.clone() });
+        }
+        // A fixture connection: plausible settings from its explorer node.
+        let node = state
+            .catalog
+            .iter()
+            .find(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == name)
+            .ok_or_else(|| anyhow!("No saved connection named “{name}”."))?;
+        let NodeKind::Connection(environment) = node.kind else { unreachable!() };
+        Ok(ConnectionConfig {
+            name: name.into(),
+            host: if environment == Environment::Local { "localhost".into() } else { format!("{name}.db.internal") },
+            port: "5432".into(),
+            database: node.children.first().map(|d| d.label.clone()).unwrap_or_else(|| "postgres".into()),
+            user: "strata".into(),
+            environment,
+            read_only: environment.forces_read_only() || node.meta.contains("read-only"),
+            ..ConnectionConfig::default()
+        })
+    }
+
+    fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()> {
         let mut state = self.state();
+        let exists = state.catalog.iter().any(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == config.name);
+        let is_connection = |n: &CatalogNode, name: &str| matches!(n.kind, NodeKind::Connection(_)) && n.label == name;
+        match editing {
+            None if exists => bail!("A connection named “{}” already exists. Pick another name.", config.name),
+            Some(old) if old != config.name => {
+                if exists {
+                    bail!("A connection named “{}” already exists. Pick another name.", config.name);
+                }
+                let node = state
+                    .catalog
+                    .iter_mut()
+                    .find(|n| is_connection(n, old))
+                    .ok_or_else(|| anyhow!("No saved connection named “{old}”."))?;
+                node.label = config.name.clone();
+                node.id = format!("c:{}", config.name);
+                state.configs.retain(|c| c.name != old);
+                for entry in state.access.iter_mut().filter(|e| e.connection == old) {
+                    entry.connection = config.name.clone();
+                }
+            }
+            Some(old) if !exists => bail!("No saved connection named “{old}”."),
+            _ => {}
+        }
         let env = config.environment;
         let tag = if config.read_only {
             format!("{} · read-only", env.tag())
         } else {
             env.tag().to_string()
         };
+        state.configs.retain(|c| c.name != config.name);
+        state.configs.push(ConnectionConfig { password: String::new(), ..config.clone() });
+        if editing.is_some() {
+            if let Some(node) = state.catalog.iter_mut().find(|n| n.label == config.name) {
+                node.kind = NodeKind::Connection(env);
+                node.meta = tag;
+            }
+            return Ok(());
+        }
         state.catalog.push(
             CatalogNode::new(format!("c:{}", config.name), config.name.clone(), NodeKind::Connection(env))
                 .meta(tag)
@@ -402,6 +463,18 @@ impl Backend for MockBackend {
             environment: env,
             access: Access::Read,
         });
+        Ok(())
+    }
+
+    fn delete_connection(&self, name: &str) -> Result<()> {
+        let mut state = self.state();
+        let before = state.catalog.len();
+        state.catalog.retain(|n| !(matches!(n.kind, NodeKind::Connection(_)) && n.label == name));
+        if state.catalog.len() == before {
+            bail!("No saved connection named “{name}”.");
+        }
+        state.configs.retain(|c| c.name != name);
+        state.access.retain(|e| e.connection != name);
         Ok(())
     }
 
