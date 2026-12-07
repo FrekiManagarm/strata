@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow, bail};
 use strata_db::{ConnectParams, Db, Secret};
 
-use super::store::{SavedConnection, Store};
+use super::store::{SavedConnection, SavedSsh, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::{CatalogNode, NodeKind};
@@ -79,6 +79,7 @@ impl PgBackend {
             user: saved.user.clone(),
             password,
             statement_timeout_secs: saved.statement_timeout_secs,
+            ssh: saved.ssh.as_ref().map(SavedSsh::params),
         };
         Ok((saved, params))
     }
@@ -277,6 +278,7 @@ impl Backend for PgBackend {
             user: saved.user,
             password,
             statement_timeout_secs: saved.statement_timeout_secs,
+            ssh: saved.ssh.as_ref().map(SavedSsh::params),
         })?)
     }
 
