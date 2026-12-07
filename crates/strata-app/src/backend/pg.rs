@@ -53,15 +53,7 @@ impl PgBackend {
     /// The saved connection named `name` (empty: the first one) and how to
     /// reach it.
     fn connection(&self, name: &str) -> Result<(SavedConnection, ConnectParams)> {
-        let connections = self.store.list()?;
-        let saved = if name.is_empty() {
-            connections.into_iter().next().ok_or_else(|| anyhow!("No connection yet. Add one with “New connection”."))?
-        } else {
-            connections
-                .into_iter()
-                .find(|c| c.name == name)
-                .ok_or_else(|| anyhow!("No saved connection named “{name}”."))?
-        };
+        let saved = self.saved(name)?;
         let password = if let Some(command) = &saved.password_command {
             Secret::Command {
                 command: command.clone(),
@@ -89,6 +81,33 @@ impl PgBackend {
             statement_timeout_secs: saved.statement_timeout_secs,
         };
         Ok((saved, params))
+    }
+
+    /// The saved connection named `name` (empty: the first one).
+    fn saved(&self, name: &str) -> Result<SavedConnection> {
+        let connections = self.store.list()?;
+        if name.is_empty() {
+            connections.into_iter().next().ok_or_else(|| anyhow!("No connection yet. Add one with “New connection”."))
+        } else {
+            connections.into_iter().find(|c| c.name == name).ok_or_else(|| anyhow!("No saved connection named “{name}”."))
+        }
+    }
+
+    /// The password a connection test uses: the command when there is one
+    /// (always run), else the typed password, else (editing a saved
+    /// connection with the field left empty) the stored one.
+    fn test_secret(&self, config: &ConnectionConfig, saved: &SavedConnection) -> Result<Secret> {
+        if let Some(command) = &saved.password_command {
+            return Ok(Secret::Command { command: command.clone(), ttl_secs: 0 });
+        }
+        if !config.password.is_empty() || self.saved(&saved.name).is_err() {
+            return Ok(Secret::Plain(config.password.clone()));
+        }
+        let cached = self.passwords.lock().unwrap().get(&saved.name).cloned();
+        Ok(Secret::Plain(match cached {
+            Some(p) => p,
+            None => self.store.password(&saved.name)?,
+        }))
     }
 
     fn record(&self, sql: &str, outcome: &QueryOutcome) {
@@ -249,13 +268,7 @@ impl Backend for PgBackend {
 
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
         let saved = SavedConnection::from_config(config)?;
-        let password = match saved.password_command {
-            Some(command) => Secret::Command {
-                command,
-                ttl_secs: 0,
-            },
-            None => Secret::Plain(config.password.clone()),
-        };
+        let password = self.test_secret(config, &saved)?;
         Ok(self.db.test(&ConnectParams {
             name: format!("{} (test)", saved.name),
             host: saved.host,
@@ -267,14 +280,39 @@ impl Backend for PgBackend {
         })?)
     }
 
-    fn save_connection(&self, config: &ConnectionConfig) -> Result<()> {
+    fn connection_config(&self, name: &str) -> Result<ConnectionConfig> {
+        let saved = self.saved(name)?;
+        Ok(saved.to_config())
+    }
+
+    fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()> {
         let saved = SavedConnection::from_config(config)?;
         let name = saved.name.clone();
-        self.store.save(saved, &config.password)?;
+        self.store.save(saved, &config.password, editing)?;
+        if let Some(old) = editing.filter(|old| *old != name) {
+            // Renamed: what was cached under the old name moves or goes.
+            let cached = self.passwords.lock().unwrap().remove(old);
+            if let Some(p) = cached {
+                self.passwords.lock().unwrap().insert(name.clone(), p);
+            }
+            let access = self.access.lock().unwrap().remove(old);
+            if let Some(a) = access {
+                self.access.lock().unwrap().insert(name.clone(), a);
+            }
+            self.db.forget(old);
+        }
         if !config.password.is_empty() {
             self.passwords.lock().unwrap().insert(name.clone(), config.password.clone());
         }
         self.db.forget(&name);
+        Ok(())
+    }
+
+    fn delete_connection(&self, name: &str) -> Result<()> {
+        self.store.remove(name)?;
+        self.passwords.lock().unwrap().remove(name);
+        self.access.lock().unwrap().remove(name);
+        self.db.forget(name);
         Ok(())
     }
 
@@ -393,13 +431,81 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
+    #[test]
+    fn editing_loads_and_saves_every_setting() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let config = backend.connection_config("prod-db").unwrap();
+        assert_eq!((config.password_command.as_str(), config.environment), ("echo x", strata_core::connection::Environment::Prod));
+        assert!(config.password.is_empty());
+        assert!(backend.connection_config("nope").is_err());
+
+        let edited = ConnectionConfig { project: "Acme".into(), statement_timeout_secs: Some(5), ..config.clone() };
+        backend.save_connection(&edited, Some("prod-db")).unwrap();
+        let again = backend.connection_config("prod-db").unwrap();
+        assert_eq!((again.project.as_str(), again.statement_timeout_secs), ("Acme", Some(5)));
+        // A new connection can't take an existing name.
+        assert!(backend.save_connection(&config, None).unwrap_err().to_string().contains("already exists"));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn renaming_and_deleting_carry_the_cached_state() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let config = backend.connection_config("prod-db").unwrap();
+        let dev = "dev".to_string();
+        backend.passwords.lock().unwrap().insert(dev.clone(), "cached".into());
+        backend.set_agent_access(&dev, Access::Draft).unwrap();
+
+        let renamed = ConnectionConfig { name: "renamed".into(), ..backend.connection_config(&dev).unwrap() };
+        backend.save_connection(&renamed, Some(&dev)).unwrap();
+        assert!(backend.connection_config(&dev).is_err(), "the old name is gone");
+        assert_eq!(backend.passwords.lock().unwrap().get("renamed").map(String::as_str), Some("cached"));
+        let access = backend.agent_access();
+        let entry = access.iter().find(|e| e.connection == "renamed").expect("listed under its new name");
+        assert_eq!(entry.access, Access::Draft, "agent access follows the rename");
+        // Renaming onto another connection's name is refused.
+        let clash = ConnectionConfig { name: "prod-db".into(), ..renamed.clone() };
+        assert!(backend.save_connection(&clash, Some("renamed")).unwrap_err().to_string().contains("already exists"));
+
+        backend.delete_connection("renamed").unwrap();
+        assert!(backend.connection_config("renamed").is_err());
+        assert!(backend.passwords.lock().unwrap().get("renamed").is_none());
+        assert!(backend.agent_access().iter().all(|e| e.connection != "renamed"));
+        assert!(backend.delete_connection("renamed").is_err(), "already gone");
+        assert!(backend.connection_config(&config.name).is_ok(), "the others stay");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_test_while_editing_keeps_the_stored_password() {
+        let toml = "[[connection]]\nname = \"kept\"\nhost = \"127.0.0.1\"\nport = 1\ndatabase = \"app\"\nuser = \"me\"\nenvironment = \"local\"\n";
+        let (backend, dir) = offline_backend(toml);
+        backend.passwords.lock().unwrap().insert("kept".into(), "s3cret".into());
+        let mut config = backend.connection_config("kept").unwrap();
+        let secret = |c: &ConnectionConfig| backend.test_secret(c, &SavedConnection::from_config(c).unwrap()).unwrap();
+        assert_eq!(secret(&config), Secret::Plain("s3cret".into()), "empty field: the stored password");
+        config.password = "typed".into();
+        assert_eq!(secret(&config), Secret::Plain("typed".into()));
+        config.password_command = "op read x".into();
+        assert_eq!(secret(&config), Secret::Command { command: "op read x".into(), ttl_secs: 0 });
+        // A new connection with an empty password tests with no password.
+        let new = ConnectionConfig { name: "new".into(), ..backend.connection_config("kept").unwrap() };
+        assert_eq!(secret(&new), Secret::Plain(String::new()));
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
     fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
-        let dir = std::env::temp_dir().join(format!("strata-rules-{}-{}", std::process::id(), toml.len()));
+        // One directory per call: tests run in parallel, and some edit or
+        // remove theirs.
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("strata-rules-{}-{n}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("connections.toml"), toml).unwrap();
-        (PgBackend::with_store(Store::in_dir(&dir)).unwrap(), dir)
+        let secrets = std::sync::Arc::new(super::super::store::tests::MemorySecrets::default());
+        (PgBackend::with_store(Store::with_secrets(&dir, secrets)).unwrap(), dir)
     }
 
     const CONNECTIONS: &str = r#"
@@ -498,12 +604,12 @@ mod tests {
             environment: strata_core::connection::Environment::Local,
             engine: strata_core::connection::Engine::Postgres,
             read_only: false,
-            ssh: None,
+            ..ConnectionConfig::default()
         })
         .unwrap();
         saved.password_command = Some("op read op://vault/db".into());
         // An empty password skips the keychain entirely.
-        store.save(saved, "").unwrap();
+        store.save(saved, "", None).unwrap();
         let text = std::fs::read_to_string(dir.join("connections.toml")).unwrap();
         assert!(!text.to_lowercase().contains("password ="), "{text}");
         assert!(text.contains("password_command"), "commands are not secrets");

@@ -111,9 +111,16 @@ through the `views::CommandTarget` trait.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
-  `password_command`, `password_ttl_secs`, `project` and
-  `statement_timeout_secs` are file-only for now; saving from the form keeps
-  them. A missing or unknown `environment` is prod, and prod is read-only.
+  The connection dialog (`views/connection.rs`) shows and saves every
+  setting. A new connection can't take an existing name; editing (the gear
+  in the schema panel's header) replaces the connection in place, and an
+  empty password field keeps the stored password (a test uses it too).
+  Renaming moves its keychain entry and agent access with it, and its open
+  tabs follow, drafts included. Deleting (from the same dialog, after a
+  confirmation) removes its settings, its password and its tabs. Neither is
+  allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
+  read-only. Debug builds open the dialog at launch with
+  `STRATA_DEV_OPEN=connection` or `STRATA_DEV_OPEN=edit:<name>`.
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
   connection of the last table opened (first saved one by default). Agent

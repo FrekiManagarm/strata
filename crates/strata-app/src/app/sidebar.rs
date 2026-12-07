@@ -30,6 +30,8 @@ pub enum SidebarEvent {
     Navigate(Route),
     OpenTable { table: TableRef, vector: bool },
     NewConnection,
+    /// Edit the saved connection with this name.
+    EditConnection(String),
     OpenPalette,
     /// The catalog was (re)loaded.
     CatalogChanged,
@@ -176,6 +178,28 @@ impl Sidebar {
         self.connection = Some(connection);
         self.database = database;
         self.schema = schema;
+        cx.notify();
+    }
+
+    /// The connection `old` was renamed `new`: keep the panel on it.
+    pub fn rename_connection(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if self.connection.as_deref() == Some(old) {
+            self.connection = Some(new.to_string());
+        }
+        if let Some(t) = self.current.as_mut().filter(|t| t.connection == old) {
+            t.connection = new.to_string();
+        }
+        cx.notify();
+    }
+
+    /// The connection `name` was deleted: the panel moves to another one.
+    pub fn forget_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        if self.connection.as_deref() == Some(name) {
+            (self.connection, self.database, self.schema) = (None, None, None);
+        }
+        if self.current.as_ref().is_some_and(|t| t.connection == name) {
+            self.current = None;
+        }
         cx.notify();
     }
 
@@ -646,20 +670,32 @@ impl Sidebar {
                             .text_size(px(11.))
                             .child(conn.environment.tag()),
                     )
-                    .when(conn.read_only(), |d| {
-                        d.child(
-                            div()
-                                .ml_auto()
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .text_size(px(11.))
-                                .text_color(c(MUTED))
-                                .child(icon(IconName::Lock, 11., MUTED))
-                                .child("Read-only"),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .ml_auto()
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.))
+                            .when(conn.read_only(), |d| {
+                                d.child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(4.))
+                                        .text_size(px(11.))
+                                        .text_color(c(MUTED))
+                                        .child(icon(IconName::Lock, 11., MUTED))
+                                        .child("Read-only"),
+                                )
+                            })
+                            .child({
+                                let name = conn.name().to_string();
+                                row_icon_btn("edit-connection", IconName::Settings2, false)
+                                    .tooltip(tip("Connection settings"))
+                                    .on_click(cx.listener(move |_, _, _, cx| cx.emit(SidebarEvent::EditConnection(name.clone()))))
+                            }),
+                    ),
             )
             .when(scope.database.is_some(), |d| {
                 d.child(

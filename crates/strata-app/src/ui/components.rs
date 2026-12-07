@@ -62,6 +62,11 @@ pub fn btn_primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
     Button::new(id).primary().label(label).h(px(30.)).px(px(12.))
 }
 
+/// Filled destructive action (gpui-kit button).
+pub fn btn_danger(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id).danger().label(label).h(px(30.)).px(px(12.))
+}
+
 /// Borderless small action, for status bars.
 pub fn btn_ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id).ghost().xsmall().label(label)

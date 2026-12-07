@@ -111,7 +111,13 @@ impl Backend for BigTable {
     fn test_connection(&self, _: &ConnectionConfig) -> Result<ServerInfo> {
         bail!("not in this test")
     }
-    fn save_connection(&self, _: &ConnectionConfig) -> Result<()> {
+    fn connection_config(&self, _: &str) -> Result<ConnectionConfig> {
+        bail!("not in this test")
+    }
+    fn save_connection(&self, _: &ConnectionConfig, _: Option<&str>) -> Result<()> {
+        bail!("not in this test")
+    }
+    fn delete_connection(&self, _: &str) -> Result<()> {
         bail!("not in this test")
     }
     fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
@@ -602,5 +608,56 @@ fn ticking_a_value_in_a_column_filter_filters_the_grid(cx: &mut TestAppContext) 
         assert_eq!(v.column_filters.len(), 1);
         assert_eq!(v.column_filters[0].sql(), "name = 'row 1'");
         assert!(v.popup.is_some(), "the popover stays open to tick more");
+    });
+}
+
+fn open_on(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, connection: &str, name: &str, cx: &mut TestAppContext) {
+    let table = TableRef::new("public", name).on(connection);
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.open_table(table, window, cx))).unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_renamed_connection_keeps_its_tabs_and_drafts(cx: &mut TestAppContext) {
+    let (handle, view) = launch(BigTable::default(), cx);
+    open_on(handle, &view, "a", "big", cx);
+    view.update(cx, |v, _| v.changes.toggle_delete("3"));
+    open_on(handle, &view, "b", "big", cx);
+    assert!(view.read_with(cx, |v, _| v.has_drafts_on("a") && !v.has_drafts_on("b")), "parked drafts count");
+
+    view.update(cx, |v, cx| v.rename_connection("a", "z", cx));
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tabs.left, [TableRef::new("public", "big").on("z"), TableRef::new("public", "big").on("b")]);
+        assert!(v.has_drafts_on("z") && !v.has_drafts_on("a"), "the drafts follow");
+    });
+    open_on(handle, &view, "z", "big", cx);
+    view.read_with(cx, |v, _| {
+        assert!(v.changes.is_deleted("3"), "back on screen with its draft");
+        assert_eq!(v.data.as_ref().map(|d| d.table.connection.as_str()), Some("z"), "reloaded under the new name");
+    });
+}
+
+#[gpui_kit::test]
+fn a_deleted_connection_closes_its_tabs(cx: &mut TestAppContext) {
+    let (handle, view) = launch(BigTable::default(), cx);
+    open_on(handle, &view, "a", "big", cx);
+    open_on(handle, &view, "b", "big", cx);
+    open_on(handle, &view, "a", "pair", cx);
+
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.forget_connection("a", window, cx))).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.tabs.left, [TableRef::new("public", "big").on("b")]);
+        assert_eq!(v.table, TableRef::new("public", "big").on("b"), "a remaining tab takes the screen");
+        assert!(v.parked.keys().all(|t| t.connection != "a"));
+    });
+    assert_eq!(loaded(&view, cx), 500);
+
+    cx.update_window(handle, |_, window, cx| view.update(cx, |v, cx| v.forget_connection("b", window, cx))).unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert!(v.blank && v.current_table().is_none(), "nothing left: the blank screen");
+        assert!(v.data.is_none() && v.parked.is_empty());
     });
 }
