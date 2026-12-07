@@ -1,18 +1,10 @@
 # TODO
 
-Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-04.
-
-## En cours
-
-- [ ] **Réglages de connexion** (branche `feat/connection-settings`) : dialogue compact, tous les réglages
-      enregistrés, édition d'une connexion existante.
+Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-07.
 
 ## 1. Connexions : suites
 
-- [ ] Tunnel SSH réel dans `strata-db` (option retirée du formulaire en attendant).
 - [ ] Couleur par connexion (champ `color`, pastille dans l'explorateur), prévue dans le design r08.
-- [ ] Renommer une connexion (déplacer l'entrée du trousseau avec elle).
-- [ ] Supprimer une connexion depuis l'app.
 
 ## 2. Agents : le relais MCP (« build step 6 »)
 

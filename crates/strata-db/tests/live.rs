@@ -48,6 +48,7 @@ fn params() -> Option<ConnectParams> {
         user: p.user,
         password: Secret::Plain(p.password),
         statement_timeout_secs: Some(30),
+        ssh: None,
     })
 }
 
