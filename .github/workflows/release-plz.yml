@@ -1,10 +1,17 @@
 name: Release
 
-# On every push to main:
-# - release-plz keeps a "chore: release" PR open that bumps the workspace
-#   version and CHANGELOG.md from the Conventional Commits since the last tag.
-# - once that PR is merged, release-plz tags `vX.Y.Z` and creates the GitHub
-#   Release, then the jobs below build `strata` per target and attach
+# Work lands on `dev`; `main` only receives `dev`, and that is what releases.
+#
+# On every push to dev:
+# - release-plz keeps a "chore: release" PR open against dev that bumps the
+#   workspace version and CHANGELOG.md from the Conventional Commits since
+#   the last tag.
+# - once that PR is merged (dev holds a version with no tag yet), a PR
+#   "chore: release vX.Y.Z" from dev to main is opened, if none is open.
+#
+# On every push to main (that PR merged):
+# - release-plz tags `vX.Y.Z` and creates the GitHub Release, then the jobs
+#   below build `strata` per target and attach
 #   `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, which the app's
 #   self-update (crates/strata-app/src/app/update.rs) downloads.
 #
@@ -16,7 +23,7 @@ name: Release
 
 on:
   push:
-    branches: [main]
+    branches: [dev, main]
 
 env:
   CARGO_TERM_COLOR: always
@@ -24,7 +31,7 @@ env:
 jobs:
   release:
     name: Tag and GitHub Release
-    if: github.repository_owner == 'FrekiManagarm'
+    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -105,7 +112,7 @@ jobs:
 
   release-pr:
     name: Release PR
-    if: github.repository_owner == 'FrekiManagarm'
+    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -124,3 +131,33 @@ jobs:
           command: release-pr
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  promote:
+    name: Release PR to main
+    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/dev'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Open a PR from dev to main for an untagged version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version *= *"\(.*\)"/\1/p' Cargo.toml)
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "v$version is already released: nothing to promote"
+            exit 0
+          fi
+          open=$(gh pr list --repo "$GITHUB_REPOSITORY" --base main --head dev --state open --json number --jq length)
+          if [ "$open" != "0" ]; then
+            echo "a PR from dev to main is already open"
+            exit 0
+          fi
+          gh pr create --repo "$GITHUB_REPOSITORY" --base main --head dev \
+            --title "chore: release v$version" \
+            --body "Merging this into \`main\` tags \`v$version\`, publishes the GitHub Release and attaches the macOS binaries. See CHANGELOG.md on \`dev\` for what's in it. Use a merge commit."
