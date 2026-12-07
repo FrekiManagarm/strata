@@ -4,7 +4,6 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 ## 1. Connexions : suites
 
-- [ ] Tunnel SSH réel dans `strata-db` (option retirée du formulaire en attendant).
 - [ ] Couleur par connexion (champ `color`, pastille dans l'explorateur), prévue dans le design r08.
 
 ## 2. Agents : le relais MCP (« build step 6 »)

@@ -4,7 +4,7 @@
 //! Left: servers found running on this machine (new connections only), the
 //! address typed in place (a URL pasted into any part is split into its
 //! parts), the name, the environment, then the other settings: read-only,
-//! password command, explorer project and statement timeout.
+//! password command, explorer project, statement timeout and SSH tunnel.
 //! Right: how the connection will look in the rail, what its environment
 //! allows, and a step-by-step connection test.
 
@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
@@ -76,10 +76,14 @@ struct Fields {
     project: Entity<InputState>,
     /// Statement timeout, in seconds.
     timeout: Entity<InputState>,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
 }
 
 impl Fields {
-    fn all(&self) -> [&Entity<InputState>; 10] {
+    fn all(&self) -> [&Entity<InputState>; 14] {
         [
             &self.user,
             &self.password,
@@ -91,6 +95,10 @@ impl Fields {
             &self.command_expiry,
             &self.project,
             &self.timeout,
+            &self.ssh_host,
+            &self.ssh_port,
+            &self.ssh_user,
+            &self.ssh_key,
         ]
     }
 }
@@ -104,6 +112,8 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
+    /// Reach the database through an SSH bastion.
+    ssh: bool,
     advanced: bool,
     /// Editing: the saved settings are still loading.
     loading: bool,
@@ -194,6 +204,10 @@ impl ConnectionDialog {
             command_expiry: field("0", false, false, cx),
             project: field("Optional", false, false, cx),
             timeout: field("No limit", false, false, cx),
+            ssh_host: field("bastion.example.com", false, false, cx),
+            ssh_port: field("22", false, false, cx),
+            ssh_user: field("ubuntu", false, false, cx),
+            ssh_key: field("ssh-agent", false, false, cx),
         };
         Self {
             mode,
@@ -202,6 +216,7 @@ impl ConnectionDialog {
             engine_open: false,
             environment: None,
             read_only: false,
+            ssh: false,
             advanced: false,
             loading: false,
             test: TestState::Idle,
@@ -231,11 +246,16 @@ impl ConnectionDialog {
             (&f.command_expiry, number(Some(config.password_ttl_secs).filter(|s| *s > 0))),
             (&f.project, config.project.clone()),
             (&f.timeout, number(config.statement_timeout_secs)),
+            (&f.ssh_host, config.ssh.as_ref().map(|t| t.host.clone()).unwrap_or_default()),
+            (&f.ssh_port, config.ssh.as_ref().map(|t| t.port.clone()).filter(|p| p != "22").unwrap_or_default()),
+            (&f.ssh_user, config.ssh.as_ref().map(|t| t.user.clone()).unwrap_or_default()),
+            (&f.ssh_key, config.ssh.as_ref().map(|t| t.key_path.clone()).unwrap_or_default()),
         ] {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
         self.environment = Some(config.environment);
         self.read_only = config.read_only;
+        self.ssh = config.ssh.is_some();
         self.test = TestState::Idle;
         self.note = None;
         self.error = None;
@@ -308,8 +328,12 @@ impl ConnectionDialog {
             password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
             project: self.value(&f.project, cx),
             statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
-            // SSH tunnels aren't implemented yet: the option is hidden.
-            ssh: None,
+            ssh: self.ssh.then(|| SshTunnel {
+                host: self.value(&f.ssh_host, cx),
+                port: self.value(&f.ssh_port, cx),
+                user: self.value(&f.ssh_user, cx),
+                key_path: self.value(&f.ssh_key, cx),
+            }),
         })
     }
 
@@ -474,6 +498,7 @@ impl ConnectionDialog {
         }
         self.environment = None;
         self.read_only = false;
+        self.ssh = false;
         self.test = TestState::Idle;
         self.tried = false;
         self.note = None;
@@ -805,6 +830,9 @@ impl ConnectionDialog {
         if !self.value(&f.timeout, cx).is_empty() {
             summary.push("statement timeout");
         }
+        if self.ssh {
+            summary.push("SSH tunnel");
+        }
         let small = |input: &Entity<InputState>, id: &'static str| {
             Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
         };
@@ -880,7 +908,33 @@ impl ConnectionDialog {
                             option_row("Statement timeout")
                                 .child(seconds(&f.timeout, "conn-timeout"))
                                 .child(text("Cancels longer queries on the server.", 11.5, DIM)),
-                        ),
+                        )
+                        .child(
+                            option_row("SSH tunnel")
+                                .child(Switch::new("ssh").checked(self.ssh).on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.ssh = *on;
+                                    this.test = TestState::Idle;
+                                    cx.notify();
+                                })))
+                                .child(text("Reach the database through a bastion host.", 11.5, DIM)),
+                        )
+                        .when(self.ssh, |d| {
+                            d.child(
+                                option_row("Bastion")
+                                    .child(div().flex_1().min_w_0().child(small(&f.ssh_host, "conn-ssh-host")))
+                                    .child(div().w(px(70.)).child(small(&f.ssh_port, "conn-ssh-port"))),
+                            )
+                            .child(option_row("SSH user").child(div().w(px(180.)).child(small(&f.ssh_user, "conn-ssh-user"))))
+                            .child(
+                                option_row("Private key")
+                                    .child(div().flex_1().min_w_0().child(small(&f.ssh_key, "conn-ssh-key"))),
+                            )
+                            .child(text(
+                                "Empty key: the keys of ssh-agent. The bastion must already be in ~/.ssh/known_hosts.",
+                                11.5,
+                                DIM,
+                            ).pl(px(140.)))
+                        }),
                 )
             })
     }
@@ -1286,6 +1340,7 @@ impl Render for ConnectionDialog {
         let left = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(
@@ -1321,7 +1376,10 @@ impl Render for ConnectionDialog {
             );
         let left = match self.saved.clone() {
             Some(name) => left.child(self.render_saved(&name, cx)),
-            None => left.child(self.render_form(cx)).child(self.render_footer(cx)),
+            // The form scrolls; the footer and its Save button stay in view.
+            None => left
+                .child(div().id("conn-form").flex_1().min_h_0().overflow_y_scroll().child(self.render_form(cx)))
+                .child(self.render_footer(cx)),
         };
 
         backdrop("conn-backdrop", 0xB8)
@@ -1334,8 +1392,18 @@ impl Render for ConnectionDialog {
                     .id("conn-dialog")
                     .rounded(px(14.))
                     .max_h_full()
-                    .overflow_y_scroll()
-                    .child(div().flex().overflow_hidden().rounded(px(14.)).child(left).child(self.render_preview(cx))),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .rounded(px(14.))
+                            .child(left)
+                            .child(self.render_preview(cx)),
+                    ),
             )
     }
 }
@@ -1425,6 +1493,11 @@ fn initials(name: &str) -> String {
 fn failed_step(message: &str) -> usize {
     let m = message.to_lowercase();
     let any = |keys: &[&str]| keys.iter().any(|k| m.contains(k));
+    if m.starts_with("ssh tunnel:") {
+        // Reaching the bastion and the database through it, or logging in
+        // to the bastion.
+        return if any(&["authentication", "accepted", "passphrase", "couldn't read"]) { 2 } else { 1 };
+    }
     if any(&["translate host", "lookup", "resolve", "nodename", "name or service", "host and database are required"]) {
         0
     } else if any(&["refused", "timed out", "timeout", "unreachable", "invalid port", "port must be", "ssh", "error connecting"]) {
