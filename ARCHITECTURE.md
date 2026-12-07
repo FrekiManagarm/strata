@@ -54,11 +54,13 @@ applied or rejected from the agent review screen.
 
 ## Releases and self-update
 
-All crates share `[workspace.package] version`. release-plz
-(`release-plz.toml`, `.github/workflows/release-plz.yml`) keeps a release PR
-open on `main` that bumps it and `CHANGELOG.md` from the Conventional Commits.
-Merging that PR tags `vX.Y.Z`, creates the GitHub Release and attaches
-`strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`.
+All crates share `[workspace.package] version`. Work lands on `dev`, and
+`main` only receives `dev`. release-plz (`release-plz.toml`,
+`.github/workflows/release-plz.yml`) keeps a release PR open on `dev` that
+bumps the version and `CHANGELOG.md` from the Conventional Commits. Once it
+is merged, the workflow opens a "chore: release vX.Y.Z" PR from `dev` to
+`main`. Merging that one tags `vX.Y.Z`, creates the GitHub Release and
+attaches `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`.
 
 `app::update::UpdateNotice` checks GitHub at startup, off the UI thread, and
 offers to install a newer release: download, checksum, replace the `strata`
@@ -111,11 +113,21 @@ through the `views::CommandTarget` trait.
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
   The connection dialog (`views/connection.rs`) shows and saves every
   setting. A new connection can't take an existing name; editing (the gear
-  in the schema panel's header) replaces the connection in place, can't
-  rename it, and an empty password field keeps the stored password (a test
-  uses it too). A missing or unknown `environment` is prod, and prod is
+  in the schema panel's header) replaces the connection in place, and an
+  empty password field keeps the stored password (a test uses it too).
+  Renaming moves its keychain entry and agent access with it, and its open
+  tabs follow, drafts included. Deleting (from the same dialog, after a
+  confirmation) removes its settings, its password and its tabs. Neither is
+  allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
   read-only. Debug builds open the dialog at launch with
   `STRATA_DEV_OPEN=connection` or `STRATA_DEV_OPEN=edit:<name>`.
+- SSH tunnels (`strata-db/src/tunnel.rs`, russh): a connection with a
+  `[connection.ssh]` table reaches Postgres through a `direct-tcpip`
+  channel of an SSH session to the bastion, handed to `tokio-postgres` as
+  its socket (no local port), TLS on top as usual. The bastion's key must
+  already be in `~/.ssh/known_hosts`; an unknown or changed key is refused.
+  Authentication tries the private key file, then the keys of `ssh-agent`
+  (the only way to use a key with a passphrase).
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
   connection of the last table opened (first saved one by default). Agent
@@ -124,7 +136,9 @@ through the `views::CommandTarget` trait.
 ## Tests
 
 `scripts/test-all.sh` runs everything, starting a throwaway Postgres (local
-binaries or Docker) unless `STRATA_TEST_DATABASE_URL` is set. CI
+binaries or Docker) unless `STRATA_TEST_DATABASE_URL` is set, and a
+throwaway `sshd` (`scripts/sshd-for-tests.sh`) for the tunnel test when one
+is installed. CI
 (`.github/workflows/ci.yml`) runs the same on every PR: core crates with a
 Postgres service on Linux, the app and its UI tests on macOS.
 
@@ -135,6 +149,7 @@ Postgres service on Linux, the app and its UI tests on macOS.
 | Properties / fuzz | `strata-drafts/tests/properties.rs` | identifiers, literals, cursors round-trip through the real parser; grid filters can't escape (`PROPTEST_CASES` for longer runs) |
 | Console rules | `strata-drafts/tests/console_classification.rs` | what happens to each kind of statement |
 | Live Postgres | `strata-db/tests/live*.rs` | round trip, pagination, 33 types, awkward names, optimistic concurrency, read-only enforcement, injection, timeouts |
+| Live SSH | `strata-db/tests/live_ssh.rs` | tunnel to Postgres, unknown and changed host keys, refused keys (needs `STRATA_TEST_SSH`) |
 | Backend rules | `strata-app/src/backend/pg.rs` | prod / unknown / read-only never apply, agents never write to prod, no secrets on disk |
 | UI | `strata-app/src/views/data/grid_tests.rs` | headless window: virtualization, scrolling, stale pages, WHERE, sort, delete/restore, Apply |
 

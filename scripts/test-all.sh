@@ -6,13 +6,15 @@
 #
 # Uses $STRATA_TEST_DATABASE_URL when set. Otherwise starts a temporary
 # server with the local Postgres binaries (initdb/pg_ctl, e.g. Homebrew), or
-# with Docker, and removes it afterwards. The tests create and drop their
+# with Docker, and removes it afterwards. When sshd is installed, a
+# throwaway one is started too, for the SSH tunnel test. The tests create and drop their
 # own schemas (strata_*): never point them at a database you care about.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 cleanup() { :; }
-trap 'cleanup' EXIT
+stop_sshd() { :; }
+trap 'cleanup; stop_sshd' EXIT
 
 if [[ -z "${STRATA_TEST_DATABASE_URL:-}" ]]; then
   port=$(( 54000 + RANDOM % 900 ))
@@ -45,6 +47,17 @@ if [[ -z "${STRATA_TEST_DATABASE_URL:-}" ]]; then
     exec cargo test --workspace "$@"
   fi
   export STRATA_TEST_DATABASE_URL="postgres://strata:pw@localhost:$port/scratch"
+fi
+
+if [[ -z "${STRATA_TEST_SSH:-}" ]] && { command -v sshd >/dev/null || [[ -x /usr/sbin/sshd ]]; }; then
+  sshd_dir=$(mktemp -d)
+  if vars=$(scripts/sshd-for-tests.sh "$sshd_dir"); then
+    while IFS= read -r line; do export "$line"; done <<< "$vars"
+    stop_sshd() { kill "$(cat "$sshd_dir/sshd.pid")" 2>/dev/null || true; rm -rf "$sshd_dir"; }
+    echo "Throwaway sshd: $STRATA_TEST_SSH"
+  else
+    echo "Couldn't start sshd: running without the SSH tunnel test." >&2
+  fi
 fi
 
 cargo test --workspace "$@"

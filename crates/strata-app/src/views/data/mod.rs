@@ -321,6 +321,88 @@ impl DataView {
         self.reload(cx);
     }
 
+    /// Whether any table on the connection `name` has drafts not yet
+    /// applied: renaming or deleting it would lose them.
+    pub fn has_drafts_on(&self, name: &str) -> bool {
+        (self.table.connection == name && !self.changes.is_empty())
+            || self.parked.iter().any(|(t, p)| t.connection == name && !p.changes.is_empty())
+    }
+
+    /// The connection `old` was renamed `new`: its tabs follow, drafts and
+    /// filters included.
+    pub fn rename_connection(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        if self.blank {
+            return;
+        }
+        let fix = |mut t: TableRef| {
+            if t.connection == old {
+                t.connection = new.to_string();
+            }
+            t
+        };
+        self.tabs.rename_connection(old, new);
+        self.parked = std::mem::take(&mut self.parked).into_iter().map(|(t, p)| (fix(t), p)).collect();
+        if self.table.connection == old {
+            self.table = fix(self.table.clone());
+            self.reload(cx);
+        }
+        self.sync_side(cx);
+        if let Some(table) = self.current_table() {
+            cx.emit(DataEvent::CurrentTable(table.clone()));
+        }
+        cx.notify();
+    }
+
+    /// The connection `name` was deleted: its tabs close, and the screen
+    /// goes back to blank when no other table is open.
+    pub fn forget_connection(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.blank {
+            return;
+        }
+        match self.tabs.without_connection(name) {
+            Some(tabs) => {
+                self.tabs = tabs;
+                // Parks the deleted table if it was on screen; dropped below.
+                self.sync_tabs(window, cx);
+                self.parked.retain(|t, _| t.connection != name);
+            }
+            None => self.go_blank(window, cx),
+        }
+    }
+
+    /// Back to the screen shown before any table is opened.
+    fn go_blank(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = TableRef::new("", "");
+        self.blank = true;
+        self.tabs = Tabs::new(placeholder.clone());
+        self.table = placeholder;
+        self.parked.clear();
+        self.popup = None;
+        self.side = None;
+        self.column_filters.clear();
+        self.filter_popover = None;
+        self.custom_where.clear();
+        self.where_input.update(cx, |input, cx| input.set_value("", window, cx));
+        self.sort = None;
+        self.data = None;
+        self.loading = false;
+        self.load_error = None;
+        self.next_page = None;
+        self.loading_more = false;
+        // Drops any page still on its way.
+        self.generation += 1;
+        self.selected = None;
+        self.references = None;
+        self.references_error = None;
+        self.editor = None;
+        self.title_column = None;
+        self.changes = ChangeSet::default();
+        self.originals.clear();
+        self.show_pending_sql = false;
+        self.toast = None;
+        cx.notify();
+    }
+
     /// Whether `table` (on screen or parked) has drafts not yet applied.
     fn has_drafts(&self, table: &TableRef) -> bool {
         if *table == self.table {

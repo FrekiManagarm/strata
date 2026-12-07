@@ -368,10 +368,10 @@ impl Backend for MockBackend {
         if config.port.parse::<u16>().is_err() {
             bail!("invalid port \"{}\"", config.port);
         }
-        if let Some(ssh) = &config.ssh {
-            if ssh.host.is_empty() || ssh.user.is_empty() || ssh.key_path.is_empty() {
-                bail!("the SSH tunnel needs a bastion host, a user and a private key");
-            }
+        if let Some(ssh) = &config.ssh
+            && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty())
+        {
+            bail!("SSH tunnel: it needs a bastion host and a user");
         }
         // Editing keeps the stored password; a command prints one.
         let known = self.connection_config(&config.name).is_ok();
@@ -410,11 +410,32 @@ impl Backend for MockBackend {
     }
 
     fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()> {
+        if let Some(ssh) = &config.ssh
+            && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty())
+        {
+            bail!("The SSH tunnel needs a host and a user.");
+        }
         let mut state = self.state();
         let exists = state.catalog.iter().any(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == config.name);
+        let is_connection = |n: &CatalogNode, name: &str| matches!(n.kind, NodeKind::Connection(_)) && n.label == name;
         match editing {
             None if exists => bail!("A connection named “{}” already exists. Pick another name.", config.name),
-            Some(old) if old != config.name => bail!("Renaming a connection isn't supported yet."),
+            Some(old) if old != config.name => {
+                if exists {
+                    bail!("A connection named “{}” already exists. Pick another name.", config.name);
+                }
+                let node = state
+                    .catalog
+                    .iter_mut()
+                    .find(|n| is_connection(n, old))
+                    .ok_or_else(|| anyhow!("No saved connection named “{old}”."))?;
+                node.label = config.name.clone();
+                node.id = format!("c:{}", config.name);
+                state.configs.retain(|c| c.name != old);
+                for entry in state.access.iter_mut().filter(|e| e.connection == old) {
+                    entry.connection = config.name.clone();
+                }
+            }
             Some(old) if !exists => bail!("No saved connection named “{old}”."),
             _ => {}
         }
@@ -447,6 +468,18 @@ impl Backend for MockBackend {
             environment: env,
             access: Access::Read,
         });
+        Ok(())
+    }
+
+    fn delete_connection(&self, name: &str) -> Result<()> {
+        let mut state = self.state();
+        let before = state.catalog.len();
+        state.catalog.retain(|n| !(matches!(n.kind, NodeKind::Connection(_)) && n.label == name));
+        if state.catalog.len() == before {
+            bail!("No saved connection named “{name}”.");
+        }
+        state.configs.retain(|c| c.name != name);
+        state.access.retain(|e| e.connection != name);
         Ok(())
     }
 

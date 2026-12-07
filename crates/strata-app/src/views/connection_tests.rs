@@ -5,7 +5,10 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::component::input::InputState;
 use gpui_kit::{AnyWindowHandle, AppContext, Entity, TestAppContext, Window, WindowBounds, WindowOptions, px, size};
 
-use super::{ConnectionDialog, Fields};
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use super::{ConnectionDialog, ConnectionEvent, Fields};
 use crate::backend::{self, MockBackend};
 use strata_core::connection::Environment;
 
@@ -18,6 +21,14 @@ fn open(
         crate::ui::theme::install(cx);
         backend::install(MockBackend::new(), cx);
     });
+    another(cx, make)
+}
+
+/// Another dialog over the same backend.
+fn another(
+    cx: &mut TestAppContext,
+    make: impl FnOnce(&mut Window, &mut gpui_kit::Context<ConnectionDialog>) -> ConnectionDialog + 'static,
+) -> (AnyWindowHandle, Entity<ConnectionDialog>) {
     let (window, view) = cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
         gpui_kit::open_window(
@@ -67,6 +78,24 @@ fn shown(handle: AnyWindowHandle, id: &'static str, cx: &mut TestAppContext) -> 
     .unwrap()
 }
 
+/// What the dialog emits, as text.
+fn events(view: &Entity<ConnectionDialog>, cx: &mut TestAppContext) -> Rc<RefCell<Vec<String>>> {
+    let seen = Rc::new(RefCell::new(vec![]));
+    let log = seen.clone();
+    cx.update(|cx| {
+        cx.subscribe(view, move |_, event: &ConnectionEvent, _| {
+            log.borrow_mut().push(match event {
+                ConnectionEvent::Saved { name, renamed_from } => format!("saved {name} from {renamed_from:?}"),
+                ConnectionEvent::Deleted(name) => format!("deleted {name}"),
+                ConnectionEvent::Open(name) => format!("open {name}"),
+                ConnectionEvent::Dismiss => "dismiss".into(),
+            })
+        })
+        .detach()
+    });
+    seen
+}
+
 impl Fields {
     fn clone_field(&self, pick: fn(&Fields) -> &Entity<InputState>) -> Entity<InputState> {
         pick(self).clone()
@@ -76,8 +105,8 @@ impl Fields {
 #[gpui_kit::test]
 fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, ConnectionDialog::new);
-    assert!(!shown(handle, "ssh", cx), "no SSH option until tunnels exist");
     click(handle, "advanced", cx);
+    assert!(!shown(handle, "conn-ssh-host", cx), "no tunnel unless asked for");
 
     set(handle, &view, |f| &f.host, "db.acme.io", cx);
     set(handle, &view, |f| &f.port, "6543", cx);
@@ -106,6 +135,38 @@ fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn an_ssh_tunnel_is_saved_and_loaded_back(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, ConnectionDialog::new);
+    click(handle, "advanced", cx);
+    set(handle, &view, |f| &f.host, "10.0.3.12", cx);
+    set(handle, &view, |f| &f.database, "billing", cx);
+    set(handle, &view, |f| &f.user, "me", cx);
+    click(handle, "ssh", cx);
+    assert!(shown(handle, "conn-ssh-host", cx));
+
+    // A bastion without a user can't be saved.
+    set(handle, &view, |f| &f.ssh_host, "bastion.acme.io", cx);
+    click(handle, "conn-save", cx);
+    let error = view.read_with(cx, |v, _| v.error.clone()).unwrap_or_default();
+    assert!(error.contains("SSH tunnel"), "{error}");
+
+    set(handle, &view, |f| &f.ssh_user, "ubuntu", cx);
+    set(handle, &view, |f| &f.ssh_key, "~/.ssh/id_ed25519", cx);
+    click(handle, "conn-save", cx);
+    let saved = cx.update(|cx| backend::get(cx).connection_config("billing")).unwrap();
+    let ssh = saved.ssh.expect("tunnel saved");
+    assert_eq!((ssh.host.as_str(), ssh.user.as_str(), ssh.key_path.as_str()), ("bastion.acme.io", "ubuntu", "~/.ssh/id_ed25519"));
+
+    // Editing shows it again, and turning it off removes it.
+    let (handle, view) = another(cx, |w, cx| ConnectionDialog::edit("billing".into(), false, w, cx));
+    assert!(shown(handle, "conn-ssh-host", cx), "edit opens the settings with the tunnel");
+    view.read_with(cx, |v, cx| assert_eq!(v.fields.ssh_user.read(cx).value().as_ref(), "ubuntu"));
+    click(handle, "ssh", cx);
+    click(handle, "conn-save", cx);
+    assert_eq!(cx.update(|cx| backend::get(cx).connection_config("billing")).unwrap().ssh, None);
+}
+
+#[gpui_kit::test]
 fn bad_numbers_and_taken_names_are_refused(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, ConnectionDialog::new);
     set(handle, &view, |f| &f.host, "localhost", cx);
@@ -127,13 +188,13 @@ fn bad_numbers_and_taken_names_are_refused(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn editing_loads_the_saved_settings_and_replaces_them(cx: &mut TestAppContext) {
-    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), w, cx));
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
     view.read_with(cx, |v, cx| {
         assert!(!v.loading);
         assert_eq!(v.fields.host.read(cx).value().as_ref(), "staging.db.internal");
         assert_eq!(v.environment, Some(Environment::Staging));
     });
-    assert!(!shown(handle, "conn-name", cx), "the name can't be edited");
+    assert!(shown(handle, "conn-name", cx), "the name can be edited");
 
     set(handle, &view, |f| &f.project, "Platform", cx);
     set(handle, &view, |f| &f.timeout, "", cx);
@@ -146,7 +207,7 @@ fn editing_loads_the_saved_settings_and_replaces_them(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn prod_stays_read_only(cx: &mut TestAppContext) {
-    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("prod-eu".into(), w, cx));
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("prod-eu".into(), false, w, cx));
     click(handle, "read-only", cx);
     click(handle, "conn-save", cx);
     let saved = cx.update(|cx| backend::get(cx).connection_config("prod-eu")).unwrap();
@@ -172,4 +233,58 @@ fn a_pasted_url_fills_the_fields_and_guesses_the_environment(cx: &mut TestAppCon
         assert_eq!(f.password.read(cx).value().as_ref(), "pw");
         assert_eq!(v.environment(cx), Environment::Local);
     });
+}
+
+#[gpui_kit::test]
+fn editing_the_name_renames_the_connection(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
+    let seen = events(&view, cx);
+    set(handle, &view, |f| &f.name, "staging-eu", cx);
+    click(handle, "conn-save", cx);
+    assert_eq!(*seen.borrow(), ["saved staging-eu from Some(\"staging\")"]);
+    assert_eq!(view.read_with(cx, |v, _| v.renamed_from.clone()), Some("staging".into()));
+    let b = cx.update(|cx| backend::get(cx));
+    assert_eq!(b.connection_config("staging-eu").unwrap().host, "staging.db.internal", "settings kept");
+    assert!(b.connection_config("staging").is_err(), "the old name is gone");
+    assert!(b.agent_access().iter().any(|e| e.connection == "staging-eu"));
+}
+
+#[gpui_kit::test]
+fn renaming_onto_a_taken_name_is_refused(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
+    set(handle, &view, |f| &f.name, "prod-eu", cx);
+    click(handle, "conn-save", cx);
+    let error = view.read_with(cx, |v, _| v.error.clone()).unwrap_or_default();
+    assert!(error.contains("already exists"), "{error}");
+    assert!(cx.update(|cx| backend::get(cx).connection_config("staging")).is_ok());
+}
+
+#[gpui_kit::test]
+fn deleting_asks_first(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
+    let seen = events(&view, cx);
+    click(handle, "conn-delete", cx);
+    assert!(shown(handle, "conn-delete-confirm", cx));
+    click(handle, "conn-delete-cancel", cx);
+    assert!(!shown(handle, "conn-delete-confirm", cx), "kept");
+    assert!(cx.update(|cx| backend::get(cx).connection_config("staging")).is_ok());
+
+    click(handle, "conn-delete", cx);
+    click(handle, "conn-delete-confirm", cx);
+    assert_eq!(*seen.borrow(), ["deleted staging"]);
+    let b = cx.update(|cx| backend::get(cx));
+    assert!(b.connection_config("staging").is_err());
+    assert!(b.agent_access().iter().all(|e| e.connection != "staging"));
+}
+
+#[gpui_kit::test]
+fn drafts_block_renaming_and_deleting(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), true, w, cx));
+    assert!(!shown(handle, "conn-name", cx), "no name field while drafts are pending");
+    click(handle, "conn-delete", cx);
+    assert!(!shown(handle, "conn-delete-confirm", cx));
+    // Other settings still save, under the same name.
+    set(handle, &view, |f| &f.project, "Platform", cx);
+    click(handle, "conn-save", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.saved.clone()), Some("staging".into()));
 }

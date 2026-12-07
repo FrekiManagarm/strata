@@ -4,7 +4,7 @@
 //! Left: servers found running on this machine (new connections only), the
 //! address typed in place (a URL pasted into any part is split into its
 //! parts), the name, the environment, then the other settings: read-only,
-//! password command, explorer project and statement timeout.
+//! password command, explorer project, statement timeout and SSH tunnel.
 //! Right: how the connection will look in the rail, what its environment
 //! allows, and a step-by-step connection test.
 
@@ -22,11 +22,14 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
-    Saved,
+    /// `renamed_from`: its name before this edit, when it changed.
+    Saved { name: String, renamed_from: Option<String> },
+    /// The connection was deleted from the edit dialog.
+    Deleted(String),
     /// "Open <database>" after saving: show that connection.
     Open(String),
     Dismiss,
@@ -73,10 +76,14 @@ struct Fields {
     project: Entity<InputState>,
     /// Statement timeout, in seconds.
     timeout: Entity<InputState>,
+    ssh_host: Entity<InputState>,
+    ssh_port: Entity<InputState>,
+    ssh_user: Entity<InputState>,
+    ssh_key: Entity<InputState>,
 }
 
 impl Fields {
-    fn all(&self) -> [&Entity<InputState>; 10] {
+    fn all(&self) -> [&Entity<InputState>; 14] {
         [
             &self.user,
             &self.password,
@@ -88,6 +95,10 @@ impl Fields {
             &self.command_expiry,
             &self.project,
             &self.timeout,
+            &self.ssh_host,
+            &self.ssh_port,
+            &self.ssh_user,
+            &self.ssh_key,
         ]
     }
 }
@@ -101,6 +112,8 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
+    /// Reach the database through an SSH bastion.
+    ssh: bool,
     advanced: bool,
     /// Editing: the saved settings are still loading.
     loading: bool,
@@ -111,8 +124,17 @@ pub struct ConnectionDialog {
     note: Option<String>,
     /// Name of the saved connection, once saved.
     saved: Option<String>,
-    /// Why the settings couldn't be loaded or saved.
+    /// Why the settings couldn't be loaded, saved or deleted.
     error: Option<String>,
+    /// Editing: tables on this connection have drafts not yet applied, so
+    /// it can't be renamed or deleted.
+    drafts_pending: bool,
+    /// Its name before the last save, when that save renamed it.
+    renamed_from: Option<String>,
+    /// Editing: "Delete connection" was pressed and awaits confirmation.
+    confirm_delete: bool,
+    /// The deletion is running.
+    deleting: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -128,9 +150,11 @@ impl ConnectionDialog {
     }
 
     /// The dialog for the saved connection `name`, filled once its settings
-    /// load. Its name can't change; an empty password keeps the stored one.
-    pub fn edit(name: String, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// load. An empty password keeps the stored one. With `drafts_pending`
+    /// (drafts on its tables), it can't be renamed or deleted.
+    pub fn edit(name: String, drafts_pending: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mut this = Self::build(Mode::Edit(name.clone()), window, cx);
+        this.drafts_pending = drafts_pending;
         this.loading = true;
         this.advanced = true;
         backend::spawn_in(window, cx, move |b| b.connection_config(&name), |this, result, window, cx| {
@@ -180,6 +204,10 @@ impl ConnectionDialog {
             command_expiry: field("0", false, false, cx),
             project: field("Optional", false, false, cx),
             timeout: field("No limit", false, false, cx),
+            ssh_host: field("bastion.example.com", false, false, cx),
+            ssh_port: field("22", false, false, cx),
+            ssh_user: field("ubuntu", false, false, cx),
+            ssh_key: field("ssh-agent", false, false, cx),
         };
         Self {
             mode,
@@ -188,6 +216,7 @@ impl ConnectionDialog {
             engine_open: false,
             environment: None,
             read_only: false,
+            ssh: false,
             advanced: false,
             loading: false,
             test: TestState::Idle,
@@ -195,6 +224,10 @@ impl ConnectionDialog {
             note: None,
             saved: None,
             error: None,
+            drafts_pending: false,
+            renamed_from: None,
+            confirm_delete: false,
+            deleting: false,
             _subscriptions: subscriptions,
         }
     }
@@ -213,11 +246,16 @@ impl ConnectionDialog {
             (&f.command_expiry, number(Some(config.password_ttl_secs).filter(|s| *s > 0))),
             (&f.project, config.project.clone()),
             (&f.timeout, number(config.statement_timeout_secs)),
+            (&f.ssh_host, config.ssh.as_ref().map(|t| t.host.clone()).unwrap_or_default()),
+            (&f.ssh_port, config.ssh.as_ref().map(|t| t.port.clone()).filter(|p| p != "22").unwrap_or_default()),
+            (&f.ssh_user, config.ssh.as_ref().map(|t| t.user.clone()).unwrap_or_default()),
+            (&f.ssh_key, config.ssh.as_ref().map(|t| t.key_path.clone()).unwrap_or_default()),
         ] {
             input.update(cx, |s, cx| s.set_value(value, window, cx));
         }
         self.environment = Some(config.environment);
         self.read_only = config.read_only;
+        self.ssh = config.ssh.is_some();
         self.test = TestState::Idle;
         self.note = None;
         self.error = None;
@@ -231,13 +269,14 @@ impl ConnectionDialog {
         input.read(cx).value().trim().to_string()
     }
 
-    /// The name shown when none is typed: the database, else the host.
+    /// The name typed, else (new connection) the database or the host, or
+    /// (editing) the saved name.
     fn display_name(&self, cx: &App) -> String {
-        if let Mode::Edit(name) = &self.mode {
-            return name.clone();
-        }
         let f = &self.fields;
         let name = self.value(&f.name, cx);
+        if let Mode::Edit(saved) = &self.mode {
+            return if name.is_empty() || self.drafts_pending { saved.clone() } else { name };
+        }
         if !name.is_empty() {
             return name;
         }
@@ -289,8 +328,12 @@ impl ConnectionDialog {
             password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
             project: self.value(&f.project, cx),
             statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
-            // SSH tunnels aren't implemented yet: the option is hidden.
-            ssh: None,
+            ssh: self.ssh.then(|| SshTunnel {
+                host: self.value(&f.ssh_host, cx),
+                port: self.value(&f.ssh_port, cx),
+                user: self.value(&f.ssh_user, cx),
+                key_path: self.value(&f.ssh_key, cx),
+            }),
         })
     }
 
@@ -408,16 +451,44 @@ impl ConnectionDialog {
             Mode::Edit(n) => Some(n.clone()),
             Mode::New => None,
         };
+        let renamed_from = editing.clone().filter(|old| *old != name);
         backend::spawn(cx, move |b| b.save_connection(&config, editing.as_deref()), move |this, result, cx| {
             match result {
                 Ok(()) => {
-                    this.saved = Some(name);
-                    cx.emit(ConnectionEvent::Saved);
+                    this.saved = Some(name.clone());
+                    this.renamed_from = renamed_from.clone();
+                    if renamed_from.is_some() {
+                        // Later saves edit it under its new name.
+                        this.mode = Mode::Edit(name.clone());
+                    }
+                    cx.emit(ConnectionEvent::Saved { name, renamed_from });
                 }
                 Err(e) => this.error = Some(format!("{e:#}")),
             }
             cx.notify();
         });
+    }
+
+    /// Delete the connection being edited (after confirmation).
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        let Mode::Edit(name) = self.mode.clone() else { return };
+        if self.deleting || self.drafts_pending {
+            return;
+        }
+        self.deleting = true;
+        self.error = None;
+        backend::spawn(cx, move |b| b.delete_connection(&name).map(|()| name), |this, result, cx| {
+            this.deleting = false;
+            match result {
+                Ok(name) => cx.emit(ConnectionEvent::Deleted(name)),
+                Err(e) => {
+                    this.confirm_delete = false;
+                    this.error = Some(format!("{e:#}"));
+                }
+            }
+            cx.notify();
+        });
+        cx.notify();
     }
 
     /// Back to an empty form, for another connection.
@@ -427,6 +498,7 @@ impl ConnectionDialog {
         }
         self.environment = None;
         self.read_only = false;
+        self.ssh = false;
         self.test = TestState::Idle;
         self.tried = false;
         self.note = None;
@@ -451,7 +523,11 @@ impl ConnectionDialog {
         let open = name.to_string();
         let editing = self.editing();
         let (title, note) = if editing {
-            (format!("“{name}” updated"), format!("New sessions use these settings. {note}"))
+            let title = match &self.renamed_from {
+                Some(old) => format!("“{old}” is now “{name}”"),
+                None => format!("“{name}” updated"),
+            };
+            (title, format!("New sessions use these settings. {note}"))
         } else {
             (format!("“{name}” is in your rail"), note.to_string())
         };
@@ -754,6 +830,9 @@ impl ConnectionDialog {
         if !self.value(&f.timeout, cx).is_empty() {
             summary.push("statement timeout");
         }
+        if self.ssh {
+            summary.push("SSH tunnel");
+        }
         let small = |input: &Entity<InputState>, id: &'static str| {
             Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
         };
@@ -829,16 +908,48 @@ impl ConnectionDialog {
                             option_row("Statement timeout")
                                 .child(seconds(&f.timeout, "conn-timeout"))
                                 .child(text("Cancels longer queries on the server.", 11.5, DIM)),
-                        ),
+                        )
+                        .child(
+                            option_row("SSH tunnel")
+                                .child(Switch::new("ssh").checked(self.ssh).on_click(cx.listener(|this, on: &bool, _, cx| {
+                                    this.ssh = *on;
+                                    this.test = TestState::Idle;
+                                    cx.notify();
+                                })))
+                                .child(text("Reach the database through a bastion host.", 11.5, DIM)),
+                        )
+                        .when(self.ssh, |d| {
+                            d.child(
+                                option_row("Bastion")
+                                    .child(div().flex_1().min_w_0().child(small(&f.ssh_host, "conn-ssh-host")))
+                                    .child(div().w(px(70.)).child(small(&f.ssh_port, "conn-ssh-port"))),
+                            )
+                            .child(option_row("SSH user").child(div().w(px(180.)).child(small(&f.ssh_user, "conn-ssh-user"))))
+                            .child(
+                                option_row("Private key")
+                                    .child(div().flex_1().min_w_0().child(small(&f.ssh_key, "conn-ssh-key"))),
+                            )
+                            .child(text(
+                                "Empty key: the keys of ssh-agent. The bastion must already be in ~/.ssh/known_hosts.",
+                                11.5,
+                                DIM,
+                            ).pl(px(140.)))
+                        }),
                 )
             })
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
         let editing = self.editing();
-        let name: AnyElement = if editing {
-            // Renaming isn't supported: the name is shown, not edited.
-            text(self.display_name(cx), 13., MUTED).into_any_element()
+        let name: AnyElement = if editing && self.drafts_pending {
+            // Renaming would strand the drafts on its open tables.
+            div()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(text(self.display_name(cx), 13., MUTED))
+                .child(text("Apply or cancel its drafts to rename it.", 11.5, DIM))
+                .into_any_element()
         } else {
             Input::new(&self.fields.name).id("conn-name").h(px(34.)).text_size(px(13.)).into_any_element()
         };
@@ -866,7 +977,10 @@ impl ConnectionDialog {
             .into_any_element()
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_footer(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.confirm_delete {
+            return self.render_confirm_delete(cx);
+        }
         let has_host = !self.value(&self.fields.host, cx).is_empty();
         let hint = if !has_host {
             "Add a host to save"
@@ -875,16 +989,23 @@ impl ConnectionDialog {
         } else {
             "You can save without testing"
         };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .mt_auto()
-            .px(px(22.))
-            .py(px(14.))
-            .border_t_1()
-            .border_color(c(DIVIDER))
+        let can_delete = self.editing() && !self.loading && !self.drafts_pending;
+        footer_bar()
             .child(btn("conn-cancel", "Cancel").h(px(32.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
+            .when(self.editing(), |d| {
+                d.child(
+                    btn_ghost("conn-delete", "Delete connection…")
+                        .text_color(c(RED_SOFT))
+                        .opacity(if can_delete { 1. } else { 0.5 })
+                        .when(self.drafts_pending, |b| b.tooltip("Apply or cancel its drafts to delete it."))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if can_delete {
+                                this.confirm_delete = true;
+                                cx.notify();
+                            }
+                        })),
+                )
+            })
             .child(div().ml_auto().child(text(hint, 11.5, DIM)))
             .child(
                 btn_primary("conn-save", if self.editing() { "Save changes  ⌘↵" } else { "Save connection  ⌘↵" })
@@ -892,6 +1013,42 @@ impl ConnectionDialog {
                     .opacity(if has_host && !self.loading { 1. } else { 0.5 })
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
+            .into_any_element()
+    }
+
+    /// The footer asking to confirm a deletion.
+    fn render_confirm_delete(&self, cx: &mut Context<Self>) -> AnyElement {
+        let name = match &self.mode {
+            Mode::Edit(name) => name.clone(),
+            Mode::New => String::new(),
+        };
+        footer_bar()
+            .bg(ca(RED << 8 | 0x0F))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .min_w_0()
+                    .child(text(format!("Delete “{name}”?"), 12.5, STRONG).font_weight(FontWeight::MEDIUM))
+                    .child(text("Its settings and saved password are removed. The database itself is untouched.", 11.5, MUTED)),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .gap(px(8.))
+                    .child(btn("conn-delete-cancel", "Keep it").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                        this.confirm_delete = false;
+                        cx.notify();
+                    })))
+                    .child(
+                        btn_danger("conn-delete-confirm", if self.deleting { "Deleting…" } else { "Delete" })
+                            .h(px(32.))
+                            .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
+                    ),
+            )
+            .into_any_element()
     }
 
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1183,6 +1340,7 @@ impl Render for ConnectionDialog {
         let left = div()
             .flex_1()
             .min_w_0()
+            .min_h_0()
             .flex()
             .flex_col()
             .child(
@@ -1218,7 +1376,10 @@ impl Render for ConnectionDialog {
             );
         let left = match self.saved.clone() {
             Some(name) => left.child(self.render_saved(&name, cx)),
-            None => left.child(self.render_form(cx)).child(self.render_footer(cx)),
+            // The form scrolls; the footer and its Save button stay in view.
+            None => left
+                .child(div().id("conn-form").flex_1().min_h_0().overflow_y_scroll().child(self.render_form(cx)))
+                .child(self.render_footer(cx)),
         };
 
         backdrop("conn-backdrop", 0xB8)
@@ -1231,8 +1392,18 @@ impl Render for ConnectionDialog {
                     .id("conn-dialog")
                     .rounded(px(14.))
                     .max_h_full()
-                    .overflow_y_scroll()
-                    .child(div().flex().overflow_hidden().rounded(px(14.)).child(left).child(self.render_preview(cx))),
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_hidden()
+                            .rounded(px(14.))
+                            .child(left)
+                            .child(self.render_preview(cx)),
+                    ),
             )
     }
 }
@@ -1322,6 +1493,11 @@ fn initials(name: &str) -> String {
 fn failed_step(message: &str) -> usize {
     let m = message.to_lowercase();
     let any = |keys: &[&str]| keys.iter().any(|k| m.contains(k));
+    if m.starts_with("ssh tunnel:") {
+        // Reaching the bastion and the database through it, or logging in
+        // to the bastion.
+        return if any(&["authentication", "accepted", "passphrase", "couldn't read"]) { 2 } else { 1 };
+    }
     if any(&["translate host", "lookup", "resolve", "nodename", "name or service", "host and database are required"]) {
         0
     } else if any(&["refused", "timed out", "timeout", "unreachable", "invalid port", "port must be", "ssh", "error connecting"]) {
@@ -1401,6 +1577,19 @@ fn docker_ps() -> Option<String> {
         }
     }
     None
+}
+
+/// The dialog's bottom bar.
+fn footer_bar() -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .mt_auto()
+        .px(px(22.))
+        .py(px(14.))
+        .border_t_1()
+        .border_color(c(DIVIDER))
 }
 
 #[cfg(test)]
