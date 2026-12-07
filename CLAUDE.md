@@ -10,7 +10,7 @@
 ## Branches
 
 - All work goes through the `dev` branch, never `main` directly. Start every branch from `origin/dev`, open every PR against `dev` (`gh pr create --base dev`), and resolve conflicts by merging `origin/dev`.
-- Never commit to, push to, or branch from `main`. `main` only receives `dev`, when the author asks for it: that merge is what triggers release-plz.
+- Never commit to, push to, or branch from `main`. `main` only receives `dev`, through the "chore: release vX.Y.Z" PR the release workflow opens: merging it is what publishes the release.
 
 ## Versioning and releases
 
@@ -24,5 +24,5 @@ Versions and releases are automated with release-plz (`release-plz.toml`, `.gith
   - **Patch** (`fix:`, or `perf:` written as `fix:` when users notice the difference): behavior that was wrong now matches what was intended, with nothing new. Examples: crashes, wrong results, UI glitches, performance.
   - **No bump** (`chore:`, `refactor:`, `test:`, `docs:`, `ci:`, `build:`): users see nothing different. Examples: internal refactors, tests, docs, CI, dependency bumps with no visible effect.
   - When in doubt between two levels, pick the higher one if a user could be affected, and say so in the commit body. Never hide a breaking change under `feat:` or `fix:`. If a commit's type turns out to be wrong, reword it before the PR is merged.
-- Don't edit the version in `Cargo.toml`, `CHANGELOG.md` or `vX.Y.Z` tags yourself. release-plz keeps a "chore: release" PR open on `main`. Merging it tags the release, publishes the GitHub Release and attaches the macOS binaries with `SHA256SUMS`.
+- Don't edit the version in `Cargo.toml`, `CHANGELOG.md` or `vX.Y.Z` tags yourself. release-plz keeps a "chore: release" PR open on `dev` that bumps them. Once it is merged, the workflow opens a "chore: release vX.Y.Z" PR from `dev` to `main`; merging that one tags the release, publishes the GitHub Release and attaches the macOS binaries with `SHA256SUMS`.
 - The app updates itself from those Releases (`crates/strata-app/src/app/update.rs`). Don't change the asset names (`strata-vX.Y.Z-<target>.tar.gz`, with the `strata` binary at the archive root) or the `SHA256SUMS` file without updating both the workflow and `update.rs`.
