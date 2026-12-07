@@ -368,10 +368,10 @@ impl Backend for MockBackend {
         if config.port.parse::<u16>().is_err() {
             bail!("invalid port \"{}\"", config.port);
         }
-        if let Some(ssh) = &config.ssh {
-            if ssh.host.is_empty() || ssh.user.is_empty() || ssh.key_path.is_empty() {
-                bail!("the SSH tunnel needs a bastion host, a user and a private key");
-            }
+        if let Some(ssh) = &config.ssh
+            && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty())
+        {
+            bail!("SSH tunnel: it needs a bastion host and a user");
         }
         // Editing keeps the stored password; a command prints one.
         let known = self.connection_config(&config.name).is_ok();
@@ -410,6 +410,11 @@ impl Backend for MockBackend {
     }
 
     fn save_connection(&self, config: &ConnectionConfig, editing: Option<&str>) -> Result<()> {
+        if let Some(ssh) = &config.ssh
+            && (ssh.host.trim().is_empty() || ssh.user.trim().is_empty())
+        {
+            bail!("The SSH tunnel needs a host and a user.");
+        }
         let mut state = self.state();
         let exists = state.catalog.iter().any(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == config.name);
         let is_connection = |n: &CatalogNode, name: &str| matches!(n.kind, NodeKind::Connection(_)) && n.label == name;

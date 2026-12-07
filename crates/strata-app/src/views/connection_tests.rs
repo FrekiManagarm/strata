@@ -21,6 +21,14 @@ fn open(
         crate::ui::theme::install(cx);
         backend::install(MockBackend::new(), cx);
     });
+    another(cx, make)
+}
+
+/// Another dialog over the same backend.
+fn another(
+    cx: &mut TestAppContext,
+    make: impl FnOnce(&mut Window, &mut gpui_kit::Context<ConnectionDialog>) -> ConnectionDialog + 'static,
+) -> (AnyWindowHandle, Entity<ConnectionDialog>) {
     let (window, view) = cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
         gpui_kit::open_window(
@@ -97,8 +105,8 @@ impl Fields {
 #[gpui_kit::test]
 fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
     let (handle, view) = open(cx, ConnectionDialog::new);
-    assert!(!shown(handle, "ssh", cx), "no SSH option until tunnels exist");
     click(handle, "advanced", cx);
+    assert!(!shown(handle, "conn-ssh-host", cx), "no tunnel unless asked for");
 
     set(handle, &view, |f| &f.host, "db.acme.io", cx);
     set(handle, &view, |f| &f.port, "6543", cx);
@@ -124,6 +132,38 @@ fn a_new_connection_saves_every_setting(cx: &mut TestAppContext) {
     assert_eq!(saved.project, "Acme");
     assert_eq!(saved.statement_timeout_secs, Some(30));
     assert_eq!((saved.environment, saved.read_only), (Environment::Local, false));
+}
+
+#[gpui_kit::test]
+fn an_ssh_tunnel_is_saved_and_loaded_back(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, ConnectionDialog::new);
+    click(handle, "advanced", cx);
+    set(handle, &view, |f| &f.host, "10.0.3.12", cx);
+    set(handle, &view, |f| &f.database, "billing", cx);
+    set(handle, &view, |f| &f.user, "me", cx);
+    click(handle, "ssh", cx);
+    assert!(shown(handle, "conn-ssh-host", cx));
+
+    // A bastion without a user can't be saved.
+    set(handle, &view, |f| &f.ssh_host, "bastion.acme.io", cx);
+    click(handle, "conn-save", cx);
+    let error = view.read_with(cx, |v, _| v.error.clone()).unwrap_or_default();
+    assert!(error.contains("SSH tunnel"), "{error}");
+
+    set(handle, &view, |f| &f.ssh_user, "ubuntu", cx);
+    set(handle, &view, |f| &f.ssh_key, "~/.ssh/id_ed25519", cx);
+    click(handle, "conn-save", cx);
+    let saved = cx.update(|cx| backend::get(cx).connection_config("billing")).unwrap();
+    let ssh = saved.ssh.expect("tunnel saved");
+    assert_eq!((ssh.host.as_str(), ssh.user.as_str(), ssh.key_path.as_str()), ("bastion.acme.io", "ubuntu", "~/.ssh/id_ed25519"));
+
+    // Editing shows it again, and turning it off removes it.
+    let (handle, view) = another(cx, |w, cx| ConnectionDialog::edit("billing".into(), false, w, cx));
+    assert!(shown(handle, "conn-ssh-host", cx), "edit opens the settings with the tunnel");
+    view.read_with(cx, |v, cx| assert_eq!(v.fields.ssh_user.read(cx).value().as_ref(), "ubuntu"));
+    click(handle, "ssh", cx);
+    click(handle, "conn-save", cx);
+    assert_eq!(cx.update(|cx| backend::get(cx).connection_config("billing")).unwrap().ssh, None);
 }
 
 #[gpui_kit::test]

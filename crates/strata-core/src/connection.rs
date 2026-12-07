@@ -74,10 +74,14 @@ impl Environment {
     }
 }
 
+/// A bastion the database is reached through.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SshTunnel {
     pub host: String,
+    /// As typed. Empty: 22.
+    pub port: String,
     pub user: String,
+    /// Private key file. Empty: the keys of `ssh-agent`.
     pub key_path: String,
 }
 
@@ -102,6 +106,7 @@ pub struct ConnectionConfig {
     pub project: String,
     /// Server-side `statement_timeout`. `None`: no limit.
     pub statement_timeout_secs: Option<u64>,
+    /// Reach the database through this bastion. `None`: directly.
     pub ssh: Option<SshTunnel>,
 }
 

@@ -6,13 +6,16 @@ use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt;
 use strata_core::connection::ServerInfo;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Config};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
-use crate::{ConnectParams, Result};
+use crate::tunnel::{Tunnel, TunnelStream};
+use crate::{ConnectParams, Error, Result};
 
-/// Open a session. TLS is used when the server offers it (`sslmode=prefer`),
-/// with certificates checked against the system trust store.
+/// Open a session, through the SSH tunnel when there is one. TLS is used
+/// when the server offers it (`sslmode=prefer`), with certificates checked
+/// against the system trust store.
 pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
     let mut config = Config::new();
     config
@@ -24,16 +27,36 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
         .application_name("strata")
         .connect_timeout(Duration::from_secs(8))
         .ssl_mode(SslMode::Prefer);
-    let tls = MakeRustlsConnect::new(ClientConfig::with_platform_verifier()?);
-    let (client, connection) = config.connect(tls).await?;
-    // The connection object does the actual I/O; it lives on the runtime
-    // until the client is dropped or the server goes away.
+    let mut tls = MakeRustlsConnect::new(ClientConfig::with_platform_verifier()?);
     let name = params.name.clone();
-    tokio::spawn(async move {
-        if let Err(e) = connection.await {
-            tracing::warn!(connection = %name, "session closed: {e}");
+    // The connection object does the actual I/O; it lives on the runtime
+    // until the client is dropped or the server goes away, and the tunnel
+    // with it.
+    let client = match &params.ssh {
+        None => {
+            let (client, connection) = config.connect(tls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    tracing::warn!(connection = %name, "session closed: {e}");
+                }
+            });
+            client
         }
-    });
+        Some(ssh) => {
+            let tunnel = Tunnel::open(ssh).await?;
+            let stream: TunnelStream = tunnel.stream(&params.host, params.port).await?;
+            let tls = <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::make_tls_connect(&mut tls, &params.host)
+                .map_err(|e| Error::Refused(format!("invalid host name {}: {e}", params.host)))?;
+            let (client, connection) = config.connect_raw(stream, tls).await?;
+            tokio::spawn(async move {
+                if let Err(e) = connection.await {
+                    tracing::warn!(connection = %name, "session closed: {e}");
+                }
+                tunnel.close().await;
+            });
+            client
+        }
+    };
     // Anything not explicitly started as READ WRITE is read-only. Set after
     // connecting rather than as a startup option, which poolers such as
     // PgBouncer reject.

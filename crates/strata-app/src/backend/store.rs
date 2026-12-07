@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use strata_core::connection::{ConnectionConfig, Environment};
+use strata_core::connection::{ConnectionConfig, Environment, SshTunnel};
 
 /// Keychain service under which passwords are stored, one entry per
 /// connection name.
@@ -46,6 +46,61 @@ pub struct SavedConnection {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_timeout_secs: Option<u64>,
+    /// Bastion the database is reached through.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SavedSsh>,
+}
+
+/// `[connection.ssh]` in the file.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct SavedSsh {
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    pub user: String,
+    /// Private key file. Missing: the keys of `ssh-agent`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_path: Option<String>,
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl SavedSsh {
+    fn from_tunnel(ssh: &SshTunnel) -> Result<Self> {
+        let host = ssh.host.trim();
+        let user = ssh.user.trim();
+        if host.is_empty() || user.is_empty() {
+            bail!("The SSH tunnel needs a host and a user.");
+        }
+        let port = if ssh.port.trim().is_empty() { "22" } else { ssh.port.trim() };
+        Ok(Self {
+            host: host.to_string(),
+            port: port.parse().map_err(|_| anyhow!("SSH port must be a number, got “{port}”."))?,
+            user: user.to_string(),
+            key_path: Some(ssh.key_path.trim().to_string()).filter(|k| !k.is_empty()),
+        })
+    }
+
+    /// What the driver needs to open the tunnel.
+    pub fn params(&self) -> strata_db::SshParams {
+        strata_db::SshParams {
+            host: self.host.clone(),
+            port: self.port,
+            user: self.user.clone(),
+            key_path: self.key_path.clone().unwrap_or_default(),
+        }
+    }
+
+    fn to_tunnel(&self) -> SshTunnel {
+        SshTunnel {
+            host: self.host.clone(),
+            port: self.port.to_string(),
+            user: self.user.clone(),
+            key_path: self.key_path.clone().unwrap_or_default(),
+        }
+    }
 }
 
 impl SavedConnection {
@@ -82,6 +137,7 @@ impl SavedConnection {
             password_ttl_secs: if password_command.is_some() { config.password_ttl_secs } else { 0 },
             project: Some(config.project.trim().to_string()).filter(|p| !p.is_empty()),
             statement_timeout_secs: config.statement_timeout_secs.filter(|s| *s > 0),
+            ssh: config.ssh.as_ref().map(SavedSsh::from_tunnel).transpose()?,
         })
     }
 
@@ -100,6 +156,7 @@ impl SavedConnection {
             password_ttl_secs: self.password_ttl_secs,
             project: self.project.clone().unwrap_or_default(),
             statement_timeout_secs: self.statement_timeout_secs,
+            ssh: self.ssh.as_ref().map(SavedSsh::to_tunnel),
             ..ConnectionConfig::default()
         }
     }
@@ -366,6 +423,38 @@ pub(crate) mod tests {
         assert_eq!(names(&store), ["first", "again", "last"]);
         assert_eq!(store.password("first").unwrap(), "pw-first");
         assert_eq!(store.password("again").unwrap(), "typed");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn the_ssh_tunnel_is_saved_and_read_back() {
+        let (store, dir) = temp_store("ssh");
+        let tunnel = |port: &str, key: &str| SshTunnel {
+            host: " bastion.acme.io ".into(),
+            port: port.into(),
+            user: "ubuntu".into(),
+            key_path: key.into(),
+        };
+        let config = ConnectionConfig { ssh: Some(tunnel("", " ~/.ssh/id_ed25519 ")), ..form() };
+        store.save(SavedConnection::from_config(&config).unwrap(), "", None).unwrap();
+        let text = fs::read_to_string(dir.join("connections.toml")).unwrap();
+        assert!(text.contains("[connection.ssh]"), "{text}");
+        let saved = store.list().unwrap().remove(0);
+        let ssh = saved.ssh.as_ref().unwrap();
+        assert_eq!((ssh.host.as_str(), ssh.port), ("bastion.acme.io", 22), "trimmed, default port");
+        assert_eq!(ssh.key_path.as_deref(), Some("~/.ssh/id_ed25519"));
+        assert_eq!(saved.to_config().ssh, Some(SshTunnel { host: "bastion.acme.io".into(), port: "22".into(), user: "ubuntu".into(), key_path: "~/.ssh/id_ed25519".into() }));
+
+        // No key: the agent's keys are used.
+        let agent = ConnectionConfig { ssh: Some(tunnel("2222", "")), ..form() };
+        let saved = SavedConnection::from_config(&agent).unwrap();
+        assert_eq!(saved.ssh.as_ref().map(|s| (s.port, s.key_path.clone())), Some((2222, None)));
+
+        // A host and a user are required, and the port must be a number.
+        let no_user = ConnectionConfig { ssh: Some(SshTunnel { user: " ".into(), ..tunnel("", "") }), ..form() };
+        assert!(SavedConnection::from_config(&no_user).unwrap_err().to_string().contains("host and a user"));
+        let bad_port = ConnectionConfig { ssh: Some(tunnel("ssh", "")), ..form() };
+        assert!(SavedConnection::from_config(&bad_port).unwrap_err().to_string().contains("SSH port"));
         fs::remove_dir_all(dir).ok();
     }
 
