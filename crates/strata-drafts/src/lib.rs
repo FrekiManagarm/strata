@@ -52,6 +52,72 @@ pub struct WritePlan {
     pub preview_sql: String,
 }
 
+/// Functions whose effects escape a rolled-back `READ ONLY` transaction
+/// (signals to other sessions, session-level locks, server files, other
+/// connections, replication slots…) or that only hold a session (sleeps).
+/// Matched without a `pg_catalog.` prefix.
+const FORBIDDEN_FUNCTIONS: &[&str] = &[
+    "pg_cancel_backend",
+    "pg_terminate_backend",
+    "pg_reload_conf",
+    "pg_rotate_logfile",
+    "pg_promote",
+    "pg_switch_wal",
+    "pg_create_restore_point",
+    "pg_log_backend_memory_contexts",
+    "pg_sleep",
+    "pg_sleep_for",
+    "pg_sleep_until",
+    "pg_advisory_lock",
+    "pg_advisory_lock_shared",
+    "pg_try_advisory_lock",
+    "pg_try_advisory_lock_shared",
+    "pg_advisory_unlock",
+    "pg_advisory_unlock_shared",
+    "pg_advisory_unlock_all",
+    "pg_read_file",
+    "pg_read_binary_file",
+    "pg_stat_file",
+    "pg_ls_dir",
+    "pg_drop_replication_slot",
+    "pg_copy_physical_replication_slot",
+    "pg_copy_logical_replication_slot",
+    "pg_replication_slot_advance",
+    "pg_import_system_collations",
+    "lo_import",
+    "lo_export",
+    "lo_unlink",
+];
+
+/// Same, for whole families.
+const FORBIDDEN_PREFIXES: &[&str] = &[
+    "dblink",
+    "pg_ls_",
+    "pg_file_",
+    "pg_stat_reset",
+    "pg_create_",
+    "pg_replication_origin_",
+    "pg_backup_",
+    "pg_wal_replay_",
+];
+
+/// The first function `parsed` calls that may have effects outside the
+/// transaction, if any.
+fn forbidden_function(parsed: &pg_query::ParseResult) -> Option<String> {
+    let mut called = parsed.functions();
+    called.sort();
+    called.into_iter().find(|name| {
+        let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
+        // `public.dblink_exec`: extensions live in any schema.
+        let bare = bare.rsplit('.').next().unwrap_or(bare);
+        FORBIDDEN_FUNCTIONS.contains(&bare) || FORBIDDEN_PREFIXES.iter().any(|p| bare.starts_with(p))
+    })
+}
+
+fn forbidden_message(function: &str) -> String {
+    format!("{function}() acts outside the read-only transaction Strata runs queries in")
+}
+
 /// Check that `condition` is a plain boolean expression, fit for the grid's
 /// `WHERE (…)`. Parsed alone as `SELECT 1 WHERE (condition)`: closing the
 /// parenthesis to add a clause (`UNION`, `FROM`, `ORDER BY`, `LIMIT`, a
@@ -97,6 +163,9 @@ pub fn check_condition(condition: &str) -> Result<(), String> {
     if !parsed.dml_tables().is_empty() {
         return refused("it modifies data");
     }
+    if let Some(function) = forbidden_function(&parsed) {
+        return refused(&forbidden_message(&function));
+    }
     Ok(())
 }
 
@@ -114,6 +183,9 @@ pub fn analyze(sql: &str) -> Result<Analysis, String> {
         return Ok(Analysis::Refused("Nothing to run.".into()));
     };
     let text = statement_text(sql, raw);
+    if let Some(function) = forbidden_function(&parsed) {
+        return Ok(refuse(&forbidden_message(&function)));
+    }
     Ok(match node {
         NodeEnum::SelectStmt(select) => {
             if select.into_clause.is_some() {
@@ -417,6 +489,30 @@ mod tests {
         assert!(refused("TRUNCATE users").contains("TRUNCATE"));
         assert!(refused("INSERT INTO users (id) VALUES (1)").contains("INSERT"));
         assert!(refused("COMMIT").contains("never run"));
+    }
+
+    #[test]
+    fn functions_acting_outside_the_transaction_are_refused() {
+        for sql in [
+            "SELECT pg_terminate_backend(123)",
+            "SELECT pg_catalog.pg_sleep(1e6)",
+            "SELECT * FROM users WHERE pg_advisory_lock(1) IS NOT NULL",
+            "SELECT dblink_exec('dbname=app', 'DROP TABLE users')",
+            "SELECT * FROM public.dblink('dbname=app', 'SELECT 1') AS t(x int)",
+            "SELECT pg_read_file('/etc/passwd')",
+            "SELECT pg_ls_waldir()",
+            "WITH x AS (SELECT pg_stat_reset()) SELECT * FROM x",
+            "EXPLAIN SELECT lo_export(1, '/tmp/x')",
+            "UPDATE users SET plan = pg_cancel_backend(1)::text WHERE id = 1",
+            "DELETE FROM users WHERE id = 1 AND pg_create_logical_replication_slot('s', 'p') IS NOT NULL",
+        ] {
+            assert!(refused(sql).contains("outside the read-only transaction"), "{sql}");
+        }
+        // Ordinary functions, including look-alikes, still run.
+        for sql in ["SELECT now(), lower(email), pg_size_pretty(1024), pg_sleepy_count FROM users", "SELECT pg_advisory_xact_lock(1)"] {
+            assert!(matches!(analyze(sql).unwrap(), Analysis::Read { .. }), "{sql}");
+        }
+        assert!(check_condition("pg_sleep(100) IS NOT NULL").unwrap_err().contains("pg_sleep"));
     }
 
     #[test]
