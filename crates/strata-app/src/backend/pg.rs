@@ -189,7 +189,7 @@ impl Backend for PgBackend {
                 let node = CatalogNode::new(
                     format!("c:{}", c.name),
                     c.name.clone(),
-                    NodeKind::Connection(env),
+                    NodeKind::Connection(env, c.color()),
                 )
                 .meta(if c.read_only() { format!("{} · read-only", env.tag()) } else { env.tag().to_string() })
                 .children(children);
@@ -396,7 +396,7 @@ mod tests {
         let backend = PgBackend::with_store(Store::in_dir(&dir)).unwrap();
 
         let catalog = backend.catalog().unwrap();
-        assert!(matches!(catalog[0].kind, NodeKind::Connection(strata_core::connection::Environment::Local)));
+        assert!(matches!(catalog[0].kind, NodeKind::Connection(strata_core::connection::Environment::Local, _)));
         fn find_table(nodes: &[CatalogNode], name: &str) -> Option<TableRef> {
             nodes.iter().find_map(|n| match &n.kind {
                 NodeKind::Table { table, .. } if table.schema == "strata_app" && table.name == name => Some(table.clone()),

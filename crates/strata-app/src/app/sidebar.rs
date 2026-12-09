@@ -366,6 +366,7 @@ impl Sidebar {
                 let name = conn.name().to_string();
                 let on = on_data && active == Some(conn.name());
                 let env = env_color(conn.environment);
+                let tint = conn.color.map(connection_color);
                 let group = SharedString::from(format!("cx-{name}"));
                 let picked = name.clone();
                 div()
@@ -378,10 +379,10 @@ impl Sidebar {
                     .items_center()
                     .justify_center()
                     .border_1()
-                    .border_color(if on { ca(env << 8 | 0x8C) } else { c(LINE) })
+                    .border_color(tile_border(on, env, tint))
                     .rounded(px(if on { 10. } else { 18. }))
-                    .bg(if on { ca(env << 8 | 0x24) } else { c(0x111216) })
-                    .text_color(c(if on { STRONG } else { MUTED }))
+                    .bg(tile_bg(on, env, tint))
+                    .text_color(tile_text(on, tint))
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .cursor_pointer()
@@ -516,6 +517,7 @@ impl Sidebar {
                 let name = conn.name().to_string();
                 let on = on_data && active == Some(conn.name());
                 let env = env_color(conn.environment);
+                let tint = conn.color.map(connection_color);
                 let db = conn.databases().first().map(|d| d.label.clone()).unwrap_or_default();
                 let picked = name.clone();
                 div()
@@ -543,10 +545,10 @@ impl Sidebar {
                             .items_center()
                             .justify_center()
                             .border_1()
-                            .border_color(if on { ca(env << 8 | 0x8C) } else { c(LINE) })
+                            .border_color(tile_border(on, env, tint))
                             .rounded(px(8.))
-                            .bg(if on { ca(env << 8 | 0x24) } else { c(0x111216) })
-                            .text_color(c(if on { STRONG } else { MUTED }))
+                            .bg(tile_bg(on, env, tint))
+                            .text_color(tile_text(on, tint))
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(conn.initials())
@@ -956,6 +958,33 @@ fn scope_chip(label: String) -> Div {
         .text_size(px(11.5))
         .text_color(c(CELL))
         .child(label)
+}
+
+// A connection's tile takes the color picked for it, else its environment's
+// tint once active. The environment dot on its corner stays either way.
+
+fn tile_border(on: bool, env: u32, tint: Option<u32>) -> Hsla {
+    match (on, tint) {
+        (true, t) => ca(t.unwrap_or(env) << 8 | 0x8C),
+        (false, Some(t)) => ca(t << 8 | 0x8C),
+        (false, None) => c(LINE),
+    }
+}
+
+fn tile_bg(on: bool, env: u32, tint: Option<u32>) -> Hsla {
+    match (on, tint) {
+        (true, t) => ca(t.unwrap_or(env) << 8 | 0x24),
+        (false, Some(t)) => ca(t << 8 | 0x2E),
+        (false, None) => c(0x111216),
+    }
+}
+
+fn tile_text(on: bool, tint: Option<u32>) -> Hsla {
+    match (on, tint) {
+        (true, _) => c(STRONG),
+        (false, Some(t)) => c(t),
+        (false, None) => c(MUTED),
+    }
 }
 
 /// The environment dot on a connection tile.
