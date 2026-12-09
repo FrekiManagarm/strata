@@ -21,6 +21,10 @@ use strata_core::connection::{ConnectionConfig, Environment, SshTunnel, SslMode}
 /// connection name.
 const KEYCHAIN_SERVICE: &str = "dev.strata.Strata";
 
+/// Why a stored password isn't used after the host, port, user or tunnel
+/// changed.
+pub const SERVER_CHANGED: &str = "The server changed since this connection was saved: type its password again.";
+
 /// A connection as written in the file.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedConnection {
@@ -125,6 +129,12 @@ impl SavedConnection {
     /// The TLS mode sessions use.
     pub fn ssl_mode(&self) -> SslMode {
         self.ssl_mode_setting().unwrap_or_else(|| SslMode::default_for(&self.host))
+    }
+
+    /// Whether a password for `other` may be sent to this connection's
+    /// server: same host, port, user and tunnel. The database may differ.
+    pub fn same_server(&self, other: &SavedConnection) -> bool {
+        self.host == other.host && self.port == other.port && self.user == other.user && self.ssh == other.ssh
     }
 
     /// Prod is always read-only, whatever the file says.
@@ -281,6 +291,16 @@ impl Store {
                 }
             }
         };
+        // A kept password was given for the old server; it never goes to
+        // another one.
+        if let Some(i) = slot
+            && password.is_empty()
+            && connection.password_command.is_none()
+            && !connections[i].same_server(&connection)
+            && !self.secrets.get(&connections[i].name)?.is_empty()
+        {
+            bail!("{SERVER_CHANGED}");
+        }
         // The new entry is written before the file and the old one removed
         // after it: a failure in between never loses the password.
         let password = match (&renamed_from, password.is_empty()) {
@@ -455,6 +475,35 @@ pub(crate) mod tests {
         assert_eq!(names(&store), ["first", "again", "last"]);
         assert_eq!(store.password("first").unwrap(), "pw-first");
         assert_eq!(store.password("again").unwrap(), "typed");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_stored_password_never_follows_the_connection_to_another_server() {
+        let (store, dir) = temp_store("server-changed");
+        let config = ConnectionConfig { password_command: String::new(), ..form() };
+        store.save(SavedConnection::from_config(&config).unwrap(), "secret", None).unwrap();
+        // Another database on the same server keeps the password.
+        let other_db = ConnectionConfig { database: "analytics".into(), ..config.clone() };
+        store.save(SavedConnection::from_config(&other_db).unwrap(), "", Some("app")).unwrap();
+        assert_eq!(store.password("app").unwrap(), "secret");
+        // Another host, port, user or tunnel needs it typed again.
+        for moved in [
+            ConnectionConfig { host: "evil.example.com".into(), ..other_db.clone() },
+            ConnectionConfig { port: "5433".into(), ..other_db.clone() },
+            ConnectionConfig { user: "admin".into(), ..other_db.clone() },
+            ConnectionConfig {
+                ssh: Some(SshTunnel { host: "b".into(), port: String::new(), user: "u".into(), key_path: String::new() }),
+                ..other_db.clone()
+            },
+        ] {
+            let err = store.save(SavedConnection::from_config(&moved).unwrap(), "", Some("app")).unwrap_err();
+            assert_eq!(err.to_string(), SERVER_CHANGED);
+        }
+        assert_eq!(store.list().unwrap()[0].host, "db.acme.io", "nothing saved");
+        let typed = ConnectionConfig { host: "new.example.com".into(), ..other_db };
+        store.save(SavedConnection::from_config(&typed).unwrap(), "new-secret", Some("app")).unwrap();
+        assert_eq!(store.password("app").unwrap(), "new-secret");
         fs::remove_dir_all(dir).ok();
     }
 
