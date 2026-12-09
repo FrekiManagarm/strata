@@ -4,8 +4,7 @@ use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt;
-use strata_core::connection::ServerInfo;
-use tokio_postgres::config::SslMode;
+use strata_core::connection::{ServerInfo, SslMode};
 use tokio_postgres::tls::MakeTlsConnect;
 use tokio_postgres::{Client, Config};
 use tokio_postgres_rustls::MakeRustlsConnect;
@@ -13,9 +12,9 @@ use tokio_postgres_rustls::MakeRustlsConnect;
 use crate::tunnel::{Tunnel, TunnelStream};
 use crate::{ConnectParams, Error, Result};
 
-/// Open a session, through the SSH tunnel when there is one. TLS is used
-/// when the server offers it (`sslmode=prefer`), with certificates checked
-/// against the system trust store.
+/// Open a session, through the SSH tunnel when there is one. TLS follows
+/// `params.ssl_mode`; certificates are always checked against the system
+/// trust store, with the host name.
 pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
     let mut config = Config::new();
     config
@@ -26,7 +25,11 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
         .password(password)
         .application_name("strata")
         .connect_timeout(Duration::from_secs(8))
-        .ssl_mode(SslMode::Prefer);
+        .ssl_mode(match params.ssl_mode {
+            SslMode::Disable => tokio_postgres::config::SslMode::Disable,
+            SslMode::Prefer => tokio_postgres::config::SslMode::Prefer,
+            SslMode::Require => tokio_postgres::config::SslMode::Require,
+        });
     let mut tls = MakeRustlsConnect::new(ClientConfig::with_platform_verifier()?);
     let name = params.name.clone();
     // The connection object does the actual I/O; it lives on the runtime

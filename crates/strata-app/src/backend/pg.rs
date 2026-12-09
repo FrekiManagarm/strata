@@ -80,6 +80,7 @@ impl PgBackend {
             password,
             statement_timeout_secs: saved.statement_timeout_secs,
             ssh: saved.ssh.as_ref().map(SavedSsh::params),
+            ssl_mode: saved.ssl_mode(),
         };
         Ok((saved, params))
     }
@@ -270,7 +271,9 @@ impl Backend for PgBackend {
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
         let saved = SavedConnection::from_config(config)?;
         let password = self.test_secret(config, &saved)?;
+        let ssl_mode = saved.ssl_mode();
         Ok(self.db.test(&ConnectParams {
+            ssl_mode,
             name: format!("{} (test)", saved.name),
             host: saved.host,
             port: saved.port,
