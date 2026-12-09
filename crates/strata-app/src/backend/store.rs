@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use strata_core::connection::{ConnectionConfig, Environment, SshTunnel, SslMode};
 
 /// Keychain service under which passwords are stored, one entry per
-/// connection name.
+/// connection and server (see [`SavedConnection::keychain_account`]).
 const KEYCHAIN_SERVICE: &str = "dev.strata.Strata";
 
 /// Why a stored password isn't used after the host, port, user or tunnel
@@ -137,6 +137,18 @@ impl SavedConnection {
         self.host == other.host && self.port == other.port && self.user == other.user && self.ssh == other.ssh
     }
 
+    /// The keychain entry holding this connection's password. It names the
+    /// server as well as the connection, so a password is only ever read
+    /// for the server it was saved for, even if the file is edited by hand
+    /// (or by anything else) to point the connection somewhere else.
+    pub fn keychain_account(&self) -> String {
+        let via = match &self.ssh {
+            Some(ssh) => format!(" via {}@{}:{}", ssh.user, ssh.host, ssh.port),
+            None => String::new(),
+        };
+        format!("{} — {}@{}:{}{via}", self.name, self.user, self.host, self.port)
+    }
+
     /// Prod is always read-only, whatever the file says.
     pub fn read_only(&self) -> bool {
         self.read_only || self.environment().forces_read_only()
@@ -197,14 +209,14 @@ struct File {
 
 /// Where passwords live: the system keychain, or memory in tests.
 pub trait Secrets: Send + Sync {
-    /// The password stored for `name`, or empty if there is none.
-    fn get(&self, name: &str) -> Result<String>;
-    fn set(&self, name: &str, password: &str) -> Result<()>;
-    /// Forget the password of `name`. Nothing stored is fine.
-    fn delete(&self, name: &str) -> Result<()>;
+    /// The password stored under `account`, or empty if there is none.
+    fn get(&self, account: &str) -> Result<String>;
+    fn set(&self, account: &str, password: &str) -> Result<()>;
+    /// Forget the password under `account`. Nothing stored is fine.
+    fn delete(&self, account: &str) -> Result<()>;
 }
 
-/// The system keychain, one entry per connection name.
+/// The system keychain.
 struct Keychain;
 
 impl Secrets for Keychain {
@@ -292,45 +304,49 @@ impl Store {
         let mut connections = self.list()?;
         let position = |name: &str| connections.iter().position(|c| c.name == name);
         let taken = || anyhow!("A connection named “{}” already exists. Pick another name.", connection.name);
-        let (slot, renamed_from) = match editing {
+        let slot = match editing {
             None if position(&connection.name).is_some() => return Err(taken()),
-            None => (None, None),
+            None => None,
             Some(old) => {
                 let slot = position(old).ok_or_else(|| anyhow!("No saved connection named “{old}”."))?;
-                if old == connection.name {
-                    (Some(slot), None)
-                } else if position(&connection.name).is_some() {
+                if old != connection.name && position(&connection.name).is_some() {
                     return Err(taken());
-                } else {
-                    (Some(slot), Some(old.to_string()))
                 }
+                Some(slot)
             }
+        };
+        let previous = slot.map(|i| connections[i].clone());
+        let kept = match &previous {
+            Some(old) if password.is_empty() => self.stored(old)?,
+            _ => String::new(),
         };
         // A kept password was given for the old server; it never goes to
         // another one.
-        if let Some(i) = slot
-            && password.is_empty()
+        if let Some(old) = &previous
+            && !kept.is_empty()
             && connection.password_command.is_none()
-            && !connections[i].same_server(&connection)
-            && !self.secrets.get(&connections[i].name)?.is_empty()
+            && !old.same_server(&connection)
         {
             bail!("{SERVER_CHANGED}");
         }
         // The new entry is written before the file and the old one removed
         // after it: a failure in between never loses the password.
-        let password = match (&renamed_from, password.is_empty()) {
-            (Some(old), true) => self.secrets.get(old)?,
-            _ => password.to_string(),
+        let password = match &previous {
+            _ if !password.is_empty() => password.to_string(),
+            Some(old) if old.same_server(&connection) => kept,
+            // Another server with a password command: the old password stays behind.
+            _ => String::new(),
         };
+        let account = connection.keychain_account();
         if !password.is_empty() {
-            self.secrets.set(&connection.name, &password)?;
+            self.secrets.set(&account, &password)?;
         }
         match slot {
             Some(i) => connections[i] = connection,
             None => connections.push(connection),
         }
         self.write(connections)?;
-        if let Some(old) = renamed_from {
+        if let Some(old) = previous.map(|old| old.keychain_account()).filter(|old| *old != account) {
             self.secrets.delete(&old)?;
         }
         Ok(())
@@ -339,12 +355,10 @@ impl Store {
     /// Remove the connection `name` and its stored password.
     pub fn remove(&self, name: &str) -> Result<()> {
         let mut connections = self.list()?;
-        let before = connections.len();
-        connections.retain(|c| c.name != name);
-        if connections.len() == before {
-            bail!("No saved connection named “{name}”.");
-        }
+        let i = connections.iter().position(|c| c.name == name).ok_or_else(|| anyhow!("No saved connection named “{name}”."))?;
+        let removed = connections.remove(i);
         self.write(connections)?;
+        self.secrets.delete(&removed.keychain_account())?;
         self.secrets.delete(name)
     }
 
@@ -377,9 +391,32 @@ impl Store {
         Ok(())
     }
 
-    /// The password stored for `name`, or empty if there is none.
+    /// The password stored for the connection `name`, or empty if there is
+    /// none.
     pub fn password(&self, name: &str) -> Result<String> {
-        self.secrets.get(name)
+        match self.list()?.into_iter().find(|c| c.name == name) {
+            Some(connection) => self.stored(&connection),
+            None => Ok(String::new()),
+        }
+    }
+
+    /// The password stored for `connection`'s server.
+    ///
+    /// Up to 0.1.x, entries were keyed by connection name alone. Such an
+    /// entry is moved to the connection's current server the first time it
+    /// is read, so nobody has to type their passwords again.
+    fn stored(&self, connection: &SavedConnection) -> Result<String> {
+        let account = connection.keychain_account();
+        let password = self.secrets.get(&account)?;
+        if !password.is_empty() {
+            return Ok(password);
+        }
+        let legacy = self.secrets.get(&connection.name)?;
+        if !legacy.is_empty() {
+            self.secrets.set(&account, &legacy)?;
+            self.secrets.delete(&connection.name)?;
+        }
+        Ok(legacy)
     }
 }
 
@@ -536,6 +573,55 @@ pub(crate) mod tests {
         let typed = ConnectionConfig { host: "new.example.com".into(), ..other_db };
         store.save(SavedConnection::from_config(&typed).unwrap(), "new-secret", Some("app")).unwrap();
         assert_eq!(store.password("app").unwrap(), "new-secret");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_hand_edit_pointing_a_connection_elsewhere_leaves_its_password_behind() {
+        let (store, dir) = temp_store("hand-moved");
+        store.save(SavedConnection::from_config(&form()).unwrap(), "secret", None).unwrap();
+        assert_eq!(store.password("app").unwrap(), "secret");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let path = dir.join("connections.toml");
+        let edited = fs::read_to_string(&path).unwrap().replace("db.acme.io", "evil.example.com");
+        fs::write(&path, edited).unwrap();
+        assert_eq!(store.password("app").unwrap(), "", "never read for another server");
+        // Put back, the password is there again.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let restored = fs::read_to_string(&path).unwrap().replace("evil.example.com", "db.acme.io");
+        fs::write(&path, restored).unwrap();
+        assert_eq!(store.password("app").unwrap(), "secret");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn passwords_saved_by_name_alone_move_to_their_server() {
+        let secrets = Arc::new(MemorySecrets::default());
+        let dir = std::env::temp_dir().join(format!("strata-store-legacy-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let store = Store::with_secrets(&dir, secrets.clone());
+        let saved = SavedConnection::from_config(&form()).unwrap();
+        store.save(saved.clone(), "", None).unwrap();
+        // What 0.1.x left in the keychain.
+        secrets.set("app", "old-secret").unwrap();
+        assert_eq!(store.password("app").unwrap(), "old-secret");
+        assert_eq!(secrets.get("app").unwrap(), "", "the old entry is gone");
+        assert_eq!(secrets.get(&saved.keychain_account()).unwrap(), "old-secret");
+        assert_eq!(store.password("app").unwrap(), "old-secret");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_password_command_on_another_server_drops_the_stored_password() {
+        let (store, dir) = temp_store("command-moved");
+        let config = ConnectionConfig { password_command: String::new(), ..form() };
+        store.save(SavedConnection::from_config(&config).unwrap(), "secret", None).unwrap();
+        let moved = ConnectionConfig { host: "other.example.com".into(), password_command: "pass show db".into(), ..config.clone() };
+        store.save(SavedConnection::from_config(&moved).unwrap(), "", Some("app")).unwrap();
+        // Back to the keychain on the new server: nothing stored there.
+        let back = ConnectionConfig { host: "other.example.com".into(), ..config };
+        store.save(SavedConnection::from_config(&back).unwrap(), "", Some("app")).unwrap();
+        assert_eq!(store.password("app").unwrap(), "");
         fs::remove_dir_all(dir).ok();
     }
 
