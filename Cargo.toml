@@ -32,3 +32,11 @@ tokio-postgres = "0.7"
 tokio-postgres-rustls = "0.13"
 russh = "0.66"
 tracing = "0.1"
+
+# Release binaries are what users run and what the updater downloads:
+# smaller and faster, at the cost of a slower release build. Panics keep
+# unwinding: the backend catches a panicking introspection thread.
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
