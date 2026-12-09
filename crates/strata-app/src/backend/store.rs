@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use strata_core::connection::{ConnectionConfig, Environment, SshTunnel};
+use strata_core::connection::{ConnectionColor, ConnectionConfig, Environment, SshTunnel};
 
 /// Keychain service under which passwords are stored, one entry per
 /// connection name.
@@ -44,6 +44,10 @@ pub struct SavedConnection {
     /// Explorer group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<String>,
+    /// `gray`, `red`, `orange`, `yellow`, `green`, `blue` or `purple`.
+    /// Missing or unknown: none, the tile takes the environment's tint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub statement_timeout_secs: Option<u64>,
     /// Bastion the database is reached through.
@@ -112,6 +116,10 @@ impl SavedConnection {
         }
     }
 
+    pub fn color(&self) -> Option<ConnectionColor> {
+        self.color.as_deref().and_then(ConnectionColor::from_tag)
+    }
+
     /// Prod is always read-only, whatever the file says.
     pub fn read_only(&self) -> bool {
         self.read_only || self.environment().forces_read_only()
@@ -136,6 +144,7 @@ impl SavedConnection {
             // An expiry only applies to a command's password.
             password_ttl_secs: if password_command.is_some() { config.password_ttl_secs } else { 0 },
             project: Some(config.project.trim().to_string()).filter(|p| !p.is_empty()),
+            color: config.color.map(|c| c.tag().to_string()),
             statement_timeout_secs: config.statement_timeout_secs.filter(|s| *s > 0),
             ssh: config.ssh.as_ref().map(SavedSsh::from_tunnel).transpose()?,
         })
@@ -155,6 +164,7 @@ impl SavedConnection {
             password_command: self.password_command.clone().unwrap_or_default(),
             password_ttl_secs: self.password_ttl_secs,
             project: self.project.clone().unwrap_or_default(),
+            color: self.color(),
             statement_timeout_secs: self.statement_timeout_secs,
             ssh: self.ssh.as_ref().map(SavedSsh::to_tunnel),
             ..ConnectionConfig::default()
@@ -349,6 +359,25 @@ pub(crate) mod tests {
         // Files written before these options existed still load.
         assert_eq!(dev.password_command, None);
         assert_eq!(dev.statement_timeout_secs, None);
+        assert_eq!(dev.color(), None);
+    }
+
+    #[test]
+    fn the_color_is_saved_by_name_and_unknown_ones_mean_none() {
+        let saved = SavedConnection::from_config(&ConnectionConfig { color: Some(ConnectionColor::Blue), ..form() }).unwrap();
+        assert_eq!(saved.color.as_deref(), Some("blue"));
+        assert_eq!(saved.to_config().color, Some(ConnectionColor::Blue));
+        let text = toml::to_string(&File { connections: vec![saved] }).unwrap();
+        assert!(text.contains("color = \"blue\""), "{text}");
+
+        let none = SavedConnection::from_config(&form()).unwrap();
+        assert_eq!(none.color, None);
+        assert!(!toml::to_string(&File { connections: vec![none] }).unwrap().contains("color"));
+
+        // Edited by hand: case doesn't matter, a typo is no color.
+        let hand = |color: &str| SavedConnection { color: Some(color.into()), ..SavedConnection::from_config(&form()).unwrap() };
+        assert_eq!(hand("Purple").color(), Some(ConnectionColor::Purple));
+        assert_eq!(hand("teal").color(), None);
     }
 
     fn form() -> ConnectionConfig {
