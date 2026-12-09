@@ -215,7 +215,7 @@ impl DataView {
         let cells = columns.iter().enumerate().map(|(ci, col)| {
             let is_edited = edited.contains(&ci) && !deleted;
             let (value, base_color, is_null) = match &row.values[ci] {
-                None => ("NULL".to_string(), FAINT, true),
+                None => (SharedString::from("NULL"), FAINT, true),
                 Some(v) => {
                     let color = if col.is_json() {
                         MUTED
@@ -224,7 +224,7 @@ impl DataView {
                     } else {
                         CELL
                     };
-                    (v.clone(), color, false)
+                    (cell_preview(v), color, false)
                 }
             };
             let color = if deleted {
