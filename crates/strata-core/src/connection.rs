@@ -74,6 +74,66 @@ impl Environment {
     }
 }
 
+/// Whether the session to Postgres is encrypted.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SslMode {
+    /// Never use TLS.
+    Disable,
+    /// TLS when the server offers it, plain otherwise. Someone on the
+    /// network can force plain, so only fit for a server on this machine.
+    Prefer,
+    /// TLS, with the certificate checked against the system trust store
+    /// and the host name (libpq's `verify-full`).
+    Require,
+}
+
+impl SslMode {
+    pub const ALL: [SslMode; 3] = [SslMode::Require, SslMode::Prefer, SslMode::Disable];
+
+    /// The mode used when none is set: `prefer` for a server on this
+    /// machine, `require` for any other.
+    pub fn default_for(host: &str) -> SslMode {
+        if is_local_host(host) { SslMode::Prefer } else { SslMode::Require }
+    }
+
+    /// As written in a URL or the connections file.
+    pub fn tag(self) -> &'static str {
+        match self {
+            SslMode::Disable => "disable",
+            SslMode::Prefer => "prefer",
+            SslMode::Require => "require",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            SslMode::Disable => "Off",
+            SslMode::Prefer => "If offered",
+            SslMode::Require => "Required",
+        }
+    }
+
+    /// libpq's `sslmode` values. `allow` is read as `prefer`; `verify-ca`
+    /// and `verify-full` as `require`, which always checks the certificate
+    /// and the host name. `None` for anything else.
+    pub fn parse(value: &str) -> Option<SslMode> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Some(SslMode::Disable),
+            "allow" | "prefer" => Some(SslMode::Prefer),
+            "require" | "verify-ca" | "verify-full" => Some(SslMode::Require),
+            _ => None,
+        }
+    }
+}
+
+/// `localhost`, a loopback address, or Docker's name for the host.
+pub fn is_local_host(host: &str) -> bool {
+    matches!(
+        host.trim().to_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "[::1]" | "host.docker.internal"
+    )
+}
+
 /// A color picked to tell connections apart in the rail and the explorer.
 /// It tints the connection's tile; the environment keeps its own dot, so a
 /// color never says whether a database is safe to write to.
@@ -142,7 +202,7 @@ pub struct SshTunnel {
     pub key_path: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ConnectionConfig {
     pub engine: Engine,
     pub name: String,
@@ -167,16 +227,62 @@ pub struct ConnectionConfig {
     pub statement_timeout_secs: Option<u64>,
     /// Reach the database through this bastion. `None`: directly.
     pub ssh: Option<SshTunnel>,
+    /// `None`: [`SslMode::default_for`] the host.
+    pub ssl_mode: Option<SslMode>,
 }
 
-/// The fields a `postgres://` URL fills in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its `Debug` output never shows the password.
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("engine", &self.engine)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &redacted(&self.password))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("password_command", &self.password_command)
+            .field("password_ttl_secs", &self.password_ttl_secs)
+            .field("project", &self.project)
+            .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("ssh", &self.ssh)
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
+}
+
+/// `""` or `<redacted>`, for `Debug` output.
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "<redacted>" }
+}
+
+/// The fields a `postgres://` URL fills in. Its `Debug` output never shows
+/// the password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub user: String,
     pub password: String,
     pub host: String,
     pub port: String,
     pub database: String,
+    /// From `?sslmode=`, when set to a value Strata knows.
+    pub ssl_mode: Option<SslMode>,
+}
+
+impl std::fmt::Debug for ParsedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedUrl")
+            .field("user", &self.user)
+            .field("password", &redacted(&self.password))
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
 }
 
 /// Parse `postgres://user:password@host:port/db?params`.
@@ -190,16 +296,22 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
     let (user, password) = auth.split_once(':').unwrap_or((auth, ""));
     let (host_port, db_part) = host_part.split_once('/')?;
     let (host, port) = host_port.split_once(':').unwrap_or((host_port, "5432"));
-    let database = db_part.split('?').next().unwrap_or(db_part);
+    let (database, query) = db_part.split_once('?').unwrap_or((db_part, ""));
     if user.is_empty() || host.is_empty() || database.is_empty() {
         return None;
     }
+    let ssl_mode = query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "sslmode")
+        .and_then(|(_, value)| SslMode::parse(value));
     Some(ParsedUrl {
         user: user.into(),
         password: password.into(),
         host: host.into(),
         port: port.into(),
         database: database.into(),
+        ssl_mode,
     })
 }
 
@@ -208,7 +320,7 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
 pub fn guess_environment(host: &str, database: &str) -> Option<Environment> {
     let host = host.trim().to_lowercase();
     let both = format!("{host} {}", database.trim().to_lowercase());
-    if matches!(host.as_str(), "localhost" | "127.0.0.1" | "::1" | "[::1]" | "host.docker.internal") {
+    if is_local_host(&host) {
         Some(Environment::Local)
     } else if ["stag", "preprod", "dev."].iter().any(|k| both.contains(k)) {
         Some(Environment::Staging)
@@ -305,8 +417,31 @@ mod tests {
                 host: "db.local".into(),
                 port: "6543".into(),
                 database: "app".into(),
+                ssl_mode: Some(SslMode::Require),
             }
         );
+    }
+
+    #[test]
+    fn sslmode_follows_the_url_and_defaults_to_require_off_this_machine() {
+        let mode = |url: &str| parse_url(url).unwrap().ssl_mode;
+        assert_eq!(mode("postgres://a@h/db"), None);
+        assert_eq!(mode("postgres://a@h/db?application_name=x&sslmode=disable"), Some(SslMode::Disable));
+        assert_eq!(mode("postgres://a@h/db?sslmode=verify-full"), Some(SslMode::Require));
+        assert_eq!(mode("postgres://a@h/db?sslmode=bogus"), None);
+        assert_eq!(SslMode::default_for("db.example.com"), SslMode::Require);
+        assert_eq!(SslMode::default_for("localhost"), SslMode::Prefer);
+        assert_eq!(SslMode::default_for("127.0.0.1"), SslMode::Prefer);
+    }
+
+    #[test]
+    fn debug_output_hides_passwords() {
+        let hidden = "never-shown";
+        let p = parse_url(&format!("postgres://bob:{hidden}@db.local/app")).unwrap();
+        let config = ConnectionConfig { password: hidden.into(), ..Default::default() };
+        for shown in [format!("{p:?}"), format!("{config:?}")] {
+            assert!(!shown.contains(hidden) && shown.contains("<redacted>"), "{shown}");
+        }
     }
 
     #[test]

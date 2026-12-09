@@ -84,6 +84,24 @@ jobs:
           name="strata-${{ needs.release.outputs.tag }}-${{ matrix.target }}.tar.gz"
           tar -czf "$name" -C "target/${{ matrix.target }}/release" strata
           echo "ARCHIVE=$name" >> "$GITHUB_ENV"
+      - name: Install zipsign
+        run: cargo install zipsign --version 0.3.0 --locked
+      - name: Sign
+        # The app refuses archives without a signature from this key
+        # (crates/strata-app/src/app/update.rs). The signature is bound to the
+        # file name, so the archive must not be renamed after this step.
+        env:
+          SIGNING_KEY: ${{ secrets.STRATA_RELEASE_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::The STRATA_RELEASE_SIGNING_KEY secret is missing: installed apps would refuse this release."
+            exit 1
+          fi
+          key="$RUNNER_TEMP/release.key"
+          printf '%s' "$SIGNING_KEY" | base64 --decode > "$key"
+          zipsign sign tar "$ARCHIVE" "$key"
+          rm -f "$key"
+          zipsign verify tar "$ARCHIVE" crates/strata-app/keys/release.pub
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
@@ -105,6 +123,7 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ needs.release.outputs.tag }}
+        # Computed over the signed archives.
         run: |
           sha256sum *.tar.gz > SHA256SUMS
           cat SHA256SUMS

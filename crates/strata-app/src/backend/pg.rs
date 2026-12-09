@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow, bail};
 use strata_db::{ConnectParams, Db, Secret};
 
-use super::store::{SavedConnection, SavedSsh, Store};
+use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::{CatalogNode, NodeKind};
@@ -21,12 +21,19 @@ use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
+/// Statements the console history keeps; older ones are dropped.
+const HISTORY_LIMIT: usize = 500;
+
 pub struct PgBackend {
     db: Db,
     store: Store,
     /// Passwords read from the keychain, so it is asked once per run.
     passwords: Mutex<HashMap<String, String>>,
-    history: Mutex<Vec<HistoryEntry>>,
+    /// Newest first, at most [`HISTORY_LIMIT`] entries.
+    history: Mutex<std::collections::VecDeque<HistoryEntry>>,
+    /// Statements recorded so far, for history ids that stay unique once
+    /// old entries are dropped.
+    recorded: std::sync::atomic::AtomicUsize,
     /// Agent access per connection. In memory until the MCP server lands.
     access: Mutex<HashMap<String, Access>>,
     /// Serves the screens that don't talk to Postgres yet.
@@ -45,6 +52,7 @@ impl PgBackend {
             store,
             passwords: Mutex::default(),
             history: Mutex::default(),
+            recorded: Default::default(),
             access: Mutex::default(),
             mock: MockBackend::new(),
         })
@@ -80,6 +88,7 @@ impl PgBackend {
             password,
             statement_timeout_secs: saved.statement_timeout_secs,
             ssh: saved.ssh.as_ref().map(SavedSsh::params),
+            ssl_mode: saved.ssl_mode(),
         };
         Ok((saved, params))
     }
@@ -101,8 +110,13 @@ impl PgBackend {
         if let Some(command) = &saved.password_command {
             return Ok(Secret::Command { command: command.clone(), ttl_secs: 0 });
         }
-        if !config.password.is_empty() || self.saved(&saved.name).is_err() {
-            return Ok(Secret::Plain(config.password.clone()));
+        let stored = match self.saved(&saved.name) {
+            Ok(stored) if config.password.is_empty() => stored,
+            _ => return Ok(Secret::Plain(config.password.clone())),
+        };
+        // The stored password was given for that server only.
+        if !stored.same_server(saved) {
+            bail!("{SERVER_CHANGED}");
         }
         let cached = self.passwords.lock().unwrap().get(&saved.name).cloned();
         Ok(Secret::Plain(match cached {
@@ -119,17 +133,15 @@ impl PgBackend {
             QueryOutcome::Failed(_) => ("just now · error".into(), HistoryStatus::Failed),
         };
         let mut history = self.history.lock().unwrap();
-        let id = format!("h{}", history.len());
-        history.insert(
-            0,
-            HistoryEntry {
-                id,
-                title,
-                sql: sql.to_string(),
-                detail,
-                status,
-            },
-        );
+        let id = format!("h{}", self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        history.push_front(HistoryEntry {
+            id,
+            title,
+            sql: sql.to_string(),
+            detail,
+            status,
+        });
+        history.truncate(HISTORY_LIMIT);
     }
 }
 
@@ -259,8 +271,13 @@ impl Backend for PgBackend {
         Ok(outcome)
     }
 
+    fn cancel_query(&self, connection: &str) -> Result<()> {
+        let saved = self.saved(connection)?;
+        Ok(self.db.cancel(&saved.name)?)
+    }
+
     fn query_history(&self) -> Vec<HistoryEntry> {
-        self.history.lock().unwrap().clone()
+        self.history.lock().unwrap().iter().cloned().collect()
     }
 
     fn saved_queries(&self) -> Vec<String> {
@@ -270,7 +287,9 @@ impl Backend for PgBackend {
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
         let saved = SavedConnection::from_config(config)?;
         let password = self.test_secret(config, &saved)?;
+        let ssl_mode = saved.ssl_mode();
         Ok(self.db.test(&ConnectParams {
+            ssl_mode,
             name: format!("{} (test)", saved.name),
             host: saved.host,
             port: saved.port,
@@ -498,6 +517,42 @@ mod tests {
 
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
+    #[test]
+    fn history_keeps_the_newest_statements() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let outcome = QueryOutcome::Failed(strata_core::console::QueryError {
+            message: String::new(),
+            line: None,
+            context: String::new(),
+            suggestion: None,
+            elapsed_ms: 0,
+        });
+        for i in 0..HISTORY_LIMIT + 10 {
+            backend.record(&format!("SELECT {i}"), &outcome);
+        }
+        let history = backend.query_history();
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 9));
+        let ids: std::collections::HashSet<_> = history.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(ids.len(), HISTORY_LIMIT, "ids stay unique");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn a_test_never_sends_the_stored_password_to_another_server() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        backend.passwords.lock().unwrap().insert("dev".into(), "cached".into());
+        let config = ConnectionConfig { password_command: String::new(), ..backend.connection_config("dev").unwrap() };
+        backend.save_connection(&config, Some("dev")).unwrap();
+        let moved = ConnectionConfig { host: "evil.example.com".into(), ..config.clone() };
+        let err = backend.test_connection(&moved).unwrap_err().to_string();
+        assert_eq!(err, SERVER_CHANGED);
+        // The same server still uses it (and fails to connect, port 1).
+        let err = backend.test_connection(&config).unwrap_err().to_string();
+        assert_ne!(err, SERVER_CHANGED);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
         // One directory per call: tests run in parallel, and some edit or
         // remove theirs.

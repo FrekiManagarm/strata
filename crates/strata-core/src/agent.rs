@@ -5,6 +5,16 @@
 //! rejects with a message the agent receives.
 
 use super::connection::Environment;
+use super::sql::{ident, quote};
+
+/// `42` or `-1.5` as is; anything else (`1e9`, `NaN`, `1); DROP …`) as a
+/// quoted string literal.
+fn literal(value: &str) -> String {
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
+    let number = !int.is_empty() && !frac.is_empty() && (int.chars().chain(frac.chars())).all(|c| c.is_ascii_digit());
+    if number { value.to_string() } else { quote(value) }
+}
 
 /// The coding agents Strata knows how to present.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,13 +99,16 @@ pub struct ProposedChange {
 }
 
 impl ProposedChange {
-    /// The SQL this change runs once approved.
+    /// The SQL this change runs once approved. Every name and value comes
+    /// from the agent, so names are quoted as identifiers and values as
+    /// literals, unless they are plain numbers.
     pub fn to_sql(&self) -> String {
-        let id = |r: &Vec<Cell>| r[0].new_value().to_string();
+        let id = |r: &Vec<Cell>| literal(r[0].new_value());
+        let table = self.table.split('.').map(ident).collect::<Vec<_>>().join(".");
         match self.kind {
             ChangeKind::Delete => {
                 let ids: Vec<String> = self.rows.iter().map(id).collect();
-                format!("DELETE FROM {} WHERE id IN ({});", self.table, ids.join(", "))
+                format!("DELETE FROM {table} WHERE id IN ({});", ids.join(", "))
             }
             ChangeKind::Update => self
                 .rows
@@ -106,12 +119,11 @@ impl ProposedChange {
                         .iter()
                         .zip(r)
                         .filter_map(|(name, cell)| match cell {
-                            Cell::Diff { to, .. } if to.parse::<f64>().is_ok() => Some(format!("{name} = {to}")),
-                            Cell::Diff { to, .. } => Some(format!("{name} = {}", super::sql::quote(to))),
+                            Cell::Diff { to, .. } => Some(format!("{} = {}", ident(name), literal(to))),
                             Cell::Plain(_) => None,
                         })
                         .collect();
-                    format!("UPDATE {} SET {} WHERE id = {};", self.table, set.join(", "), id(r))
+                    format!("UPDATE {table} SET {} WHERE id = {};", set.join(", "), id(r))
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -224,6 +236,22 @@ mod tests {
             vec![vec![Cell::plain("7"), Cell::diff("team", "free"), Cell::diff("14900", "0")]],
         );
         assert_eq!(c.to_sql(), "UPDATE public.users SET plan = 'free', mrr_cents = 0 WHERE id = 7;");
+    }
+
+    #[test]
+    fn names_and_values_from_the_agent_are_quoted() {
+        let mut c = change(
+            ChangeKind::Update,
+            vec![vec![Cell::plain("1); DROP TABLE users; --"), Cell::diff("a", "1e9"), Cell::diff("0", "NaN")]],
+        );
+        c.table = "public.Order".into();
+        c.columns = vec!["id".into(), "user".into(), "x = 1, y".into()];
+        assert_eq!(
+            c.to_sql(),
+            r#"UPDATE public."Order" SET "user" = '1e9', "x = 1, y" = 'NaN' WHERE id = '1); DROP TABLE users; --';"#
+        );
+        c.kind = ChangeKind::Delete;
+        assert_eq!(c.to_sql(), r#"DELETE FROM public."Order" WHERE id IN ('1); DROP TABLE users; --');"#);
     }
 
     #[test]

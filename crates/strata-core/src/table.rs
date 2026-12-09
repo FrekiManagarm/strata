@@ -214,9 +214,15 @@ impl TableData {
     }
 
     pub fn row_by_key(&self, key: &str) -> Option<&Row> {
+        self.rows.get(self.position_of(key)?)
+    }
+
+    /// The index of the row whose key is `key` ([`TableData::key_at`]'s
+    /// inverse), without building every row's key.
+    pub fn position_of(&self, key: &str) -> Option<usize> {
         match self.single_key() {
-            Some(k) => self.rows.iter().find(|r| r.values[k].as_deref() == Some(key)),
-            None => self.rows.get(key.strip_prefix('#')?.parse::<usize>().ok()?),
+            Some(k) => self.rows.iter().position(|r| r.values[k].as_deref() == Some(key)),
+            None => key.strip_prefix('#')?.parse::<usize>().ok().filter(|&i| i < self.rows.len()),
         }
     }
 }
