@@ -108,12 +108,29 @@ async fn resolve_password(params: &ConnectParams, cache: &PasswordCache) -> Resu
     }
 }
 
+/// Drop the sessions nobody used for [`IDLE_SESSION`] and nobody holds: the
+/// client goes, which ends its connection task and closes its tunnel.
+fn close_idle(sessions: &mut HashMap<String, CachedSession>, now: Instant) {
+    sessions.retain(|_, c| now.duration_since(c.used) < IDLE_SESSION || Arc::strong_count(&c.session) > 1);
+}
+
 /// A session: one client, used by one operation at a time so that
 /// transactions never interleave.
 type Session = Arc<AsyncMutex<Client>>;
 
-/// A cached session with what opened it and how to interrupt it.
-type CachedSession = (ConnectParams, Session, Arc<connect::Canceller>);
+/// A cached session with what opened it, how to interrupt it, and when it
+/// was last handed out.
+#[derive(Clone)]
+struct CachedSession {
+    params: ConnectParams,
+    session: Session,
+    canceller: Arc<connect::Canceller>,
+    used: Instant,
+}
+
+/// A session unused this long is closed (and its SSH tunnel with it); the
+/// next operation opens a new one.
+const IDLE_SESSION: Duration = Duration::from_secs(10 * 60);
 
 pub struct Db {
     runtime: Runtime,
@@ -137,9 +154,18 @@ impl Db {
             .enable_all()
             .build()
             .map_err(|e| Error::Refused(format!("couldn't start the database thread: {e}")))?;
+        let sessions: Arc<Mutex<HashMap<String, CachedSession>>> = Arc::default();
+        let weak = Arc::downgrade(&sessions);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(sessions) = weak.upgrade() else { return };
+                close_idle(&mut sessions.lock().unwrap(), Instant::now());
+            }
+        });
         Ok(Self {
             runtime,
-            sessions: Arc::default(),
+            sessions,
             passwords: Arc::default(),
             columns: Arc::default(),
         })
@@ -161,17 +187,26 @@ impl Db {
         let passwords = self.passwords.clone();
         let params = params.clone();
         async move {
-            let cached = sessions.lock().unwrap().get(&params.name).cloned();
-            if let Some((p, session, _)) = cached
-                && p == params
-                && !session.lock().await.is_closed()
+            let cached = sessions.lock().unwrap().get_mut(&params.name).map(|c| {
+                c.used = Instant::now();
+                c.clone()
+            });
+            if let Some(cached) = cached
+                && cached.params == params
+                && !cached.session.lock().await.is_closed()
             {
-                return Ok(session);
+                return Ok(cached.session);
             }
             let password = resolve_password(&params, &passwords).await?;
             let (client, canceller) = connect::connect(&params, &password).await?;
             let session: Session = Arc::new(AsyncMutex::new(client));
-            sessions.lock().unwrap().insert(params.name.clone(), (params, session.clone(), Arc::new(canceller)));
+            let cached = CachedSession {
+                params: params.clone(),
+                session: session.clone(),
+                canceller: Arc::new(canceller),
+                used: Instant::now(),
+            };
+            sessions.lock().unwrap().insert(params.name.clone(), cached);
             Ok(session)
         }
     }
@@ -188,7 +223,7 @@ impl Db {
     /// any. The operation waiting on it fails with Postgres's
     /// "canceling statement due to user request".
     pub fn cancel(&self, name: &str) -> Result<()> {
-        let Some((_, _, canceller)) = self.sessions.lock().unwrap().get(name).cloned() else {
+        let Some(canceller) = self.sessions.lock().unwrap().get(name).map(|c| c.canceller.clone()) else {
             return Ok(());
         };
         self.run(async move { canceller.cancel().await })
