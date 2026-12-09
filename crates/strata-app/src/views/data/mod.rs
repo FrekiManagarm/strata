@@ -177,6 +177,10 @@ pub struct DataView {
     changes: ChangeSet,
     /// Stored version of every row with a draft, so the Apply dialog can show
     /// "from → to" even when a filter has since hidden the row.
+    /// Pretty-printed JSON values shown in the inspector, by the hash of
+    /// their text: parsing and printing a large document on every frame
+    /// made scrolling and hovering lag.
+    pretty_json: std::cell::RefCell<HashMap<u64, SharedString>>,
     originals: BTreeMap<RowKey, Row>,
     show_pending_sql: bool,
     toast: Option<Toast>,
@@ -237,6 +241,7 @@ impl DataView {
             title_column: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
+            pretty_json: Default::default(),
             show_pending_sql: false,
             toast: None,
         };
@@ -559,11 +564,8 @@ impl DataView {
     // ------------------------------------------------------------ rows
 
     /// The row as stored in the database (before drafts).
-    fn stored_row(&self, key: &str) -> Option<Row> {
-        self.originals
-            .get(key)
-            .cloned()
-            .or_else(|| self.data.as_ref()?.row_by_key(key).cloned())
+    fn stored_row(&self, key: &str) -> Option<&Row> {
+        self.originals.get(key).or_else(|| self.data.as_ref()?.row_by_key(key))
     }
 
     fn select(&mut self, key: RowKey, cx: &mut Context<Self>) {
@@ -614,7 +616,7 @@ impl DataView {
 
     fn remember_original(&mut self, key: &str) {
         if !self.originals.contains_key(key) {
-            if let Some(row) = self.stored_row(key) {
+            if let Some(row) = self.stored_row(key).cloned() {
                 self.originals.insert(key.to_string(), row);
             }
         }
@@ -638,7 +640,7 @@ impl DataView {
         let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
             return;
         };
-        let Some(mut row) = self.stored_row(&key) else {
+        let Some(mut row) = self.stored_row(&key).cloned() else {
             return;
         };
         self.changes.apply_to(&key, &mut row, &data.columns);
@@ -663,7 +665,7 @@ impl DataView {
         let key = editor.key.clone();
         let columns = data.columns.clone();
         self.remember_original(&key);
-        let Some(stored) = self.stored_row(&key) else {
+        let Some(stored) = self.stored_row(&key).cloned() else {
             return;
         };
         self.changes.stage_row(&key, draft, &stored, &columns);
