@@ -1,0 +1,25 @@
+# cargo-deny: what CI checks in the dependency tree (`cargo deny check`).
+#
+# - advisories: no dependency with a known vulnerability (RustSec database).
+#   A yanked version is reported but doesn't fail the build: it is often
+#   pinned by a dependency we can't update yet.
+# - sources: every crate comes from crates.io, never an unknown registry or
+#   git repository.
+#
+# Licenses aren't checked yet: the project has no license of its own to be
+# compatible with. Every dependency today offers a permissive one.
+
+[graph]
+all-features = false
+
+[advisories]
+yanked = "warn"
+# An advisory that doesn't apply to how Strata uses a crate goes here, with
+# the reason, until the dependency is updated:
+# ignore = [{ id = "RUSTSEC-YYYY-NNNN", reason = "…" }]
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

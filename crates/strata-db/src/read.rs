@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use strata_core::changeset::{DraftAction, DraftProposal, DraftRow};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
-use strata_core::query::TableQuery;
+use strata_core::query::{Page, TableQuery};
 use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats, paging_key};
 use strata_drafts::{Analysis, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
 use tokio_postgres::error::ErrorPosition;
@@ -42,8 +42,18 @@ fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
 
-pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQuery) -> Result<TableData> {
-    let columns = table_columns(client, table).await?;
+/// One page of `table`. `known_columns`: the columns an earlier page of the
+/// same table came back with, to skip reading them again.
+pub async fn fetch_table(
+    client: &mut Client,
+    table: &TableRef,
+    query: &TableQuery,
+    known_columns: Option<Vec<Column>>,
+) -> Result<TableData> {
+    let columns = match known_columns {
+        Some(columns) => columns,
+        None => table_columns(client, table).await?,
+    };
     for filter in &query.filters {
         strata_drafts::check_condition(&filter.sql).map_err(Error::Refused)?;
     }
@@ -57,25 +67,39 @@ pub async fn fetch_table(client: &mut Client, table: &TableRef, query: &TableQue
         }
     };
     let started = Instant::now();
-    let tx = client.build_transaction().read_only(true).start().await?;
-    let mut rows = text_rows(&tx, &sql).await?;
+    // One round trip for the whole read-only transaction: it matters through
+    // an SSH tunnel, once per page while scrolling. `sql` is a single
+    // statement (checked above); the newlines end any `--` comment.
+    let batch = format!("BEGIN TRANSACTION READ ONLY;\n{sql}\n;ROLLBACK");
+    let mut rows = match text_rows(client, &batch).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            // The failed statement left the transaction open and aborted.
+            let _ = client.batch_execute("ROLLBACK").await;
+            return Err(e);
+        }
+    };
     // page_sql asks for one extra row: its presence means a next page.
     let has_more = rows.len() > query.limit;
     rows.truncate(query.limit);
     let elapsed_ms = ms(started);
-    let stats = tx
-        .query_opt(
-            "SELECT greatest(c.reltuples, 0)::float8, pg_total_relation_size(c.oid)
-             FROM pg_class c WHERE c.oid = to_regclass($1)",
-            &[&table.sql()],
-        )
-        .await?
-        .map(|r| TableStats {
-            row_estimate: r.get::<_, f64>(0) as u64,
-            size_bytes: r.get::<_, i64>(1) as u64,
-        })
-        .unwrap_or_default();
-    tx.rollback().await?;
+    // The size and row estimate only show for the first page.
+    let stats = if query.page == Page::First {
+        client
+            .query_opt(
+                "SELECT greatest(c.reltuples, 0)::float8, pg_total_relation_size(c.oid)
+                 FROM pg_class c WHERE c.oid = to_regclass($1)",
+                &[&table.sql()],
+            )
+            .await?
+            .map(|r| TableStats {
+                row_estimate: r.get::<_, f64>(0) as u64,
+                size_bytes: r.get::<_, i64>(1) as u64,
+            })
+            .unwrap_or_default()
+    } else {
+        TableStats::default()
+    };
     Ok(TableData {
         table: table.clone(),
         columns,

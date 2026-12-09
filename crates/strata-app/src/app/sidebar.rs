@@ -38,7 +38,9 @@ pub enum SidebarEvent {
 }
 
 pub struct Sidebar {
-    catalog: Vec<CatalogNode>,
+    /// Shared with the data view, never copied: it holds every table's
+    /// columns, keys and indexes.
+    catalog: std::sync::Arc<[CatalogNode]>,
     /// The view highlighted in the rail; the schema panel shows on Data only.
     route: Route,
     /// Pending agent sessions, shown as a badge on "Agent review".
@@ -90,7 +92,7 @@ impl Sidebar {
             _ => cx.notify(),
         })];
         let mut this = Self {
-            catalog: vec![],
+            catalog: std::sync::Arc::from([]),
             route: Route::Data,
             pending_agents: 0,
             wide: false,
@@ -117,7 +119,7 @@ impl Sidebar {
             |this, result, cx| {
                 match result {
                     Ok(catalog) => {
-                        this.catalog = catalog;
+                        this.catalog = catalog.into();
                         if let Some(t) = this.current.clone() {
                             this.follow_table(&t);
                         }
@@ -130,7 +132,7 @@ impl Sidebar {
         );
     }
 
-    pub fn catalog(&self) -> &[CatalogNode] {
+    pub fn catalog(&self) -> &std::sync::Arc<[CatalogNode]> {
         &self.catalog
     }
 

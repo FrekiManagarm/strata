@@ -168,7 +168,7 @@ fn launch(backend: BigTable, cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHan
         )
         .expect("open test window")
     });
-    let handle: gpui_kit::AnyWindowHandle = window.into();
+    let handle: gpui_kit::AnyWindowHandle = window;
     cx.run_until_parked();
     (handle, view)
 }
@@ -660,4 +660,22 @@ fn a_deleted_connection_closes_its_tabs(cx: &mut TestAppContext) {
         assert!(v.blank && v.current_table().is_none(), "nothing left: the blank screen");
         assert!(v.data.is_none() && v.parked.is_empty());
     });
+}
+
+#[test]
+fn the_grid_stops_loading_at_its_row_limit() {
+    let table = TableRef::new("public", "big");
+    let page = |rows: usize| TableData {
+        table: table.clone(),
+        columns: vec![Column::new("id", "int4", ColumnKind::Number).primary_key()],
+        rows: (0..rows).map(|i| Row { values: vec![Some(i.to_string())] }).collect(),
+        stats: TableStats::default(),
+        elapsed_ms: 1,
+        has_more: true,
+        read_only: false,
+    };
+    let query = TableQuery::default();
+    assert!(super::next_query(&query, &page(500), 500).is_some());
+    let full = page(super::MAX_LOADED_ROWS);
+    assert!(super::next_query(&query, &full, super::MAX_LOADED_ROWS).is_none());
 }

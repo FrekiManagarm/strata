@@ -5,8 +5,19 @@
 //! by `.github/workflows/release-plz.yml`. At startup [`UpdateNotice`] asks
 //! GitHub, off the UI thread, whether a newer version exists. If one does, a
 //! small notice offers to install it. Installing replaces the `strata`
-//! executable on disk (after a checksum check). The running process keeps the
-//! old code until the user restarts.
+//! executable on disk, once the archive's signature and checksum check out.
+//! The running process keeps the old code until the user restarts.
+//!
+//! ## Signature
+//!
+//! Each archive is signed with [zipsign] in the release workflow; the
+//! signature sits inside the `.tar.gz` (plain `tar` still reads it) and is
+//! bound to the archive's file name. The public key, `keys/release.pub`, is
+//! built into the app, and an archive that no key matches is never
+//! installed. `SHA256SUMS` alone only catches a corrupted download: anyone
+//! able to replace the release assets could replace it too.
+//!
+//! [zipsign]: https://github.com/Kijewski/zipsign
 //!
 //! The current version is the workspace version (`[workspace.package]`),
 //! baked in at compile time.
@@ -23,6 +34,11 @@ use crate::ui::*;
 const REPO_OWNER: &str = "FrekiManagarm";
 const REPO_NAME: &str = "strata";
 const BIN_NAME: &str = "strata";
+
+/// The ed25519 key release archives are signed with (raw, 32 bytes). The
+/// signing key is the `STRATA_RELEASE_SIGNING_KEY` secret of the release
+/// workflow.
+const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/release.pub");
 
 /// The version this binary was built as.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -56,6 +72,7 @@ fn updater(tag: Option<&str>) -> self_update::errors::Result<self_update::backen
         .bin_name(BIN_NAME)
         .current_version(CURRENT_VERSION)
         .checksum_from_asset("SHA256SUMS")
+        .verifying_keys([RELEASE_KEY])
         // The notice is the consent; nothing goes to stdout.
         .no_confirm(true)
         .show_output(false)
@@ -96,9 +113,9 @@ impl UpdateNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let notice = Self { state: State::Idle };
         if enabled() {
-            let task = cx.background_spawn(async { check() });
+            let task = crate::backend::blocking(cx, check);
             cx.spawn(async move |this, cx| {
-                let result = task.await;
+                let Some(result) = task.await else { return };
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(Some(version)) => this.state = State::Available(version),
@@ -122,9 +139,9 @@ impl UpdateNotice {
         self.state = State::Installing(version.clone());
         cx.notify();
         let v = version.clone();
-        let task = cx.background_spawn(async move { install(&v) });
+        let task = crate::backend::blocking(cx, move || install(&v));
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the update stopped unexpectedly")));
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(()) => State::ReadyToRestart(version),
@@ -224,6 +241,33 @@ mod tests {
     fn leaves_app_bundles_alone() {
         let exe = Some(Path::new("/Applications/Strata.app/Contents/MacOS/strata"));
         assert!(!should_check(false, false, exe));
+    }
+
+    /// Signed with the release signing key: proves `keys/release.pub` is
+    /// its public half. The signature is bound to the file name.
+    #[test]
+    fn archives_signed_with_the_release_key_are_accepted() {
+        let signed = Path::new(env!("CARGO_MANIFEST_DIR")).join("keys/testdata/strata-v9.9.9-aarch64-apple-darwin.tar.gz");
+        self_update::verify_signature(&signed, &[super::RELEASE_KEY]).unwrap();
+        let renamed = std::env::temp_dir().join(format!("strata-v9.9.8-renamed-{}.tar.gz", std::process::id()));
+        std::fs::copy(&signed, &renamed).unwrap();
+        assert!(self_update::verify_signature(&renamed, &[super::RELEASE_KEY]).is_err());
+        std::fs::remove_file(renamed).ok();
+    }
+
+    #[test]
+    fn unsigned_archives_are_refused() {
+        let dir = std::env::temp_dir().join(format!("strata-unsigned-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("strata"), "not the real thing").unwrap();
+        let archive = dir.join("strata-v9.9.9-aarch64-apple-darwin.tar.gz");
+        let status = std::process::Command::new("tar")
+            .args(["-czf", archive.to_str().unwrap(), "-C", dir.to_str().unwrap(), "strata"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert!(self_update::verify_signature(&archive, &[super::RELEASE_KEY]).is_err());
+        std::fs::remove_dir_all(dir).ok();
     }
 
     #[test]

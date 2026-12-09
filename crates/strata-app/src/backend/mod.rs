@@ -8,8 +8,8 @@
 //! ## Threading
 //!
 //! Methods are **blocking** and must never run on the UI thread. Views call
-//! them through [`spawn`], which runs the call on GPUI's background executor
-//! and hands the result back to the view on the UI thread. Blocking calls keep
+//! them through [`spawn`], which runs the call on a thread of its own (see
+//! [`blocking`]) and hands the result back to the view on the UI thread. Blocking calls keep
 //! implementations simple (a sync driver, a pool, or `block_on` over an async
 //! one all fit) and keep async runtimes out of the views.
 
@@ -21,7 +21,7 @@ mod store;
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui_kit::{App, AppContext, Context, Global, Window};
+use gpui_kit::{App, AppContext, Context, Global, Task, Window};
 
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::CatalogNode;
@@ -115,6 +115,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Run one statement on `connection` (empty: the first saved one).
     /// Writes are intercepted and become drafts.
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome>;
+    /// Stop the statement running on `connection` (empty: the first saved
+    /// one). The call waiting on it returns the server's cancel error.
+    fn cancel_query(&self, _connection: &str) -> Result<()> {
+        Ok(())
+    }
     fn query_history(&self) -> Vec<HistoryEntry>;
     fn saved_queries(&self) -> Vec<String>;
 
@@ -158,8 +163,37 @@ pub fn get(cx: &App) -> Arc<dyn Backend> {
     cx.global::<BackendHandle>().0.clone()
 }
 
-/// Run `call` on the background executor, then `done` on the UI thread with
-/// the view and the result. Dropped silently if the view is gone by then.
+/// Run a blocking `call` off the UI thread; the task resolves to its result,
+/// or `None` if it panicked.
+///
+/// The call gets a thread of its own rather than one of GPUI's background
+/// executor threads: those are few, and GPUI needs them for its own work
+/// (text layout, image decoding…). A slow query or an unreachable host that
+/// held one would slow the whole UI down, and a few at once would freeze it.
+/// Waiting for the result is asynchronous, so it holds no thread.
+///
+/// Tests keep the executor so `run_until_parked` still sees the call finish.
+pub fn blocking<T: Send + 'static>(cx: &App, call: impl FnOnce() -> T + Send + 'static) -> Task<Option<T>> {
+    #[cfg(test)]
+    {
+        cx.background_spawn(async move { Some(call()) })
+    }
+    #[cfg(not(test))]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let started = std::thread::Builder::new().name("strata-backend".into()).spawn(move || {
+            let _ = tx.send(call());
+        });
+        if let Err(e) = started {
+            tracing::error!("couldn't start a backend thread: {e}");
+        }
+        cx.background_spawn(async move { rx.await.ok() })
+    }
+}
+
+/// Run `call` off the UI thread (see [`blocking`]), then `done` on the UI thread with
+/// the view and the result. Dropped silently if the view is gone by then, or if
+/// `call` panicked.
 pub fn spawn<V, T>(
     cx: &mut Context<V>,
     call: impl FnOnce(&dyn Backend) -> T + Send + 'static,
@@ -169,9 +203,9 @@ pub fn spawn<V, T>(
     T: Send + 'static,
 {
     let backend = get(cx);
-    let task = cx.background_spawn(async move { call(backend.as_ref()) });
+    let task = blocking(cx, move || call(backend.as_ref()));
     cx.spawn(async move |this, cx| {
-        let result = task.await;
+        let Some(result) = task.await else { return };
         this.update(cx, |view, cx| done(view, result, cx)).ok();
     })
     .detach();
@@ -189,9 +223,9 @@ pub fn spawn_in<V, T>(
     T: Send + 'static,
 {
     let backend = get(cx);
-    let task = cx.background_spawn(async move { call(backend.as_ref()) });
+    let task = blocking(cx, move || call(backend.as_ref()));
     cx.spawn_in(window, async move |this, cx| {
-        let result = task.await;
+        let Some(result) = task.await else { return };
         this.update_in(cx, |view, window, cx| done(view, result, window, cx)).ok();
     })
     .detach();
