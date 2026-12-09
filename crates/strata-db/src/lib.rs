@@ -58,8 +58,9 @@ pub struct ConnectParams {
     pub ssl_mode: SslMode,
 }
 
-/// Where the password comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the password comes from. Its `Debug` output never shows the
+/// password.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Secret {
     Plain(String),
     /// Printed by a shell command, run when a session opens. Its output is
@@ -67,8 +68,20 @@ pub enum Secret {
     Command { command: String, ttl_secs: u64 },
 }
 
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Secret::Plain(p) if p.is_empty() => f.write_str("Plain(\"\")"),
+            Secret::Plain(_) => f.write_str("Plain(<redacted>)"),
+            Secret::Command { command, ttl_secs } => {
+                f.debug_struct("Command").field("command", command).field("ttl_secs", ttl_secs).finish()
+            }
+        }
+    }
+}
+
 /// Passwords printed by commands, per connection name, with when they
-/// were obtained.
+/// expire.
 type PasswordCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
 
 /// The password for `params`, running its command if needed.
@@ -77,13 +90,19 @@ async fn resolve_password(params: &ConnectParams, cache: &PasswordCache) -> Resu
         Secret::Plain(p) => Ok(p.clone()),
         Secret::Command { command, ttl_secs } => {
             if *ttl_secs > 0
-                && let Some((p, at)) = cache.lock().unwrap().get(&params.name)
-                && at.elapsed() < Duration::from_secs(*ttl_secs)
+                && let Some((p, expires)) = cache.lock().unwrap().get(&params.name)
+                && Instant::now() < *expires
             {
                 return Ok(p.clone());
             }
             let p = password::run(command, &params.host, params.port, &params.user).await?;
-            cache.lock().unwrap().insert(params.name.clone(), (p.clone(), Instant::now()));
+            let mut cache = cache.lock().unwrap();
+            // Expired passwords don't linger in memory.
+            let now = Instant::now();
+            cache.retain(|_, (_, expires)| now < *expires);
+            if *ttl_secs > 0 {
+                cache.insert(params.name.clone(), (p.clone(), now + Duration::from_secs(*ttl_secs)));
+            }
             Ok(p)
         }
     }

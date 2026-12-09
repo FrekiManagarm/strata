@@ -145,7 +145,7 @@ pub struct SshTunnel {
     pub key_path: String,
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Default, PartialEq)]
 pub struct ConnectionConfig {
     pub engine: Engine,
     pub name: String,
@@ -172,8 +172,37 @@ pub struct ConnectionConfig {
     pub ssl_mode: Option<SslMode>,
 }
 
-/// The fields a `postgres://` URL fills in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Its `Debug` output never shows the password.
+impl std::fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("engine", &self.engine)
+            .field("name", &self.name)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("user", &self.user)
+            .field("password", &redacted(&self.password))
+            .field("environment", &self.environment)
+            .field("read_only", &self.read_only)
+            .field("password_command", &self.password_command)
+            .field("password_ttl_secs", &self.password_ttl_secs)
+            .field("project", &self.project)
+            .field("statement_timeout_secs", &self.statement_timeout_secs)
+            .field("ssh", &self.ssh)
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
+}
+
+/// `""` or `<redacted>`, for `Debug` output.
+fn redacted(secret: &str) -> &'static str {
+    if secret.is_empty() { "" } else { "<redacted>" }
+}
+
+/// The fields a `postgres://` URL fills in. Its `Debug` output never shows
+/// the password.
+#[derive(Clone, PartialEq, Eq)]
 pub struct ParsedUrl {
     pub user: String,
     pub password: String,
@@ -182,6 +211,19 @@ pub struct ParsedUrl {
     pub database: String,
     /// From `?sslmode=`, when set to a value Strata knows.
     pub ssl_mode: Option<SslMode>,
+}
+
+impl std::fmt::Debug for ParsedUrl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParsedUrl")
+            .field("user", &self.user)
+            .field("password", &redacted(&self.password))
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("database", &self.database)
+            .field("ssl_mode", &self.ssl_mode)
+            .finish()
+    }
 }
 
 /// Parse `postgres://user:password@host:port/db?params`.
@@ -331,6 +373,16 @@ mod tests {
         assert_eq!(SslMode::default_for("db.example.com"), SslMode::Require);
         assert_eq!(SslMode::default_for("localhost"), SslMode::Prefer);
         assert_eq!(SslMode::default_for("127.0.0.1"), SslMode::Prefer);
+    }
+
+    #[test]
+    fn debug_output_hides_passwords() {
+        let hidden = "never-shown";
+        let p = parse_url(&format!("postgres://bob:{hidden}@db.local/app")).unwrap();
+        let config = ConnectionConfig { password: hidden.into(), ..Default::default() };
+        for shown in [format!("{p:?}"), format!("{config:?}")] {
+            assert!(!shown.contains(hidden) && shown.contains("<redacted>"), "{shown}");
+        }
     }
 
     #[test]

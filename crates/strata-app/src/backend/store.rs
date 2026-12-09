@@ -339,9 +339,23 @@ impl Store {
             fs::create_dir_all(dir)?;
         }
         // Write then rename, so a crash never leaves a half-written file.
-        let tmp = self.path.with_extension("toml.tmp");
-        fs::write(&tmp, text)?;
-        fs::rename(&tmp, &self.path)?;
+        // The temporary file is new (never an existing file or link) and,
+        // like the result, readable by this user only: password commands
+        // may name vaults, roles or tokens.
+        let tmp = self.path.with_extension(format!("toml.{}.tmp", std::process::id()));
+        let _ = fs::remove_file(&tmp);
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&tmp).and_then(|mut f| {
+            std::io::Write::write_all(&mut f, text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(e) = written.and_then(|()| fs::rename(&tmp, &self.path)) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e).with_context(|| format!("writing {}", self.path.display()));
+        }
         Ok(())
     }
 
@@ -504,6 +518,19 @@ pub(crate) mod tests {
         let typed = ConnectionConfig { host: "new.example.com".into(), ..other_db };
         store.save(SavedConnection::from_config(&typed).unwrap(), "new-secret", Some("app")).unwrap();
         assert_eq!(store.password("app").unwrap(), "new-secret");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_file_is_readable_by_its_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = temp_store("mode");
+        store.save(SavedConnection::from_config(&form()).unwrap(), "", None).unwrap();
+        let mode = fs::metadata(dir.join("connections.toml")).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name() != "connections.toml").collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
         fs::remove_dir_all(dir).ok();
     }
 
