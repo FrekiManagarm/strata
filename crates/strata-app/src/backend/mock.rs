@@ -394,9 +394,9 @@ impl Backend for MockBackend {
         let node = state
             .catalog
             .iter()
-            .find(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == name)
+            .find(|n| matches!(n.kind, NodeKind::Connection(..)) && n.label == name)
             .ok_or_else(|| anyhow!("No saved connection named “{name}”."))?;
-        let NodeKind::Connection(environment) = node.kind else { unreachable!() };
+        let NodeKind::Connection(environment, color) = node.kind else { unreachable!() };
         Ok(ConnectionConfig {
             name: name.into(),
             host: if environment == Environment::Local { "localhost".into() } else { format!("{name}.db.internal") },
@@ -405,6 +405,7 @@ impl Backend for MockBackend {
             user: "strata".into(),
             environment,
             read_only: environment.forces_read_only() || node.meta.contains("read-only"),
+            color,
             ..ConnectionConfig::default()
         })
     }
@@ -416,8 +417,8 @@ impl Backend for MockBackend {
             bail!("The SSH tunnel needs a host and a user.");
         }
         let mut state = self.state();
-        let exists = state.catalog.iter().any(|n| matches!(n.kind, NodeKind::Connection(_)) && n.label == config.name);
-        let is_connection = |n: &CatalogNode, name: &str| matches!(n.kind, NodeKind::Connection(_)) && n.label == name;
+        let exists = state.catalog.iter().any(|n| matches!(n.kind, NodeKind::Connection(..)) && n.label == config.name);
+        let is_connection = |n: &CatalogNode, name: &str| matches!(n.kind, NodeKind::Connection(..)) && n.label == name;
         match editing {
             None if exists => bail!("A connection named “{}” already exists. Pick another name.", config.name),
             Some(old) if old != config.name => {
@@ -449,13 +450,13 @@ impl Backend for MockBackend {
         state.configs.push(ConnectionConfig { password: String::new(), ..config.clone() });
         if editing.is_some() {
             if let Some(node) = state.catalog.iter_mut().find(|n| n.label == config.name) {
-                node.kind = NodeKind::Connection(env);
+                node.kind = NodeKind::Connection(env, config.color);
                 node.meta = tag;
             }
             return Ok(());
         }
         state.catalog.push(
-            CatalogNode::new(format!("c:{}", config.name), config.name.clone(), NodeKind::Connection(env))
+            CatalogNode::new(format!("c:{}", config.name), config.name.clone(), NodeKind::Connection(env, config.color))
                 .meta(tag)
                 .children(vec![CatalogNode::new(
                     format!("d:{}:{}", config.name, config.database),
@@ -474,7 +475,7 @@ impl Backend for MockBackend {
     fn delete_connection(&self, name: &str) -> Result<()> {
         let mut state = self.state();
         let before = state.catalog.len();
-        state.catalog.retain(|n| !(matches!(n.kind, NodeKind::Connection(_)) && n.label == name));
+        state.catalog.retain(|n| !(matches!(n.kind, NodeKind::Connection(..)) && n.label == name));
         if state.catalog.len() == before {
             bail!("No saved connection named “{name}”.");
         }

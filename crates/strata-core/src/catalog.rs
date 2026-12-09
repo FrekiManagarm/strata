@@ -1,6 +1,6 @@
 //! The explorer tree: connections, databases, schemas, tables and columns.
 
-use super::connection::Environment;
+use super::connection::{ConnectionColor, Environment};
 use super::table::TableRef;
 
 /// Marker shown in front of a column-like node.
@@ -23,7 +23,8 @@ impl Badge {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum NodeKind {
-    Connection(Environment),
+    /// A saved connection, with the color picked for it.
+    Connection(Environment, Option<ConnectionColor>),
     Database,
     /// A grouping node: schema, "tables", "columns", "indexes"…
     Folder,
@@ -145,6 +146,7 @@ pub fn columns(nodes: &[CatalogNode]) -> Vec<ColumnEntry<'_>> {
 pub struct ConnectionEntry<'a> {
     pub node: &'a CatalogNode,
     pub environment: Environment,
+    pub color: Option<ConnectionColor>,
 }
 
 impl<'a> ConnectionEntry<'a> {
@@ -192,9 +194,10 @@ pub fn connections(nodes: &[CatalogNode]) -> Vec<ConnectionEntry<'_>> {
     let mut out = vec![];
     fn walk<'a>(n: &'a CatalogNode, out: &mut Vec<ConnectionEntry<'a>>) {
         match &n.kind {
-            NodeKind::Connection(env) => out.push(ConnectionEntry {
+            NodeKind::Connection(env, color) => out.push(ConnectionEntry {
                 node: n,
                 environment: *env,
+                color: *color,
             }),
             NodeKind::Folder => n.children.iter().for_each(|c| walk(c, out)),
             _ => {}
@@ -273,6 +276,7 @@ pub fn locate<'a>(nodes: &'a [CatalogNode], table: &TableRef) -> Option<TablePat
                         connection: ConnectionEntry {
                             node: connection.node,
                             environment: connection.environment,
+                            color: connection.color,
                         },
                         database,
                         schema,
@@ -305,7 +309,7 @@ mod scope_tests {
             ])])
         };
         let conn = |name: &str, env: Environment, meta: &str| {
-            CatalogNode::new(format!("c:{name}"), name, NodeKind::Connection(env)).meta(meta).children(vec![
+            CatalogNode::new(format!("c:{name}"), name, NodeKind::Connection(env, None)).meta(meta).children(vec![
                 CatalogNode::new(format!("d:{name}/app"), "app", NodeKind::Database).children(vec![
                     CatalogNode::new(format!("s:{name}/public"), "public", NodeKind::Folder).children(vec![
                         CatalogNode::new("f:tables", "tables", NodeKind::Folder)
