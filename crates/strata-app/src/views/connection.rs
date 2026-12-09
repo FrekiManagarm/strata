@@ -22,7 +22,9 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
+use strata_core::connection::{
+    self, ConnectionColor, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel,
+};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
@@ -112,6 +114,8 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
+    /// Tint of its tile in the rail. `None`: the environment's.
+    color: Option<ConnectionColor>,
     /// Reach the database through an SSH bastion.
     ssh: bool,
     advanced: bool,
@@ -216,6 +220,7 @@ impl ConnectionDialog {
             engine_open: false,
             environment: None,
             read_only: false,
+            color: None,
             ssh: false,
             advanced: false,
             loading: false,
@@ -255,6 +260,7 @@ impl ConnectionDialog {
         }
         self.environment = Some(config.environment);
         self.read_only = config.read_only;
+        self.color = config.color;
         self.ssh = config.ssh.is_some();
         self.test = TestState::Idle;
         self.note = None;
@@ -327,6 +333,7 @@ impl ConnectionDialog {
             password_command: self.value(&f.password_command, cx),
             password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
             project: self.value(&f.project, cx),
+            color: self.color,
             statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
             ssh: self.ssh.then(|| SshTunnel {
                 host: self.value(&f.ssh_host, cx),
@@ -904,6 +911,7 @@ impl ConnectionDialog {
                                 .child(div().w(px(180.)).child(small(&f.project, "conn-project")))
                                 .child(text("Groups it in the explorer.", 11.5, DIM)),
                         )
+                        .child(option_row("Color").child(self.render_swatches(cx)).child(text("Tints its tile in the rail.", 11.5, DIM)))
                         .child(
                             option_row("Statement timeout")
                                 .child(seconds(&f.timeout, "conn-timeout"))
@@ -937,6 +945,38 @@ impl ConnectionDialog {
                         }),
                 )
             })
+    }
+
+    /// None, then one swatch per color; the picked one is ringed.
+    fn render_swatches(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let swatch = |id: SharedString, picked: Option<ConnectionColor>, on: bool, tip_text: &'static str| {
+            div()
+                .id(id)
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(if on { c(STRONG) } else { ca(0) })
+                .cursor_pointer()
+                .when(!on, |d| d.hover(|s| s.border_color(c(CONTROL))))
+                .tooltip(tip(tip_text))
+                .test_support()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.color = picked;
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(swatch("color-none".into(), None, self.color.is_none(), "None").child(icon(IconName::Ban, 14., SUBTLE)))
+            .children(ConnectionColor::ALL.into_iter().map(|color| {
+                swatch(format!("color-{}", color.tag()).into(), Some(color), self.color == Some(color), color.label())
+                    .child(div().size(px(14.)).rounded_full().bg(c(connection_color(color))))
+            }))
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1054,6 +1094,7 @@ impl ConnectionDialog {
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let env = self.environment(cx);
         let tint = env_color(env);
+        let tile = self.color.map(connection_color).unwrap_or(tint);
         let name = self.display_name(cx);
         let db = self.value(&self.fields.database, cx);
         div()
@@ -1109,7 +1150,9 @@ impl ConnectionDialog {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(10.))
-                                    .bg(ca(tint << 8 | 0x24))
+                                    .border_1()
+                                    .border_color(ca(tile << 8 | 0x8C))
+                                    .bg(ca(tile << 8 | 0x24))
                                     .text_color(c(STRONG))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)

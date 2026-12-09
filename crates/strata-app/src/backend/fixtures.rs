@@ -179,7 +179,7 @@ pub fn catalog() -> Vec<CatalogNode> {
         )
     };
     vec![
-        CatalogNode::new("c:local", "localhost", Connection(Environment::Local))
+        CatalogNode::new("c:local", "localhost", Connection(Environment::Local, None))
             .meta("local")
             .children(vec![
                 CatalogNode::new("d:app_dev", "app_dev", Database)
@@ -201,10 +201,10 @@ pub fn catalog() -> Vec<CatalogNode> {
                     ])]),
                 CatalogNode::new("d:postgres", "postgres", Database).meta("0 of 1"),
             ]),
-        CatalogNode::new("c:staging", "staging", Connection(Environment::Staging))
+        CatalogNode::new("c:staging", "staging", Connection(Environment::Staging, None))
             .meta("staging")
             .children(vec![CatalogNode::new("d:st", "app_staging", Database).meta("2 of 4")]),
-        CatalogNode::new("c:prod", "prod-eu", Connection(Environment::Prod))
+        CatalogNode::new("c:prod", "prod-eu", Connection(Environment::Prod, None))
             .meta("prod")
             .children(vec![CatalogNode::new("d:pr", "app_prod", Database).meta("5 of 9")]),
     ]

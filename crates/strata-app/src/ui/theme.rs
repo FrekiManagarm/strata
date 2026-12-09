@@ -10,7 +10,7 @@ use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
 use strata_core::agent::AgentKind;
-use strata_core::connection::Environment;
+use strata_core::connection::{ConnectionColor, Environment};
 
 // Surfaces
 pub const BG: u32 = 0x08090A;
@@ -163,6 +163,19 @@ pub fn env_color(env: Environment) -> u32 {
         Environment::Local => GREEN,
         Environment::Staging => ORANGE,
         Environment::Prod => RED,
+    }
+}
+
+/// A color picked for a connection, as its swatch and tile tint.
+pub fn connection_color(color: ConnectionColor) -> u32 {
+    match color {
+        ConnectionColor::Gray => MUTED,
+        ConnectionColor::Red => RED,
+        ConnectionColor::Orange => ORANGE,
+        ConnectionColor::Yellow => YELLOW,
+        ConnectionColor::Green => GREEN,
+        ConnectionColor::Blue => 0x4EA7FC,
+        ConnectionColor::Purple => PURPLE,
     }
 }
 
