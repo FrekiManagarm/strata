@@ -61,7 +61,7 @@ fn nothing_writes_outside_apply() {
         QueryOutcome::Failed(_)
     ));
     // The same function in a grid filter: refused too.
-    let q = TableQuery { filters: vec![Filter::new("f", &format!("{S}.sneaky() = 1"))], ..TableQuery::default() };
+    let q = TableQuery { filters: vec![Filter::new("f", format!("{S}.sneaky() = 1"))], ..TableQuery::default() };
     assert!(db.fetch_table(&p, &items(), &q).is_err());
     assert_eq!(audit(), "0", "no function call wrote anything");
 

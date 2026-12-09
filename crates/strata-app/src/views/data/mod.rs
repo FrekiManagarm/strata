@@ -425,7 +425,7 @@ impl DataView {
     // ------------------------------------------------------------ loading
 
     fn query(&self) -> TableQuery {
-        let custom = Some(Filter::new("where", self.custom_where.clone())).filter(|_| !self.custom_where.is_empty());
+        let custom = (!self.custom_where.is_empty()).then(|| Filter::new("where", self.custom_where.clone()));
         TableQuery {
             filters: custom.into_iter().collect(),
             columns: self.column_filters.clone(),
@@ -620,10 +620,10 @@ impl DataView {
     // ------------------------------------------------------------ drafts
 
     fn remember_original(&mut self, key: &str) {
-        if !self.originals.contains_key(key) {
-            if let Some(row) = self.stored_row(key).cloned() {
-                self.originals.insert(key.to_string(), row);
-            }
+        if !self.originals.contains_key(key)
+            && let Some(row) = self.stored_row(key).cloned()
+        {
+            self.originals.insert(key.to_string(), row);
         }
     }
 
@@ -1002,7 +1002,7 @@ fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);
