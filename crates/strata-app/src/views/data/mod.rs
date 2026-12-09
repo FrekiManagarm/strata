@@ -126,7 +126,7 @@ pub struct DataView {
     /// State of the left-pane tabs not on screen, drafts included.
     parked: HashMap<TableRef, Parked>,
     /// The catalog, for the breadcrumb's pickers.
-    catalog: Vec<CatalogNode>,
+    catalog: std::sync::Arc<[CatalogNode]>,
     popup: Option<Popup>,
     /// When a popup last closed by a click outside it: the click that closed
     /// it must not reopen it on its own button.
@@ -220,7 +220,7 @@ impl DataView {
             tabs: Tabs::new(table.clone()),
             table,
             parked: HashMap::new(),
-            catalog: vec![],
+            catalog: std::sync::Arc::from([]),
             popup: None,
             popup_closed: None,
             side: None,
@@ -287,7 +287,7 @@ impl DataView {
         self.data.as_ref()?.read_only_reason()
     }
 
-    pub fn set_catalog(&mut self, catalog: Vec<CatalogNode>, cx: &mut Context<Self>) {
+    pub fn set_catalog(&mut self, catalog: std::sync::Arc<[CatalogNode]>, cx: &mut Context<Self>) {
         self.catalog = catalog;
         cx.notify();
     }

@@ -150,9 +150,9 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let catalog = self.sidebar.read(cx).catalog().to_vec();
+        let catalog = self.sidebar.read(cx).catalog().clone();
         let pending = self.agents.read(cx).pending_count();
-        let palette = cx.new(|cx| CommandPalette::new(catalog, pending, window, cx));
+        let palette = cx.new(|cx| CommandPalette::new(&catalog, pending, window, cx));
         cx.subscribe_in(&palette, window, Self::on_palette).detach();
         self.overlay = Some(Overlay::Palette(palette));
         cx.notify();
@@ -252,7 +252,7 @@ impl Workspace {
             SidebarEvent::EditConnection(name) => self.edit_connection(name.clone(), window, cx),
             SidebarEvent::OpenPalette => self.open_palette(window, cx),
             SidebarEvent::CatalogChanged => {
-                let catalog = self.sidebar.read(cx).catalog().to_vec();
+                let catalog = self.sidebar.read(cx).catalog().clone();
                 let empty = catalog::connections(&catalog).is_empty();
                 let pending = self.open_when_loaded.take();
                 let first = first_table(&catalog, pending.as_deref());
