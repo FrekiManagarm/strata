@@ -5,7 +5,7 @@
 //! The test (re)creates its own `strata_live` schema; use a scratch database.
 
 use strata_core::changeset::{ChangeSet, DraftAction};
-use strata_core::connection::parse_url;
+use strata_core::connection::{SslMode, parse_url};
 use strata_core::console::QueryOutcome;
 use strata_core::query::{Filter, Page, Sort, TableQuery};
 use strata_core::table::paging_key;
@@ -40,7 +40,9 @@ INSERT INTO events SELECT g, CASE WHEN g % 3 = 0 THEN 'click' ELSE 'view' END FR
 fn params() -> Option<ConnectParams> {
     let url = std::env::var("STRATA_TEST_DATABASE_URL").ok()?;
     let p = parse_url(&url).expect("STRATA_TEST_DATABASE_URL is not a postgres:// URL");
+    let ssl_mode = p.ssl_mode.unwrap_or(SslMode::default_for(&p.host));
     Some(ConnectParams {
+        ssl_mode,
         name: "live".into(),
         host: p.host,
         port: p.port.parse().unwrap(),

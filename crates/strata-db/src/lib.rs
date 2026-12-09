@@ -30,7 +30,7 @@ use std::time::{Duration, Instant};
 
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
-use strata_core::connection::ServerInfo;
+use strata_core::connection::{ServerInfo, SslMode};
 use strata_core::console::QueryOutcome;
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, RowKey, TableData, TableRef};
@@ -55,6 +55,7 @@ pub struct ConnectParams {
     pub statement_timeout_secs: Option<u64>,
     /// Reach `host:port` through this bastion. `None`: directly.
     pub ssh: Option<SshParams>,
+    pub ssl_mode: SslMode,
 }
 
 /// Where the password comes from.

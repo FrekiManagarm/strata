@@ -15,7 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
-use strata_core::connection::{ConnectionConfig, Environment, SshTunnel};
+use strata_core::connection::{ConnectionConfig, Environment, SshTunnel, SslMode};
 
 /// Keychain service under which passwords are stored, one entry per
 /// connection name.
@@ -49,6 +49,10 @@ pub struct SavedConnection {
     /// Bastion the database is reached through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SavedSsh>,
+    /// `disable`, `prefer` or `require` (libpq's other values are read
+    /// too). Missing: `require`, except for a server on this machine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sslmode: Option<String>,
 }
 
 /// `[connection.ssh]` in the file.
@@ -112,6 +116,17 @@ impl SavedConnection {
         }
     }
 
+    /// The TLS mode set, or `None` for the default. An unknown value reads
+    /// as `require`: a setting Strata can't understand never weakens it.
+    pub fn ssl_mode_setting(&self) -> Option<SslMode> {
+        self.sslmode.as_deref().map(|m| SslMode::parse(m).unwrap_or(SslMode::Require))
+    }
+
+    /// The TLS mode sessions use.
+    pub fn ssl_mode(&self) -> SslMode {
+        self.ssl_mode_setting().unwrap_or_else(|| SslMode::default_for(&self.host))
+    }
+
     /// Prod is always read-only, whatever the file says.
     pub fn read_only(&self) -> bool {
         self.read_only || self.environment().forces_read_only()
@@ -138,6 +153,7 @@ impl SavedConnection {
             project: Some(config.project.trim().to_string()).filter(|p| !p.is_empty()),
             statement_timeout_secs: config.statement_timeout_secs.filter(|s| *s > 0),
             ssh: config.ssh.as_ref().map(SavedSsh::from_tunnel).transpose()?,
+            sslmode: config.ssl_mode.map(|m| m.tag().to_string()),
         })
     }
 
@@ -157,6 +173,7 @@ impl SavedConnection {
             project: self.project.clone().unwrap_or_default(),
             statement_timeout_secs: self.statement_timeout_secs,
             ssh: self.ssh.as_ref().map(SavedSsh::to_tunnel),
+            ssl_mode: self.ssl_mode_setting(),
             ..ConnectionConfig::default()
         }
     }
@@ -394,6 +411,21 @@ pub(crate) mod tests {
 
     fn names(store: &Store) -> Vec<String> {
         store.list().unwrap().into_iter().map(|c| c.name).collect()
+    }
+
+    #[test]
+    fn tls_is_required_off_this_machine_unless_the_file_says_otherwise() {
+        let saved = SavedConnection::from_config(&form()).unwrap();
+        assert_eq!(saved.sslmode, None, "the default isn't written out");
+        assert_eq!(saved.ssl_mode(), SslMode::Require);
+        let local = SavedConnection { host: "localhost".into(), ..saved.clone() };
+        assert_eq!(local.ssl_mode(), SslMode::Prefer);
+        let off = SavedConnection::from_config(&ConnectionConfig { ssl_mode: Some(SslMode::Disable), ..form() }).unwrap();
+        assert_eq!(off.sslmode.as_deref(), Some("disable"));
+        assert_eq!(off.to_config().ssl_mode, Some(SslMode::Disable));
+        // A value Strata doesn't know never weakens the connection.
+        let typo = SavedConnection { sslmode: Some("requir".into()), host: "localhost".into(), ..saved };
+        assert_eq!(typo.ssl_mode(), SslMode::Require);
     }
 
     #[test]

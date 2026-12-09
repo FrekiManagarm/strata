@@ -22,7 +22,7 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel, SslMode, is_local_host};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
@@ -114,6 +114,8 @@ pub struct ConnectionDialog {
     read_only: bool,
     /// Reach the database through an SSH bastion.
     ssh: bool,
+    /// `None`: the default for the host (required unless it is local).
+    ssl_mode: Option<SslMode>,
     advanced: bool,
     /// Editing: the saved settings are still loading.
     loading: bool,
@@ -217,6 +219,7 @@ impl ConnectionDialog {
             environment: None,
             read_only: false,
             ssh: false,
+            ssl_mode: None,
             advanced: false,
             loading: false,
             test: TestState::Idle,
@@ -256,6 +259,7 @@ impl ConnectionDialog {
         self.environment = Some(config.environment);
         self.read_only = config.read_only;
         self.ssh = config.ssh.is_some();
+        self.ssl_mode = config.ssl_mode;
         self.test = TestState::Idle;
         self.note = None;
         self.error = None;
@@ -334,6 +338,7 @@ impl ConnectionDialog {
                 user: self.value(&f.ssh_user, cx),
                 key_path: self.value(&f.ssh_key, cx),
             }),
+            ssl_mode: self.ssl_mode,
         })
     }
 
@@ -358,6 +363,10 @@ impl ConnectionDialog {
             "URL split into its parts. The password goes to the keychain when you save."
         };
         self.fill(&p.user, &p.password, &p.host, &p.port, &p.database, window, cx);
+        if p.ssl_mode.is_some() {
+            self.ssl_mode = p.ssl_mode;
+            self.advanced = true;
+        }
         self.note = Some(note.into());
     }
 
@@ -499,6 +508,7 @@ impl ConnectionDialog {
         self.environment = None;
         self.read_only = false;
         self.ssh = false;
+        self.ssl_mode = None;
         self.test = TestState::Idle;
         self.tried = false;
         self.note = None;
@@ -833,6 +843,11 @@ impl ConnectionDialog {
         if self.ssh {
             summary.push("SSH tunnel");
         }
+        let host = self.value(&f.host, cx);
+        let effective_tls = self.ssl_mode.unwrap_or_else(|| SslMode::default_for(&host));
+        if effective_tls != SslMode::Require {
+            summary.push(if effective_tls == SslMode::Disable { "no TLS" } else { "TLS if offered" });
+        }
         let small = |input: &Entity<InputState>, id: &'static str| {
             Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
         };
@@ -886,6 +901,38 @@ impl ConnectionDialog {
                                     if forced_ro { "Enforced for a prod database." } else { "No changes possible from Strata." },
                                     11.5,
                                     DIM,
+                                )),
+                        )
+                        .child(
+                            option_row("TLS")
+                                .child(
+                                    seg_group()
+                                        .child(seg("tls-auto", "Automatic", self.ssl_mode.is_none()).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.ssl_mode = None;
+                                                this.test = TestState::Idle;
+                                                cx.notify();
+                                            },
+                                        )))
+                                        .children(SslMode::ALL.into_iter().map(|mode| {
+                                            seg(SharedString::from(format!("tls-{}", mode.tag())), mode.label(), self.ssl_mode == Some(mode))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ssl_mode = Some(mode);
+                                                    this.test = TestState::Idle;
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                )
+                                .child(text(
+                                    match (self.ssl_mode, effective_tls) {
+                                        (None, SslMode::Require) => "Required, as for any server off this machine.",
+                                        (None, _) => "If offered, as this server is on this machine.",
+                                        (_, SslMode::Require) => "Certificate and host name checked.",
+                                        (_, SslMode::Prefer) => "Someone on the network could turn it off.",
+                                        (_, SslMode::Disable) => "Password and data cross the network unencrypted.",
+                                    },
+                                    11.5,
+                                    if effective_tls == SslMode::Require || is_local_host(&host) { DIM } else { RED_SOFT },
                                 )),
                         )
                         .child(
