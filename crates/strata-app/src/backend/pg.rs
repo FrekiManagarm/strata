@@ -265,6 +265,11 @@ impl Backend for PgBackend {
         Ok(outcome)
     }
 
+    fn cancel_query(&self, connection: &str) -> Result<()> {
+        let saved = self.saved(connection)?;
+        Ok(self.db.cancel(&saved.name)?)
+    }
+
     fn query_history(&self) -> Vec<HistoryEntry> {
         self.history.lock().unwrap().clone()
     }

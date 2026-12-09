@@ -59,3 +59,23 @@ pub fn value(p: &ConnectParams, sql: &str) -> Option<String> {
 pub fn fresh_schema(p: &ConnectParams, schema: &str, fixtures: &str) {
     exec(p, &format!("DROP SCHEMA IF EXISTS {schema} CASCADE; CREATE SCHEMA {schema}; SET search_path = {schema}; {fixtures}"));
 }
+
+/// Start a statement that would run for minutes on `p`, cancel it, and
+/// check that it stops quickly and the session still answers.
+pub fn assert_cancels(db: &strata_db::Db, p: &ConnectParams) {
+    use std::time::{Duration, Instant};
+    use strata_core::console::QueryOutcome;
+    // Opens the session, so the cancel has something to target.
+    db.run_sql(p, "SELECT 1").unwrap();
+    let started = Instant::now();
+    let outcome = std::thread::scope(|scope| {
+        let running = scope.spawn(|| db.run_sql(p, "SELECT count(*) FROM generate_series(1, 100000000000)"));
+        std::thread::sleep(Duration::from_millis(500));
+        db.cancel(&p.name).unwrap();
+        running.join().unwrap().unwrap()
+    });
+    let QueryOutcome::Failed(e) = outcome else { panic!("expected the statement to be cancelled, got {outcome:?}") };
+    assert!(e.message.contains("cancel"), "{}", e.message);
+    assert!(started.elapsed() < Duration::from_secs(10), "took {:?}", started.elapsed());
+    assert!(matches!(db.run_sql(p, "SELECT 1").unwrap(), QueryOutcome::Rows(_)));
+}
