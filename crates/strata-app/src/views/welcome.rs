@@ -83,12 +83,12 @@ impl WelcomeView {
 
     /// Look for a server listening on this machine, off the UI thread.
     fn probe_local(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async {
+        let task = crate::backend::blocking(cx, || {
             let addr: SocketAddr = ([127, 0, 0, 1], 5432).into();
             TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
         });
         cx.spawn(async move |this, cx| {
-            let found = task.await;
+            let found = task.await.unwrap_or(false);
             this.update(cx, |this, cx| {
                 this.local_found = found;
                 cx.notify();

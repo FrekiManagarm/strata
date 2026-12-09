@@ -113,9 +113,9 @@ impl UpdateNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let notice = Self { state: State::Idle };
         if enabled() {
-            let task = cx.background_spawn(async { check() });
+            let task = crate::backend::blocking(cx, check);
             cx.spawn(async move |this, cx| {
-                let result = task.await;
+                let Some(result) = task.await else { return };
                 this.update(cx, |this, cx| {
                     match result {
                         Ok(Some(version)) => this.state = State::Available(version),
@@ -139,9 +139,9 @@ impl UpdateNotice {
         self.state = State::Installing(version.clone());
         cx.notify();
         let v = version.clone();
-        let task = cx.background_spawn(async move { install(&v) });
+        let task = crate::backend::blocking(cx, move || install(&v));
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the update stopped unexpectedly")));
             this.update(cx, |this, cx| {
                 this.state = match result {
                     Ok(()) => State::ReadyToRestart(version),
