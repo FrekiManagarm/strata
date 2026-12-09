@@ -10,7 +10,7 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow, bail};
 use strata_db::{ConnectParams, Db, Secret};
 
-use super::store::{SavedConnection, SavedSsh, Store};
+use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
 use strata_core::agent::{Access, AgentSession, Resolution};
 use strata_core::catalog::{CatalogNode, NodeKind};
@@ -102,8 +102,13 @@ impl PgBackend {
         if let Some(command) = &saved.password_command {
             return Ok(Secret::Command { command: command.clone(), ttl_secs: 0 });
         }
-        if !config.password.is_empty() || self.saved(&saved.name).is_err() {
-            return Ok(Secret::Plain(config.password.clone()));
+        let stored = match self.saved(&saved.name) {
+            Ok(stored) if config.password.is_empty() => stored,
+            _ => return Ok(Secret::Plain(config.password.clone())),
+        };
+        // The stored password was given for that server only.
+        if !stored.same_server(saved) {
+            bail!("{SERVER_CHANGED}");
         }
         let cached = self.passwords.lock().unwrap().get(&saved.name).cloned();
         Ok(Secret::Plain(match cached {
@@ -501,6 +506,21 @@ mod tests {
 
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
+    #[test]
+    fn a_test_never_sends_the_stored_password_to_another_server() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        backend.passwords.lock().unwrap().insert("dev".into(), "cached".into());
+        let config = ConnectionConfig { password_command: String::new(), ..backend.connection_config("dev").unwrap() };
+        backend.save_connection(&config, Some("dev")).unwrap();
+        let moved = ConnectionConfig { host: "evil.example.com".into(), ..config.clone() };
+        let err = backend.test_connection(&moved).unwrap_err().to_string();
+        assert_eq!(err, SERVER_CHANGED);
+        // The same server still uses it (and fails to connect, port 1).
+        let err = backend.test_connection(&config).unwrap_err().to_string();
+        assert_ne!(err, SERVER_CHANGED);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
         // One directory per call: tests run in parallel, and some edit or
         // remove theirs.
