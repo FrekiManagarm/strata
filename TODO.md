@@ -1,12 +1,8 @@
 # TODO
 
-Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-07.
+Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-09.
 
-## 1. Connexions : suites
-
-- [ ] Couleur par connexion (champ `color`, pastille dans l'explorateur), prévue dans le design r08.
-
-## 2. Agents : le relais MCP (« build step 6 »)
+## 1. Agents : le relais MCP (« build step 6 »)
 
 - [ ] `strata mcp` : relais stdio ↔ socket locale (socket Unix sur macOS/Linux, pipe nommé sur Windows).
       Répondre « Open Strata » quand l'app ne tourne pas (`crates/strata-mcp`).
@@ -15,18 +11,18 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
       ou rejetées sur la vraie base (`agent_sessions` / `resolve_session` passent encore par le mock).
 - [ ] Sauvegarder les accès des agents par connexion (aujourd'hui en mémoire, perdus au redémarrage).
 
-## 3. Explorateur de vecteurs
+## 2. Explorateur de vecteurs
 
 - [ ] Remplacer le mock de `nearest_neighbors` par une vraie requête pgvector : détection des colonnes `vector`,
       choix de l'opérateur de distance (`<->`, `<=>`, `<#>`).
 
-## 4. Console SQL
+## 3. Console SQL
 
 - [ ] Requêtes sauvegardées (`saved_queries` renvoie `vec![]`).
 - [ ] Sauvegarder l'historique des requêtes (aujourd'hui en mémoire).
 - [ ] Sélecteur explicite de connexion (aujourd'hui : la connexion de la dernière table ouverte).
 
-## 5. Vue Data : suites de la stabilisation
+## 4. Vue Data : suites de la stabilisation
 
 - [ ] Éditer les tables à clé primaire composite : clé multi-colonnes dans la grille, le changeset et le SQL
       d'Apply (aujourd'hui en lecture seule).
