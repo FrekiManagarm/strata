@@ -134,6 +134,63 @@ pub fn is_local_host(host: &str) -> bool {
     )
 }
 
+/// A color picked to tell connections apart in the rail and the explorer.
+/// It tints the connection's tile; the environment keeps its own dot, so a
+/// color never says whether a database is safe to write to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ConnectionColor {
+    Gray,
+    Red,
+    Orange,
+    Yellow,
+    Green,
+    Blue,
+    Purple,
+}
+
+impl ConnectionColor {
+    pub const ALL: [ConnectionColor; 7] = [
+        ConnectionColor::Gray,
+        ConnectionColor::Red,
+        ConnectionColor::Orange,
+        ConnectionColor::Yellow,
+        ConnectionColor::Green,
+        ConnectionColor::Blue,
+        ConnectionColor::Purple,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ConnectionColor::Gray => "Gray",
+            ConnectionColor::Red => "Red",
+            ConnectionColor::Orange => "Orange",
+            ConnectionColor::Yellow => "Yellow",
+            ConnectionColor::Green => "Green",
+            ConnectionColor::Blue => "Blue",
+            ConnectionColor::Purple => "Purple",
+        }
+    }
+
+    /// How the color is written in `connections.toml`.
+    pub fn tag(self) -> &'static str {
+        match self {
+            ConnectionColor::Gray => "gray",
+            ConnectionColor::Red => "red",
+            ConnectionColor::Orange => "orange",
+            ConnectionColor::Yellow => "yellow",
+            ConnectionColor::Green => "green",
+            ConnectionColor::Blue => "blue",
+            ConnectionColor::Purple => "purple",
+        }
+    }
+
+    /// The color written as `tag`, ignoring case. Unknown: none.
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        let tag = tag.trim();
+        Self::ALL.into_iter().find(|c| c.tag().eq_ignore_ascii_case(tag))
+    }
+}
+
 /// A bastion the database is reached through.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SshTunnel {
@@ -164,6 +221,8 @@ pub struct ConnectionConfig {
     pub password_ttl_secs: u64,
     /// Explorer group. Empty: none.
     pub project: String,
+    /// Tint of its tile in the rail. `None`: the environment's.
+    pub color: Option<ConnectionColor>,
     /// Server-side `statement_timeout`. `None`: no limit.
     pub statement_timeout_secs: Option<u64>,
     /// Reach the database through this bastion. `None`: directly.
