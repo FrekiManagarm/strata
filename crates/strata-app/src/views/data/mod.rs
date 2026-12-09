@@ -88,10 +88,15 @@ struct Parked {
 /// the last visible one.
 const LOAD_AHEAD: usize = 100;
 
+/// Most rows the grid keeps loaded. Every value is held as text, so a
+/// table with large columns would otherwise grow without limit as you
+/// scroll; past this, a filter or a sort narrows what to look at.
+const MAX_LOADED_ROWS: usize = 100_000;
+
 /// The query for the page after `data` (which holds `loaded` rows so far),
-/// or `None` when it was the last one.
+/// or `None` when it was the last one or the grid holds enough rows.
 fn next_query(query: &TableQuery, data: &TableData, loaded: usize) -> Option<TableQuery> {
-    if !data.has_more {
+    if !data.has_more || loaded >= MAX_LOADED_ROWS {
         return None;
     }
     let key = paging_key(&data.columns);
@@ -841,10 +846,13 @@ impl DataView {
         let pending = self.changes.pending_count();
         let shown = self.data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
         let elapsed = self.data.as_ref().map(|d| d.elapsed_ms).unwrap_or(0);
+        let capped = self.data.as_ref().is_some_and(|d| d.has_more) && shown >= MAX_LOADED_ROWS;
         let more = if self.loading_more {
             "Loading more…"
         } else if self.next_page.is_some() {
             "Scroll for more"
+        } else if capped {
+            "First 100,000 rows: filter or sort to see others"
         } else {
             "All rows loaded"
         };
