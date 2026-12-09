@@ -90,3 +90,11 @@ fn concurrent_changes_are_never_overwritten() {
     assert_eq!(db.apply(&p, &accounts(), &changes).unwrap(), (1, 1));
     assert_eq!(common::value(&p, &format!("SELECT plan || ',' || seats FROM {S}.accounts WHERE id = 1")).as_deref(), Some("pro,3"));
 }
+
+/// A long statement stops on request, and the session stays usable.
+#[test]
+fn a_running_statement_can_be_cancelled() {
+    let Some(p) = common::params() else { return eprintln!("STRATA_TEST_DATABASE_URL not set: skipping") };
+    let p = strata_db::ConnectParams { name: "cancel".into(), statement_timeout_secs: None, ..p };
+    common::assert_cancels(&Db::new().unwrap(), &p);
+}

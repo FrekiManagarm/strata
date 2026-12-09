@@ -78,7 +78,7 @@ impl Tunnel {
         Ok(channel.into_stream())
     }
 
-    pub async fn close(self) {
+    pub async fn close(&self) {
         let _ = self.handle.disconnect(Disconnect::ByApplication, "", "en").await;
     }
 }

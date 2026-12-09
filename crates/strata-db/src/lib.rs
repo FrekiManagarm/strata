@@ -112,9 +112,12 @@ async fn resolve_password(params: &ConnectParams, cache: &PasswordCache) -> Resu
 /// transactions never interleave.
 type Session = Arc<AsyncMutex<Client>>;
 
+/// A cached session with what opened it and how to interrupt it.
+type CachedSession = (ConnectParams, Session, Arc<connect::Canceller>);
+
 pub struct Db {
     runtime: Runtime,
-    sessions: Arc<Mutex<HashMap<String, (ConnectParams, Session)>>>,
+    sessions: Arc<Mutex<HashMap<String, CachedSession>>>,
     passwords: PasswordCache,
     /// Columns of each table as its first page read them, per connection
     /// name, for the pages that follow.
@@ -159,16 +162,16 @@ impl Db {
         let params = params.clone();
         async move {
             let cached = sessions.lock().unwrap().get(&params.name).cloned();
-            if let Some((p, session)) = cached
+            if let Some((p, session, _)) = cached
                 && p == params
                 && !session.lock().await.is_closed()
             {
                 return Ok(session);
             }
             let password = resolve_password(&params, &passwords).await?;
-            let client = connect::connect(&params, &password).await?;
+            let (client, canceller) = connect::connect(&params, &password).await?;
             let session: Session = Arc::new(AsyncMutex::new(client));
-            sessions.lock().unwrap().insert(params.name.clone(), (params, session.clone()));
+            sessions.lock().unwrap().insert(params.name.clone(), (params, session.clone(), Arc::new(canceller)));
             Ok(session)
         }
     }
@@ -179,6 +182,16 @@ impl Db {
         self.sessions.lock().unwrap().remove(name);
         self.passwords.lock().unwrap().remove(name);
         self.columns.lock().unwrap().retain(|(connection, _), _| connection != name);
+    }
+
+    /// Stop the statement running on the session of connection `name`, if
+    /// any. The operation waiting on it fails with Postgres's
+    /// "canceling statement due to user request".
+    pub fn cancel(&self, name: &str) -> Result<()> {
+        let Some((_, _, canceller)) = self.sessions.lock().unwrap().get(name).cloned() else {
+            return Ok(());
+        };
+        self.run(async move { canceller.cancel().await })
     }
 
     /// Open a fresh connection (not cached) and report on the server. A

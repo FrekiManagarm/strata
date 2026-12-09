@@ -62,6 +62,9 @@ fn the_tunnel_reaches_postgres_and_checks_the_bastion() {
     let info = db.test(&through(s.ssh.clone())).unwrap();
     assert!(info.version.starts_with("PostgreSQL "), "{}", info.version);
 
+    // A statement running through the tunnel can be cancelled through it.
+    common::assert_cancels(&db, &strata_db::ConnectParams { statement_timeout_secs: None, ..through(s.ssh.clone()) });
+
     // A key the server doesn't accept, or one that isn't there.
     let stranger = SshParams { user: "nobody-strata".into(), ..s.ssh.clone() };
     let err = db.test(&through(stranger)).unwrap_err().to_string();

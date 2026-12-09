@@ -115,6 +115,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Run one statement on `connection` (empty: the first saved one).
     /// Writes are intercepted and become drafts.
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome>;
+    /// Stop the statement running on `connection` (empty: the first saved
+    /// one). The call waiting on it returns the server's cancel error.
+    fn cancel_query(&self, _connection: &str) -> Result<()> {
+        Ok(())
+    }
     fn query_history(&self) -> Vec<HistoryEntry>;
     fn saved_queries(&self) -> Vec<String>;
 

@@ -107,6 +107,20 @@ impl ConsoleView {
         &self.connection
     }
 
+    /// Ask the server to stop the running statement. The run then ends with
+    /// Postgres's cancel error, like any failed statement.
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if !self.running {
+            return;
+        }
+        let connection = self.connection.clone();
+        backend::spawn(cx, move |b| b.cancel_query(&connection), |_this: &mut Self, result, _cx| {
+            if let Err(e) = result {
+                tracing::warn!("couldn't cancel the statement: {e:#}");
+            }
+        });
+    }
+
     /// Run the next statements on `connection`.
     pub fn set_connection(&mut self, connection: String) {
         self.connection = connection;
@@ -479,6 +493,9 @@ impl Render for ConsoleView {
                     .flex()
                     .gap(px(6.))
                     .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
+                    .when(self.running, |d| {
+                        d.child(btn("cancel-query", "Cancel").h(px(30.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
+                    })
                     .child(
                         Button::new("run")
                             .primary()

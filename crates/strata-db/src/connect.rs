@@ -1,21 +1,48 @@
 //! Opening sessions: TLS, timeouts and the read-only default.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use rustls::ClientConfig;
 use rustls_platform_verifier::ConfigVerifierExt;
 use strata_core::connection::{ServerInfo, SslMode};
 use tokio_postgres::tls::MakeTlsConnect;
-use tokio_postgres::{Client, Config};
+use tokio_postgres::{CancelToken, Client, Config};
 use tokio_postgres_rustls::MakeRustlsConnect;
 
 use crate::tunnel::{Tunnel, TunnelStream};
 use crate::{ConnectParams, Error, Result};
 
+/// Stops the statement a session is running, from outside the session
+/// (Postgres's cancel request, over a connection of its own).
+pub struct Canceller {
+    token: CancelToken,
+    /// The session's tunnel: the cancel request goes through it too.
+    tunnel: Option<Arc<Tunnel>>,
+    host: String,
+    port: u16,
+}
+
+impl Canceller {
+    pub async fn cancel(&self) -> Result<()> {
+        let mut tls = MakeRustlsConnect::new(ClientConfig::with_platform_verifier()?);
+        match &self.tunnel {
+            None => self.token.cancel_query(tls).await?,
+            Some(tunnel) => {
+                let stream: TunnelStream = tunnel.stream(&self.host, self.port).await?;
+                let tls = <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::make_tls_connect(&mut tls, &self.host)
+                    .map_err(|e| Error::Refused(format!("invalid host name {}: {e}", self.host)))?;
+                self.token.cancel_query_raw(stream, tls).await?;
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Open a session, through the SSH tunnel when there is one. TLS follows
 /// `params.ssl_mode`; certificates are always checked against the system
 /// trust store, with the host name.
-pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
+pub async fn connect(params: &ConnectParams, password: &str) -> Result<(Client, Canceller)> {
     let mut config = Config::new();
     config
         .host(&params.host)
@@ -35,7 +62,7 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
     // The connection object does the actual I/O; it lives on the runtime
     // until the client is dropped or the server goes away, and the tunnel
     // with it.
-    let client = match &params.ssh {
+    let (client, tunnel) = match &params.ssh {
         None => {
             let (client, connection) = config.connect(tls).await?;
             tokio::spawn(async move {
@@ -43,10 +70,10 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
                     tracing::warn!(connection = %name, "session closed: {e}");
                 }
             });
-            client
+            (client, None)
         }
         Some(ssh) => {
-            let tunnel = Tunnel::open(ssh).await?;
+            let tunnel = Arc::new(Tunnel::open(ssh).await?);
             let stream: TunnelStream = tunnel.stream(&params.host, params.port).await?;
             let tls = <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::make_tls_connect(&mut tls, &params.host)
                 .map_err(|e| Error::Refused(format!("invalid host name {}: {e}", params.host)))?;
@@ -55,13 +82,14 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
             let (client, connection) = tokio::time::timeout(Duration::from_secs(8), config.connect_raw(stream, tls))
                 .await
                 .map_err(|_| Error::Refused(format!("timed out logging in to {}:{} through the SSH tunnel", params.host, params.port)))??;
+            let closing = tunnel.clone();
             tokio::spawn(async move {
                 if let Err(e) = connection.await {
                     tracing::warn!(connection = %name, "session closed: {e}");
                 }
-                tunnel.close().await;
+                closing.close().await;
             });
-            client
+            (client, Some(tunnel))
         }
     };
     // Anything not explicitly started as READ WRITE is read-only. Set after
@@ -78,12 +106,18 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
         setup.push_str(&format!(" SET statement_timeout = '{secs}s';"));
     }
     client.batch_execute(&setup).await?;
-    Ok(client)
+    let canceller = Canceller {
+        token: client.cancel_token(),
+        tunnel,
+        host: params.host.clone(),
+        port: params.port,
+    };
+    Ok((client, canceller))
 }
 
 /// Connect once and describe the server, for the connection dialog.
 pub async fn test(params: &ConnectParams, password: &str) -> Result<ServerInfo> {
-    let client = connect(params, password).await?;
+    let (client, _) = connect(params, password).await?;
     let started = Instant::now();
     let version: String = client.query_one("SHOW server_version", &[]).await?.get(0);
     let latency_ms = started.elapsed().as_millis() as u64;
