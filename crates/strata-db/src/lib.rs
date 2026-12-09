@@ -32,8 +32,8 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ServerInfo, SslMode};
 use strata_core::console::QueryOutcome;
-use strata_core::query::TableQuery;
-use strata_core::table::{Reference, RowKey, TableData, TableRef};
+use strata_core::query::{Page, TableQuery};
+use strata_core::table::{Column, Reference, RowKey, TableData, TableRef};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::Client;
@@ -116,6 +116,9 @@ pub struct Db {
     runtime: Runtime,
     sessions: Arc<Mutex<HashMap<String, (ConnectParams, Session)>>>,
     passwords: PasswordCache,
+    /// Columns of each table as its first page read them, per connection
+    /// name, for the pages that follow.
+    columns: Arc<Mutex<HashMap<(String, TableRef), Vec<Column>>>>,
 }
 
 impl Db {
@@ -135,6 +138,7 @@ impl Db {
             runtime,
             sessions: Arc::default(),
             passwords: Arc::default(),
+            columns: Arc::default(),
         })
     }
 
@@ -174,6 +178,7 @@ impl Db {
     pub fn forget(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.passwords.lock().unwrap().remove(name);
+        self.columns.lock().unwrap().retain(|(connection, _), _| connection != name);
     }
 
     /// Open a fresh connection (not cached) and report on the server. A
@@ -198,14 +203,22 @@ impl Db {
         })
     }
 
-    /// One page of `table`.
+    /// One page of `table`. The first page reads its columns; the next
+    /// ones reuse them.
     pub fn fetch_table(&self, params: &ConnectParams, table: &TableRef, query: &TableQuery) -> Result<TableData> {
         let session = self.session(params);
-        let (table, query) = (table.clone(), query.clone());
+        let cache_key = (params.name.clone(), table.clone());
+        let known = match query.page {
+            Page::First => None,
+            _ => self.columns.lock().unwrap().get(&cache_key).cloned(),
+        };
+        let (table, query, cache) = (table.clone(), query.clone(), self.columns.clone());
         self.run(async move {
             let session = session.await?;
             let mut client = session.lock().await;
-            read::fetch_table(&mut client, &table, &query).await
+            let data = read::fetch_table(&mut client, &table, &query, known).await?;
+            cache.lock().unwrap().insert(cache_key, data.columns.clone());
+            Ok(data)
         })
     }
 
