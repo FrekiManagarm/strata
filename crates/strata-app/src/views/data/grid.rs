@@ -199,8 +199,17 @@ impl DataView {
         let editable = data.read_only_reason().is_none();
         let is_selected = self.selected.as_deref() == Some(&key);
         let deleted = self.changes.is_deleted(&key);
-        let mut row = stored.clone();
-        let edited = self.changes.apply_to(&key, &mut row, columns);
+        // Only a row with drafts needs its own copy.
+        let mut drafted = None;
+        let edited = if self.changes.is_edited(&key) {
+            let mut row = stored.clone();
+            let edited = self.changes.apply_to(&key, &mut row, columns);
+            drafted = Some(row);
+            edited
+        } else {
+            vec![]
+        };
+        let row = drafted.as_ref().unwrap_or(stored);
 
         // Left accent: red for a pending delete, accent for an edit.
         let mark = if deleted {

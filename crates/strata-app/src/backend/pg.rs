@@ -21,12 +21,19 @@ use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
+/// Statements the console history keeps; older ones are dropped.
+const HISTORY_LIMIT: usize = 500;
+
 pub struct PgBackend {
     db: Db,
     store: Store,
     /// Passwords read from the keychain, so it is asked once per run.
     passwords: Mutex<HashMap<String, String>>,
-    history: Mutex<Vec<HistoryEntry>>,
+    /// Newest first, at most [`HISTORY_LIMIT`] entries.
+    history: Mutex<std::collections::VecDeque<HistoryEntry>>,
+    /// Statements recorded so far, for history ids that stay unique once
+    /// old entries are dropped.
+    recorded: std::sync::atomic::AtomicUsize,
     /// Agent access per connection. In memory until the MCP server lands.
     access: Mutex<HashMap<String, Access>>,
     /// Serves the screens that don't talk to Postgres yet.
@@ -45,6 +52,7 @@ impl PgBackend {
             store,
             passwords: Mutex::default(),
             history: Mutex::default(),
+            recorded: Default::default(),
             access: Mutex::default(),
             mock: MockBackend::new(),
         })
@@ -125,17 +133,15 @@ impl PgBackend {
             QueryOutcome::Failed(_) => ("just now · error".into(), HistoryStatus::Failed),
         };
         let mut history = self.history.lock().unwrap();
-        let id = format!("h{}", history.len());
-        history.insert(
-            0,
-            HistoryEntry {
-                id,
-                title,
-                sql: sql.to_string(),
-                detail,
-                status,
-            },
-        );
+        let id = format!("h{}", self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        history.push_front(HistoryEntry {
+            id,
+            title,
+            sql: sql.to_string(),
+            detail,
+            status,
+        });
+        history.truncate(HISTORY_LIMIT);
     }
 }
 
@@ -271,7 +277,7 @@ impl Backend for PgBackend {
     }
 
     fn query_history(&self) -> Vec<HistoryEntry> {
-        self.history.lock().unwrap().clone()
+        self.history.lock().unwrap().iter().cloned().collect()
     }
 
     fn saved_queries(&self) -> Vec<String> {
@@ -511,6 +517,27 @@ mod tests {
 
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
+    #[test]
+    fn history_keeps_the_newest_statements() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let outcome = QueryOutcome::Failed(strata_core::console::QueryError {
+            message: String::new(),
+            line: None,
+            context: String::new(),
+            suggestion: None,
+            elapsed_ms: 0,
+        });
+        for i in 0..HISTORY_LIMIT + 10 {
+            backend.record(&format!("SELECT {i}"), &outcome);
+        }
+        let history = backend.query_history();
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 9));
+        let ids: std::collections::HashSet<_> = history.iter().map(|h| h.id.clone()).collect();
+        assert_eq!(ids.len(), HISTORY_LIMIT, "ids stay unique");
+        std::fs::remove_dir_all(dir).ok();
+    }
+
     #[test]
     fn a_test_never_sends_the_stored_password_to_another_server() {
         let (backend, dir) = offline_backend(CONNECTIONS);
