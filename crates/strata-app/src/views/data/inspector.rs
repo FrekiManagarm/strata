@@ -240,6 +240,34 @@ impl DataView {
         self.sync_tabs(window, cx);
     }
 
+    /// `json::pretty(value)`, computed once per distinct value.
+    fn pretty_json(&self, value: &str) -> SharedString {
+        use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(value);
+        let mut cache = self.pretty_json.borrow_mut();
+        if let Some(shown) = cache.get(&hash) {
+            return shown.clone();
+        }
+        // A handful of rows' worth: enough for the selection and its
+        // neighbours, never the whole table.
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let shown = SharedString::from(json::pretty(value));
+        cache.insert(hash, shown.clone());
+        shown
+    }
+
+    /// Copy row `key`, drafts included, as JSON.
+    fn copy_row_json(&self, key: &str, cx: &mut Context<Self>) {
+        let (Some(data), Some(stored)) = (self.data.as_ref(), self.stored_row(key)) else {
+            return;
+        };
+        let mut shown = stored.clone();
+        self.changes.apply_to(key, &mut shown, &data.columns);
+        cx.write_to_clipboard(ClipboardItem::new_string(row_json(&data.columns, &shown)));
+    }
+
     pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(data) = self.data.as_ref() else {
             return div().into_any_element();
@@ -286,7 +314,7 @@ impl DataView {
             Some(k) => format!("{} {key}", columns[k].name),
             None => key.strip_prefix('#').and_then(|i| i.parse::<usize>().ok()).map_or(key.clone(), |i| format!("row {}", i + 1)),
         };
-        let pos = (0..data.rows.len()).position(|i| data.key_at(i) == key);
+        let pos = data.position_of(&key);
         let total = data.rows.len();
         let pk_text = key.clone();
         let header = div()
@@ -353,9 +381,9 @@ impl DataView {
             let n = references.len();
             badges.push((format!("Referenced by {n} table{}", if n > 1 { "s" } else { "" }), MUTED, HOVER, false));
         }
-        let row_json = row_json(columns, &shown);
-        let copy_json = row_json.clone();
-        let copy_json_body = row_json.clone();
+        // Only the JSON tab shows it; the copy buttons build it on click.
+        let copy_json = key.clone();
+        let copy_json_body = key.clone();
         let (k_del, k_restore) = (key.clone(), key.clone());
         let chip = |id: &'static str| {
             div()
@@ -494,7 +522,7 @@ impl DataView {
                             chip("insp-copy")
                                 .child(icon(IconName::Copy, 12., TEXT))
                                 .child("Copy as JSON")
-                                .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_json.clone()))),
+                                .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
                         )
                         .when(read_only.is_none(), |d| {
                             d.child(
@@ -598,12 +626,12 @@ impl DataView {
                 .relative()
                 .mx(px(16.))
                 .mt(px(12.))
-                .child(code_block().px(px(14.)).py(px(12.)).line_height(px(19.5)).child(row_json))
+                .child(code_block().px(px(14.)).py(px(12.)).line_height(px(19.5)).child(row_json(columns, &shown)))
                 .child(
                     div().absolute().top(px(6.)).right(px(6.)).child(
                         row_icon_btn("insp-copy-json", IconName::Copy, false)
                             .tooltip(tip("Copy the JSON"))
-                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy_json_body.clone()))),
+                            .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json_body, cx))),
                     ),
                 )
                 .into_any_element(),
@@ -804,7 +832,7 @@ impl DataView {
                         .px(px(10.))
                         .py(px(8.))
                         .text_color(c(if color == BRIGHT { CELL } else { color }))
-                        .child(json::pretty(v))
+                        .child(self.pretty_json(v))
                         .into_any_element(),
                     _ => {
                         let (nice, raw) = display_value(col, value.as_deref());
