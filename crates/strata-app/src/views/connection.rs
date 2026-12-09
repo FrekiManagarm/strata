@@ -402,9 +402,9 @@ impl ConnectionDialog {
 
     /// Look for PostgreSQL servers on this machine, off the UI thread.
     fn discover(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async { discover_local() });
+        let task = crate::backend::blocking(cx, discover_local);
         cx.spawn(async move |this, cx| {
-            let found = task.await;
+            let found = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
                 this.found = Some(found);
                 cx.notify();
