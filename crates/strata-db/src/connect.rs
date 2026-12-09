@@ -50,7 +50,11 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
             let stream: TunnelStream = tunnel.stream(&params.host, params.port).await?;
             let tls = <MakeRustlsConnect as MakeTlsConnect<TunnelStream>>::make_tls_connect(&mut tls, &params.host)
                 .map_err(|e| Error::Refused(format!("invalid host name {}: {e}", params.host)))?;
-            let (client, connection) = config.connect_raw(stream, tls).await?;
+            // `connect_timeout` only covers opening a socket, which the
+            // tunnel does instead: bound the Postgres login the same way.
+            let (client, connection) = tokio::time::timeout(Duration::from_secs(8), config.connect_raw(stream, tls))
+                .await
+                .map_err(|_| Error::Refused(format!("timed out logging in to {}:{} through the SSH tunnel", params.host, params.port)))??;
             tokio::spawn(async move {
                 if let Err(e) = connection.await {
                     tracing::warn!(connection = %name, "session closed: {e}");
@@ -63,7 +67,11 @@ pub async fn connect(params: &ConnectParams, password: &str) -> Result<Client> {
     // Anything not explicitly started as READ WRITE is read-only. Set after
     // connecting rather than as a startup option, which poolers such as
     // PgBouncer reject.
-    let mut setup = "SET default_transaction_read_only = on; SET idle_in_transaction_session_timeout = '60s';".to_string();
+    // Strata quotes strings the standard way ('it''s', backslashes kept
+    // as is): make sure the server reads them that way too.
+    let mut setup = "SET default_transaction_read_only = on; SET idle_in_transaction_session_timeout = '60s'; \
+                     SET standard_conforming_strings = on;"
+        .to_string();
     // Enforced by the server for every statement of the session, Apply
     // included (a timeout there rolls the whole transaction back).
     if let Some(secs) = params.statement_timeout_secs.filter(|s| *s > 0) {
