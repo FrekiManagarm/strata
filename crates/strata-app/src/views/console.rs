@@ -46,6 +46,8 @@ pub struct ConsoleView {
     /// Connection statements run on: the one of the last table opened.
     /// Empty means the backend's default (first saved connection).
     connection: String,
+    /// Vertical scroll of the result rows, which are virtualized.
+    rows_scroll: UniformListScrollHandle,
 }
 
 impl EventEmitter<ConsoleEvent> for ConsoleView {}
@@ -78,6 +80,7 @@ impl ConsoleView {
             active_history: None,
             pending_text: None,
             connection: String::new(),
+            rows_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -126,6 +129,7 @@ impl ConsoleView {
                     elapsed_ms: 0,
                 })
             }));
+            this.rows_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         });
     }
@@ -154,67 +158,63 @@ impl ConsoleView {
 
     // ------------------------------------------------------------ rendering
 
-    fn render_rows(&self, rs: &ResultSet) -> AnyElement {
-        let width = |c: &Column| match c.kind {
-            ColumnKind::Timestamp => 240.,
-            ColumnKind::Number if c.name == "id" => 100.,
-            ColumnKind::Number => 120.,
-            _ => 200.,
-        };
-        let total: f32 = rs.columns.iter().map(width).sum();
+    /// The result grid. Only the rows in view are built (up to 1,000 rows
+    /// can come back), and each cell shows a bounded preview of its value.
+    fn render_rows(&self, rs: &ResultSet, cx: &mut Context<Self>) -> AnyElement {
+        let total: f32 = rs.columns.iter().map(result_width).sum();
         div()
-            .w(px(total))
-            .flex()
-            .flex_col()
-            .font_family(mono())
-            .text_size(px(12.))
+            .id("result-grid")
+            .size_full()
+            .overflow_x_scrollbar()
             .child(
-                div().flex().h(px(34.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(
-                    rs.columns.iter().map(|col| {
-                        div()
-                            .w(px(width(col)))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .when(col.is_number(), |d| d.justify_end())
-                            .gap(px(6.))
-                            .px(px(14.))
-                            .border_r_1()
-                            .border_color(c(DIVIDER))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(CELL))
-                            .child(col.name.clone())
-                            .child(
+                div()
+                    .w(px(total))
+                    .h_full()
+                    .flex()
+                    .flex_col()
+                    .font_family(mono())
+                    .text_size(px(12.))
+                    .child(
+                        div().flex().flex_none().h(px(34.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(
+                            rs.columns.iter().map(|col| {
                                 div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::NORMAL)
-                                    .text_color(c(FAINT))
-                                    .child(col.ty.clone()),
+                                    .w(px(result_width(col)))
+                                    .flex_none()
+                                    .flex()
+                                    .items_center()
+                                    .when(col.is_number(), |d| d.justify_end())
+                                    .gap(px(6.))
+                                    .px(px(14.))
+                                    .border_r_1()
+                                    .border_color(c(DIVIDER))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(c(CELL))
+                                    .child(col.name.clone())
+                                    .child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::NORMAL)
+                                            .text_color(c(FAINT))
+                                            .child(col.ty.clone()),
+                                    )
+                            }),
+                        ),
+                    )
+                    .child(
+                        div().id("result-rows").flex_1().min_h_0().vertical_scrollbar(&self.rows_scroll).child(
+                            uniform_list(
+                                "result-rows-list",
+                                rs.rows.len(),
+                                cx.processor(|this, range: std::ops::Range<usize>, _window, _cx| {
+                                    let Some(QueryOutcome::Rows(rs)) = &this.outcome else { return vec![] };
+                                    range.filter_map(|i| rs.rows.get(i).map(|row| result_row(&rs.columns, row))).collect::<Vec<_>>()
+                                }),
                             )
-                    }),
-                ),
+                            .size_full()
+                            .track_scroll(&self.rows_scroll),
+                        ),
+                    ),
             )
-            .children(rs.rows.iter().map(|row| {
-                div().flex().h(px(30.)).children(row.values.iter().zip(&rs.columns).map(|(v, col)| {
-                    let (t, color) = match v {
-                        None => ("NULL".to_string(), FAINT),
-                        Some(s) => (s.clone(), if col.is_number() { BRIGHT } else { CELL }),
-                    };
-                    div()
-                        .w(px(width(col)))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .when(col.is_number(), |d| d.justify_end())
-                        .px(px(14.))
-                        .border_b_1()
-                        .border_r_1()
-                        .border_color(c(ROWLINE))
-                        .text_color(c(color))
-                        .when(v.is_none(), |d| d.italic())
-                        .child(t)
-                }))
-            }))
             .into_any_element()
     }
 
@@ -366,7 +366,10 @@ impl ConsoleView {
                     .text_color(c(MUTED))
                     .child(o.messages()),
             ),
-            (Tab::Result, QueryOutcome::Rows(rs)) => results.child(self.render_rows(rs)),
+            (Tab::Result, QueryOutcome::Rows(rs)) => {
+                // The grid scrolls itself, rows virtualized.
+                return div().id("results").flex_1().min_h_0().child(self.render_rows(rs, cx)).into_any_element();
+            }
             (Tab::Plan, QueryOutcome::Rows(rs)) => results.child(self.render_plan(rs)),
             (_, QueryOutcome::Failed(e)) => results.child(self.render_error(e, cx)),
             (_, QueryOutcome::Intercepted { table, affected, .. }) => {
@@ -557,4 +560,41 @@ impl Render for ConsoleView {
                     .child(self.render_history(cx)),
             )
     }
+}
+
+fn result_width(c: &Column) -> f32 {
+    match c.kind {
+        ColumnKind::Timestamp => 240.,
+        ColumnKind::Number if c.name == "id" => 100.,
+        ColumnKind::Number => 120.,
+        _ => 200.,
+    }
+}
+
+/// One row of the result grid.
+fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
+    div()
+        .flex()
+        .h(px(30.))
+        .children(row.values.iter().zip(columns).map(|(v, col)| {
+            let (t, color) = match v {
+                None => (SharedString::from("NULL"), FAINT),
+                Some(s) => (cell_preview(s), if col.is_number() { BRIGHT } else { CELL }),
+            };
+            div()
+                .w(px(result_width(col)))
+                .flex_none()
+                .flex()
+                .items_center()
+                .when(col.is_number(), |d| d.justify_end())
+                .px(px(14.))
+                .overflow_hidden()
+                .border_b_1()
+                .border_r_1()
+                .border_color(c(ROWLINE))
+                .text_color(c(color))
+                .when(v.is_none(), |d| d.italic())
+                .child(div().truncate().child(t))
+        }))
+        .into_any_element()
 }
