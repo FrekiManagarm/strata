@@ -127,10 +127,10 @@ fn forbidden_message(function: &str) -> String {
 /// `ORDER BY`, `LIMIT`).
 pub fn check_condition(condition: &str) -> Result<(), String> {
     let refused = |why: &str| Err(format!("This filter isn't a plain condition ({why}). Nothing was run."));
-    if let Ok(scan) = pg_query::scan(condition) {
-        if scan.tokens.iter().any(|t| t.token == protobuf::Token::SqlComment as i32) {
-            return refused("`--` comments would hide the rest of the query");
-        }
+    if let Ok(scan) = pg_query::scan(condition)
+        && scan.tokens.iter().any(|t| t.token == protobuf::Token::SqlComment as i32)
+    {
+        return refused("`--` comments would hide the rest of the query");
     }
     let parsed = match pg_query::parse(&format!("SELECT 1 WHERE ({condition})"), 0) {
         Ok(p) => p,

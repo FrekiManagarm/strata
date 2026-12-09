@@ -98,10 +98,10 @@ impl RowEditor {
 
     fn set_choice(&mut self, column: usize, choice: String) {
         for f in &mut self.fields {
-            if let FieldEditor::Choice { column: c, value, .. } = f {
-                if *c == column {
-                    *value = choice.clone();
-                }
+            if let FieldEditor::Choice { column: c, value, .. } = f
+                && *c == column
+            {
+                *value = choice.clone();
             }
         }
     }
@@ -618,7 +618,7 @@ impl DataView {
                         last_group = Some(group);
                         rows.push(text(group.label(), 11., DIM).font_weight(FontWeight::MEDIUM).px(px(16.)).pt(px(14.)).pb(px(4.)).into_any_element());
                     }
-                    rows.push(self.render_field(i, col, &stored, &shown, &drafted, deleted, editor, changed(i, cx), cx));
+                    rows.push(self.render_field(i, col, stored, &shown, &drafted, deleted, editor, changed(i, cx), cx));
                 }
                 div().flex().flex_col().children(rows).into_any_element()
             }

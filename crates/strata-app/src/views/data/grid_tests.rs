@@ -168,7 +168,7 @@ fn launch(backend: BigTable, cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHan
         )
         .expect("open test window")
     });
-    let handle: gpui_kit::AnyWindowHandle = window.into();
+    let handle: gpui_kit::AnyWindowHandle = window;
     cx.run_until_parked();
     (handle, view)
 }

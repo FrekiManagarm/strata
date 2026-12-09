@@ -120,6 +120,9 @@ type Session = Arc<AsyncMutex<Client>>;
 
 /// A cached session with what opened it, how to interrupt it, and when it
 /// was last handed out.
+/// Columns of each table read, by connection name and table.
+type ColumnCache = HashMap<(String, TableRef), Vec<Column>>;
+
 #[derive(Clone)]
 struct CachedSession {
     params: ConnectParams,
@@ -138,7 +141,7 @@ pub struct Db {
     passwords: PasswordCache,
     /// Columns of each table as its first page read them, per connection
     /// name, for the pages that follow.
-    columns: Arc<Mutex<HashMap<(String, TableRef), Vec<Column>>>>,
+    columns: Arc<Mutex<ColumnCache>>,
 }
 
 impl Db {
