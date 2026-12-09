@@ -231,6 +231,10 @@ impl Secrets for Keychain {
 pub struct Store {
     path: PathBuf,
     secrets: Arc<dyn Secrets>,
+    /// The file as last read, with its modification time and size: every
+    /// backend call lists the connections, and the file rarely changes.
+    /// A hand edit changes both, and is read again.
+    cache: std::sync::Mutex<Option<(std::time::SystemTime, u64, Vec<SavedConnection>)>>,
 }
 
 impl Store {
@@ -257,15 +261,26 @@ impl Store {
         Self {
             path: dir.into().join("connections.toml"),
             secrets,
+            cache: Default::default(),
         }
     }
 
     pub fn list(&self) -> Result<Vec<SavedConnection>> {
-        if !self.path.exists() {
-            return Ok(vec![]);
+        let meta = match fs::metadata(&self.path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", self.path.display())),
+        };
+        let stamp = (meta.modified().ok(), meta.len());
+        let mut cache = self.cache.lock().unwrap();
+        if let (Some((modified, len, connections)), (Some(now_modified), now_len)) = (cache.as_ref(), stamp)
+            && (*modified, *len) == (now_modified, now_len)
+        {
+            return Ok(connections.clone());
         }
         let text = fs::read_to_string(&self.path).with_context(|| format!("reading {}", self.path.display()))?;
         let file: File = toml::from_str(&text).with_context(|| format!("parsing {}", self.path.display()))?;
+        *cache = stamp.0.map(|modified| (modified, stamp.1, file.connections.clone()));
         Ok(file.connections)
     }
 
@@ -335,6 +350,9 @@ impl Store {
 
     fn write(&self, connections: Vec<SavedConnection>) -> Result<()> {
         let text = toml::to_string_pretty(&File { connections })?;
+        // Written within the same clock tick as the last read, the file
+        // could keep its stamp: never trust the cache past a write.
+        *self.cache.lock().unwrap() = None;
         if let Some(dir) = self.path.parent() {
             fs::create_dir_all(dir)?;
         }
@@ -518,6 +536,20 @@ pub(crate) mod tests {
         let typed = ConnectionConfig { host: "new.example.com".into(), ..other_db };
         store.save(SavedConnection::from_config(&typed).unwrap(), "new-secret", Some("app")).unwrap();
         assert_eq!(store.password("app").unwrap(), "new-secret");
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn hand_edits_are_read_again() {
+        let (store, dir) = temp_store("hand-edit");
+        store.save(SavedConnection::from_config(&form()).unwrap(), "", None).unwrap();
+        assert_eq!(names(&store), ["app"]);
+        assert_eq!(names(&store), ["app"], "served from the cache");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let path = dir.join("connections.toml");
+        let edited = fs::read_to_string(&path).unwrap().replace("name = \"app\"", "name = \"renamed-by-hand\"");
+        fs::write(&path, edited).unwrap();
+        assert_eq!(names(&store), ["renamed-by-hand"]);
         fs::remove_dir_all(dir).ok();
     }
 
