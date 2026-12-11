@@ -13,7 +13,8 @@ name: Release
 # - release-plz tags `vX.Y.Z` and creates the GitHub Release, then the jobs
 #   below build `strata` per target and attach
 #   `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, which the app's
-#   self-update (crates/strata-app/src/app/update.rs) downloads.
+#   self-update (crates/strata-app/src/app/update.rs) downloads, plus
+#   `Strata-vX.Y.Z-<arm64|x86_64>.dmg` (scripts/bundle-macos.sh).
 #
 # Everything is in one workflow on purpose: a release created with the default
 # GITHUB_TOKEN does not trigger other workflows (`on: release`).
@@ -102,10 +103,22 @@ jobs:
           zipsign sign tar "$ARCHIVE" "$key"
           rm -f "$key"
           zipsign verify tar "$ARCHIVE" crates/strata-app/keys/release.pub
+      - name: App and DMG
+        # Strata.app in a drag-to-install DMG, for people who'd rather not run a
+        # bare binary. Its name must not contain the target triple, or
+        # self_update could pick it instead of the tar.gz.
+        run: |
+          case "${{ matrix.target }}" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
+          dmg="Strata-${{ needs.release.outputs.tag }}-$arch.dmg"
+          scripts/bundle-macos.sh "target/${{ matrix.target }}/release/strata" "${{ needs.release.outputs.tag }}" "$RUNNER_TEMP/bundle" "$dmg"
+          mv "$RUNNER_TEMP/bundle/$dmg" .
+          echo "DMG=$dmg" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: ${{ env.ARCHIVE }}
+          path: |
+            ${{ env.ARCHIVE }}
+            ${{ env.DMG }}
 
   publish:
     name: Attach binaries
@@ -125,9 +138,9 @@ jobs:
           TAG: ${{ needs.release.outputs.tag }}
         # Computed over the signed archives.
         run: |
-          sha256sum *.tar.gz > SHA256SUMS
+          sha256sum *.tar.gz *.dmg > SHA256SUMS
           cat SHA256SUMS
-          gh release upload "$TAG" *.tar.gz SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
+          gh release upload "$TAG" *.tar.gz *.dmg SHA256SUMS --repo "$GITHUB_REPOSITORY" --clobber
 
   release-pr:
     name: Release PR
@@ -179,4 +192,4 @@ jobs:
           fi
           gh pr create --repo "$GITHUB_REPOSITORY" --base main --head dev \
             --title "chore: release v$version" \
-            --body "Merging this into \`main\` tags \`v$version\`, publishes the GitHub Release and attaches the macOS binaries. See CHANGELOG.md on \`dev\` for what's in it. Use a merge commit."
+            --body "Merging this into \`main\` tags \`v$version\`, publishes the GitHub Release and attaches the macOS binaries and DMGs. See CHANGELOG.md on \`dev\` for what's in it. Use a merge commit."
