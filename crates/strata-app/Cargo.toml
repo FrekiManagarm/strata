@@ -20,9 +20,9 @@ keyring.workspace = true
 serde.workspace = true
 toml.workspace = true
 tracing.workspace = true
-self_update = { version = "1.3", default-features = false, features = ["ureq", "rustls", "github", "archive-tar", "compression-tar-gz", "checksums"] }
+tokio.workspace = true
+self_update = { version = "1.3", default-features = false, features = ["ureq", "rustls", "github", "archive-tar", "compression-tar-gz", "checksums", "signatures"] }
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
-tokio.workspace = true
 tokio-postgres.workspace = true

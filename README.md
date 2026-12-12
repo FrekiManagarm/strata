@@ -74,6 +74,16 @@ Developed and tested on macOS. CI also runs the core crates on Linux.
 
 ## Getting started
 
+### Install
+
+Download `Strata-vX.Y.Z-arm64.dmg` (Apple silicon) or `Strata-vX.Y.Z-x86_64.dmg` (Intel) from the [latest release](https://github.com/FrekiManagarm/strata/releases/latest), open it and drag Strata onto Applications.
+The app isn't notarized yet, so macOS blocks the first launch: open System Settings → Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine /Applications/Strata.app`.
+The app doesn't update itself: install the newer DMG over it.
+
+The same releases carry a bare `strata` binary per target (`strata-vX.Y.Z-<target>.tar.gz`), which does update itself.
+
+### Build from source
+
 You need a recent stable Rust toolchain (edition 2024, so 1.85 or newer) and a C compiler (for `pg_query`).
 
 ```sh

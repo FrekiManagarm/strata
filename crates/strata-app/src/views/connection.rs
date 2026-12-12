@@ -22,7 +22,10 @@ use gpui_kit::*;
 
 use crate::backend;
 use crate::ui::*;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel};
+use strata_core::connection::{
+    self, ConnectionColor, ConnectionConfig, Engine, Environment, LocalServer, ServerInfo, SshTunnel, SslMode,
+    is_local_host,
+};
 
 pub enum ConnectionEvent {
     /// The connection was saved; the workspace refreshes the explorer.
@@ -112,8 +115,12 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
+    /// Tint of its tile in the rail. `None`: the environment's.
+    color: Option<ConnectionColor>,
     /// Reach the database through an SSH bastion.
     ssh: bool,
+    /// `None`: the default for the host (required unless it is local).
+    ssl_mode: Option<SslMode>,
     advanced: bool,
     /// Editing: the saved settings are still loading.
     loading: bool,
@@ -216,7 +223,9 @@ impl ConnectionDialog {
             engine_open: false,
             environment: None,
             read_only: false,
+            color: None,
             ssh: false,
+            ssl_mode: None,
             advanced: false,
             loading: false,
             test: TestState::Idle,
@@ -255,7 +264,9 @@ impl ConnectionDialog {
         }
         self.environment = Some(config.environment);
         self.read_only = config.read_only;
+        self.color = config.color;
         self.ssh = config.ssh.is_some();
+        self.ssl_mode = config.ssl_mode;
         self.test = TestState::Idle;
         self.note = None;
         self.error = None;
@@ -327,6 +338,7 @@ impl ConnectionDialog {
             password_command: self.value(&f.password_command, cx),
             password_ttl_secs: seconds(&f.command_expiry, "Expires after")?.unwrap_or(0),
             project: self.value(&f.project, cx),
+            color: self.color,
             statement_timeout_secs: seconds(&f.timeout, "Statement timeout")?,
             ssh: self.ssh.then(|| SshTunnel {
                 host: self.value(&f.ssh_host, cx),
@@ -334,6 +346,7 @@ impl ConnectionDialog {
                 user: self.value(&f.ssh_user, cx),
                 key_path: self.value(&f.ssh_key, cx),
             }),
+            ssl_mode: self.ssl_mode,
         })
     }
 
@@ -358,6 +371,10 @@ impl ConnectionDialog {
             "URL split into its parts. The password goes to the keychain when you save."
         };
         self.fill(&p.user, &p.password, &p.host, &p.port, &p.database, window, cx);
+        if p.ssl_mode.is_some() {
+            self.ssl_mode = p.ssl_mode;
+            self.advanced = true;
+        }
         self.note = Some(note.into());
     }
 
@@ -393,9 +410,9 @@ impl ConnectionDialog {
 
     /// Look for PostgreSQL servers on this machine, off the UI thread.
     fn discover(&mut self, cx: &mut Context<Self>) {
-        let task = cx.background_spawn(async { discover_local() });
+        let task = crate::backend::blocking(cx, discover_local);
         cx.spawn(async move |this, cx| {
-            let found = task.await;
+            let found = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
                 this.found = Some(found);
                 cx.notify();
@@ -499,6 +516,7 @@ impl ConnectionDialog {
         self.environment = None;
         self.read_only = false;
         self.ssh = false;
+        self.ssl_mode = None;
         self.test = TestState::Idle;
         self.tried = false;
         self.note = None;
@@ -833,6 +851,11 @@ impl ConnectionDialog {
         if self.ssh {
             summary.push("SSH tunnel");
         }
+        let host = self.value(&f.host, cx);
+        let effective_tls = self.ssl_mode.unwrap_or_else(|| SslMode::default_for(&host));
+        if effective_tls != SslMode::Require {
+            summary.push(if effective_tls == SslMode::Disable { "no TLS" } else { "TLS if offered" });
+        }
         let small = |input: &Entity<InputState>, id: &'static str| {
             Input::new(input).id(id).h(px(28.)).font_family(mono()).text_size(px(12.))
         };
@@ -889,6 +912,38 @@ impl ConnectionDialog {
                                 )),
                         )
                         .child(
+                            option_row("TLS")
+                                .child(
+                                    seg_group()
+                                        .child(seg("tls-auto", "Automatic", self.ssl_mode.is_none()).on_click(cx.listener(
+                                            |this, _, _, cx| {
+                                                this.ssl_mode = None;
+                                                this.test = TestState::Idle;
+                                                cx.notify();
+                                            },
+                                        )))
+                                        .children(SslMode::ALL.into_iter().map(|mode| {
+                                            seg(SharedString::from(format!("tls-{}", mode.tag())), mode.label(), self.ssl_mode == Some(mode))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.ssl_mode = Some(mode);
+                                                    this.test = TestState::Idle;
+                                                    cx.notify();
+                                                }))
+                                        })),
+                                )
+                                .child(text(
+                                    match (self.ssl_mode, effective_tls) {
+                                        (None, SslMode::Require) => "Required, as for any server off this machine.",
+                                        (None, _) => "If offered, as this server is on this machine.",
+                                        (_, SslMode::Require) => "Certificate and host name checked.",
+                                        (_, SslMode::Prefer) => "Someone on the network could turn it off.",
+                                        (_, SslMode::Disable) => "Password and data cross the network unencrypted.",
+                                    },
+                                    11.5,
+                                    if effective_tls == SslMode::Require || is_local_host(&host) { DIM } else { RED_SOFT },
+                                )),
+                        )
+                        .child(
                             option_row("Password command")
                                 .child(div().flex_1().min_w_0().child(small(&f.password_command, "conn-command"))),
                         )
@@ -904,6 +959,7 @@ impl ConnectionDialog {
                                 .child(div().w(px(180.)).child(small(&f.project, "conn-project")))
                                 .child(text("Groups it in the explorer.", 11.5, DIM)),
                         )
+                        .child(option_row("Color").child(self.render_swatches(cx)).child(text("Tints its tile in the rail.", 11.5, DIM)))
                         .child(
                             option_row("Statement timeout")
                                 .child(seconds(&f.timeout, "conn-timeout"))
@@ -937,6 +993,38 @@ impl ConnectionDialog {
                         }),
                 )
             })
+    }
+
+    /// None, then one swatch per color; the picked one is ringed.
+    fn render_swatches(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let swatch = |id: SharedString, picked: Option<ConnectionColor>, on: bool, tip_text: &'static str| {
+            div()
+                .id(id)
+                .size(px(22.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_1()
+                .border_color(if on { c(STRONG) } else { ca(0) })
+                .cursor_pointer()
+                .when(!on, |d| d.hover(|s| s.border_color(c(CONTROL))))
+                .tooltip(tip(tip_text))
+                .test_support()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.color = picked;
+                    cx.notify();
+                }))
+        };
+        div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(swatch("color-none".into(), None, self.color.is_none(), "None").child(icon(IconName::Ban, 14., SUBTLE)))
+            .children(ConnectionColor::ALL.into_iter().map(|color| {
+                swatch(format!("color-{}", color.tag()).into(), Some(color), self.color == Some(color), color.label())
+                    .child(div().size(px(14.)).rounded_full().bg(c(connection_color(color))))
+            }))
     }
 
     fn render_form(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1054,6 +1142,7 @@ impl ConnectionDialog {
     fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let env = self.environment(cx);
         let tint = env_color(env);
+        let tile = self.color.map(connection_color).unwrap_or(tint);
         let name = self.display_name(cx);
         let db = self.value(&self.fields.database, cx);
         div()
@@ -1109,7 +1198,9 @@ impl ConnectionDialog {
                                     .items_center()
                                     .justify_center()
                                     .rounded(px(10.))
-                                    .bg(ca(tint << 8 | 0x24))
+                                    .border_1()
+                                    .border_color(ca(tile << 8 | 0x8C))
+                                    .bg(ca(tile << 8 | 0x24))
                                     .text_color(c(STRONG))
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::SEMIBOLD)

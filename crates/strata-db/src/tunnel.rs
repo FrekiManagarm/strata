@@ -59,7 +59,12 @@ impl Tunnel {
             }
             Ok(Ok(handle)) => handle,
         };
-        authenticate(&mut handle, ssh).await?;
+        // A server that stops answering mid-login must not hang the
+        // connection for good.
+        match tokio::time::timeout(Duration::from_secs(20), authenticate(&mut handle, ssh)).await {
+            Err(_) => return Err(refused(format!("timed out logging in to the SSH host {}:{}", ssh.host, ssh.port))),
+            Ok(result) => result?,
+        }
         Ok(Self { handle })
     }
 
@@ -73,7 +78,7 @@ impl Tunnel {
         Ok(channel.into_stream())
     }
 
-    pub async fn close(self) {
+    pub async fn close(&self) {
         let _ = self.handle.disconnect(Disconnect::ByApplication, "", "en").await;
     }
 }

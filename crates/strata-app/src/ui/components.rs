@@ -40,6 +40,21 @@ pub fn logo(size: f32) -> Div {
 }
 
 /// A mono text span.
+/// Most characters a grid or console cell lays out. Values can be
+/// megabytes of text or JSON; the inspector shows them whole.
+pub const CELL_PREVIEW_CHARS: usize = 200;
+
+/// What a one-line cell shows of `value`: its first line, cut at
+/// [`CELL_PREVIEW_CHARS`], with `…` when anything was left out.
+pub fn cell_preview(value: &str) -> SharedString {
+    let line = value.lines().next().unwrap_or_default();
+    match line.char_indices().nth(CELL_PREVIEW_CHARS) {
+        Some((cut, _)) => format!("{}…", &line[..cut]).into(),
+        None if line.len() < value.len() => format!("{line}…").into(),
+        None => SharedString::from(value.to_string()),
+    }
+}
+
 pub fn mono_text(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div()
         .font_family(mono())
@@ -219,4 +234,20 @@ pub fn kbd(keys: impl Into<SharedString>) -> Div {
         .text_size(px(10.5))
         .text_color(c(SUBTLE))
         .child(keys.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CELL_PREVIEW_CHARS, cell_preview};
+
+    #[test]
+    fn cells_show_a_bounded_first_line() {
+        assert_eq!(cell_preview("plain").as_ref(), "plain");
+        assert_eq!(cell_preview("first\nsecond").as_ref(), "first…");
+        let long = "é".repeat(CELL_PREVIEW_CHARS + 50);
+        let shown = cell_preview(&long);
+        assert_eq!(shown.chars().count(), CELL_PREVIEW_CHARS + 1);
+        assert!(shown.ends_with('…'));
+        assert_eq!(cell_preview(&"x".repeat(CELL_PREVIEW_CHARS)).len(), CELL_PREVIEW_CHARS);
+    }
 }

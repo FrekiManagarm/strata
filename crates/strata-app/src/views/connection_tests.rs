@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use super::{ConnectionDialog, ConnectionEvent, Fields};
 use crate::backend::{self, MockBackend};
-use strata_core::connection::Environment;
+use strata_core::connection::{ConnectionColor, Environment};
 
 fn open(
     cx: &mut TestAppContext,
@@ -203,6 +203,27 @@ fn editing_loads_the_saved_settings_and_replaces_them(cx: &mut TestAppContext) {
     let saved = cx.update(|cx| backend::get(cx).connection_config("staging")).unwrap();
     assert_eq!((saved.project.as_str(), saved.statement_timeout_secs), ("Platform", None));
     assert!(saved.password.is_empty(), "an empty field keeps the stored password");
+}
+
+#[gpui_kit::test]
+fn the_color_is_picked_saved_and_cleared(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
+    assert_eq!(view.read_with(cx, |v, _| v.color), None, "no color until one is picked");
+    click(handle, "color-purple", cx);
+    click(handle, "conn-save", cx);
+    let saved = cx.update(|cx| backend::get(cx).connection_config("staging")).unwrap();
+    assert_eq!(saved.color, Some(ConnectionColor::Purple));
+
+    // It shows in the explorer tree, and editing loads it back.
+    let catalog = cx.update(|cx| backend::get(cx).catalog()).unwrap();
+    let entry = strata_core::catalog::connections(&catalog).into_iter().find(|c| c.name() == "staging").unwrap();
+    assert_eq!((entry.color, entry.environment), (Some(ConnectionColor::Purple), Environment::Staging));
+    let (handle, view) = another(cx, |w, cx| ConnectionDialog::edit("staging".into(), false, w, cx));
+    assert_eq!(view.read_with(cx, |v, _| v.color), Some(ConnectionColor::Purple));
+
+    click(handle, "color-none", cx);
+    click(handle, "conn-save", cx);
+    assert_eq!(cx.update(|cx| backend::get(cx).connection_config("staging")).unwrap().color, None);
 }
 
 #[gpui_kit::test]

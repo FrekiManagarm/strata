@@ -30,10 +30,10 @@ use std::time::{Duration, Instant};
 
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
-use strata_core::connection::ServerInfo;
+use strata_core::connection::{ServerInfo, SslMode};
 use strata_core::console::QueryOutcome;
-use strata_core::query::TableQuery;
-use strata_core::table::{Reference, RowKey, TableData, TableRef};
+use strata_core::query::{Page, TableQuery};
+use strata_core::table::{Column, Reference, RowKey, TableData, TableRef};
 use tokio::runtime::Runtime;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_postgres::Client;
@@ -55,10 +55,12 @@ pub struct ConnectParams {
     pub statement_timeout_secs: Option<u64>,
     /// Reach `host:port` through this bastion. `None`: directly.
     pub ssh: Option<SshParams>,
+    pub ssl_mode: SslMode,
 }
 
-/// Where the password comes from.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where the password comes from. Its `Debug` output never shows the
+/// password.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Secret {
     Plain(String),
     /// Printed by a shell command, run when a session opens. Its output is
@@ -66,8 +68,20 @@ pub enum Secret {
     Command { command: String, ttl_secs: u64 },
 }
 
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Secret::Plain(p) if p.is_empty() => f.write_str("Plain(\"\")"),
+            Secret::Plain(_) => f.write_str("Plain(<redacted>)"),
+            Secret::Command { command, ttl_secs } => {
+                f.debug_struct("Command").field("command", command).field("ttl_secs", ttl_secs).finish()
+            }
+        }
+    }
+}
+
 /// Passwords printed by commands, per connection name, with when they
-/// were obtained.
+/// expire.
 type PasswordCache = Arc<Mutex<HashMap<String, (String, Instant)>>>;
 
 /// The password for `params`, running its command if needed.
@@ -76,26 +90,58 @@ async fn resolve_password(params: &ConnectParams, cache: &PasswordCache) -> Resu
         Secret::Plain(p) => Ok(p.clone()),
         Secret::Command { command, ttl_secs } => {
             if *ttl_secs > 0
-                && let Some((p, at)) = cache.lock().unwrap().get(&params.name)
-                && at.elapsed() < Duration::from_secs(*ttl_secs)
+                && let Some((p, expires)) = cache.lock().unwrap().get(&params.name)
+                && Instant::now() < *expires
             {
                 return Ok(p.clone());
             }
             let p = password::run(command, &params.host, params.port, &params.user).await?;
-            cache.lock().unwrap().insert(params.name.clone(), (p.clone(), Instant::now()));
+            let mut cache = cache.lock().unwrap();
+            // Expired passwords don't linger in memory.
+            let now = Instant::now();
+            cache.retain(|_, (_, expires)| now < *expires);
+            if *ttl_secs > 0 {
+                cache.insert(params.name.clone(), (p.clone(), now + Duration::from_secs(*ttl_secs)));
+            }
             Ok(p)
         }
     }
+}
+
+/// Drop the sessions nobody used for [`IDLE_SESSION`] and nobody holds: the
+/// client goes, which ends its connection task and closes its tunnel.
+fn close_idle(sessions: &mut HashMap<String, CachedSession>, now: Instant) {
+    sessions.retain(|_, c| now.duration_since(c.used) < IDLE_SESSION || Arc::strong_count(&c.session) > 1);
 }
 
 /// A session: one client, used by one operation at a time so that
 /// transactions never interleave.
 type Session = Arc<AsyncMutex<Client>>;
 
+/// A cached session with what opened it, how to interrupt it, and when it
+/// was last handed out.
+/// Columns of each table read, by connection name and table.
+type ColumnCache = HashMap<(String, TableRef), Vec<Column>>;
+
+#[derive(Clone)]
+struct CachedSession {
+    params: ConnectParams,
+    session: Session,
+    canceller: Arc<connect::Canceller>,
+    used: Instant,
+}
+
+/// A session unused this long is closed (and its SSH tunnel with it); the
+/// next operation opens a new one.
+const IDLE_SESSION: Duration = Duration::from_secs(10 * 60);
+
 pub struct Db {
     runtime: Runtime,
-    sessions: Arc<Mutex<HashMap<String, (ConnectParams, Session)>>>,
+    sessions: Arc<Mutex<HashMap<String, CachedSession>>>,
     passwords: PasswordCache,
+    /// Columns of each table as its first page read them, per connection
+    /// name, for the pages that follow.
+    columns: Arc<Mutex<ColumnCache>>,
 }
 
 impl Db {
@@ -111,10 +157,20 @@ impl Db {
             .enable_all()
             .build()
             .map_err(|e| Error::Refused(format!("couldn't start the database thread: {e}")))?;
+        let sessions: Arc<Mutex<HashMap<String, CachedSession>>> = Arc::default();
+        let weak = Arc::downgrade(&sessions);
+        runtime.spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                let Some(sessions) = weak.upgrade() else { return };
+                close_idle(&mut sessions.lock().unwrap(), Instant::now());
+            }
+        });
         Ok(Self {
             runtime,
-            sessions: Arc::default(),
+            sessions,
             passwords: Arc::default(),
+            columns: Arc::default(),
         })
     }
 
@@ -134,17 +190,26 @@ impl Db {
         let passwords = self.passwords.clone();
         let params = params.clone();
         async move {
-            let cached = sessions.lock().unwrap().get(&params.name).cloned();
-            if let Some((p, session)) = cached
-                && p == params
-                && !session.lock().await.is_closed()
+            let cached = sessions.lock().unwrap().get_mut(&params.name).map(|c| {
+                c.used = Instant::now();
+                c.clone()
+            });
+            if let Some(cached) = cached
+                && cached.params == params
+                && !cached.session.lock().await.is_closed()
             {
-                return Ok(session);
+                return Ok(cached.session);
             }
             let password = resolve_password(&params, &passwords).await?;
-            let client = connect::connect(&params, &password).await?;
+            let (client, canceller) = connect::connect(&params, &password).await?;
             let session: Session = Arc::new(AsyncMutex::new(client));
-            sessions.lock().unwrap().insert(params.name.clone(), (params, session.clone()));
+            let cached = CachedSession {
+                params: params.clone(),
+                session: session.clone(),
+                canceller: Arc::new(canceller),
+                used: Instant::now(),
+            };
+            sessions.lock().unwrap().insert(params.name.clone(), cached);
             Ok(session)
         }
     }
@@ -154,6 +219,17 @@ impl Db {
     pub fn forget(&self, name: &str) {
         self.sessions.lock().unwrap().remove(name);
         self.passwords.lock().unwrap().remove(name);
+        self.columns.lock().unwrap().retain(|(connection, _), _| connection != name);
+    }
+
+    /// Stop the statement running on the session of connection `name`, if
+    /// any. The operation waiting on it fails with Postgres's
+    /// "canceling statement due to user request".
+    pub fn cancel(&self, name: &str) -> Result<()> {
+        let Some(canceller) = self.sessions.lock().unwrap().get(name).map(|c| c.canceller.clone()) else {
+            return Ok(());
+        };
+        self.run(async move { canceller.cancel().await })
     }
 
     /// Open a fresh connection (not cached) and report on the server. A
@@ -178,14 +254,22 @@ impl Db {
         })
     }
 
-    /// One page of `table`.
+    /// One page of `table`. The first page reads its columns; the next
+    /// ones reuse them.
     pub fn fetch_table(&self, params: &ConnectParams, table: &TableRef, query: &TableQuery) -> Result<TableData> {
         let session = self.session(params);
-        let (table, query) = (table.clone(), query.clone());
+        let cache_key = (params.name.clone(), table.clone());
+        let known = match query.page {
+            Page::First => None,
+            _ => self.columns.lock().unwrap().get(&cache_key).cloned(),
+        };
+        let (table, query, cache) = (table.clone(), query.clone(), self.columns.clone());
         self.run(async move {
             let session = session.await?;
             let mut client = session.lock().await;
-            read::fetch_table(&mut client, &table, &query).await
+            let data = read::fetch_table(&mut client, &table, &query, known).await?;
+            cache.lock().unwrap().insert(cache_key, data.columns.clone());
+            Ok(data)
         })
     }
 

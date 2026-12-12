@@ -88,10 +88,15 @@ struct Parked {
 /// the last visible one.
 const LOAD_AHEAD: usize = 100;
 
+/// Most rows the grid keeps loaded. Every value is held as text, so a
+/// table with large columns would otherwise grow without limit as you
+/// scroll; past this, a filter or a sort narrows what to look at.
+const MAX_LOADED_ROWS: usize = 100_000;
+
 /// The query for the page after `data` (which holds `loaded` rows so far),
-/// or `None` when it was the last one.
+/// or `None` when it was the last one or the grid holds enough rows.
 fn next_query(query: &TableQuery, data: &TableData, loaded: usize) -> Option<TableQuery> {
-    if !data.has_more {
+    if !data.has_more || loaded >= MAX_LOADED_ROWS {
         return None;
     }
     let key = paging_key(&data.columns);
@@ -121,7 +126,7 @@ pub struct DataView {
     /// State of the left-pane tabs not on screen, drafts included.
     parked: HashMap<TableRef, Parked>,
     /// The catalog, for the breadcrumb's pickers.
-    catalog: Vec<CatalogNode>,
+    catalog: std::sync::Arc<[CatalogNode]>,
     popup: Option<Popup>,
     /// When a popup last closed by a click outside it: the click that closed
     /// it must not reopen it on its own button.
@@ -177,6 +182,10 @@ pub struct DataView {
     changes: ChangeSet,
     /// Stored version of every row with a draft, so the Apply dialog can show
     /// "from → to" even when a filter has since hidden the row.
+    /// Pretty-printed JSON values shown in the inspector, by the hash of
+    /// their text: parsing and printing a large document on every frame
+    /// made scrolling and hovering lag.
+    pretty_json: std::cell::RefCell<HashMap<u64, SharedString>>,
     originals: BTreeMap<RowKey, Row>,
     show_pending_sql: bool,
     toast: Option<Toast>,
@@ -211,7 +220,7 @@ impl DataView {
             tabs: Tabs::new(table.clone()),
             table,
             parked: HashMap::new(),
-            catalog: vec![],
+            catalog: std::sync::Arc::from([]),
             popup: None,
             popup_closed: None,
             side: None,
@@ -237,6 +246,7 @@ impl DataView {
             title_column: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
+            pretty_json: Default::default(),
             show_pending_sql: false,
             toast: None,
         };
@@ -277,7 +287,7 @@ impl DataView {
         self.data.as_ref()?.read_only_reason()
     }
 
-    pub fn set_catalog(&mut self, catalog: Vec<CatalogNode>, cx: &mut Context<Self>) {
+    pub fn set_catalog(&mut self, catalog: std::sync::Arc<[CatalogNode]>, cx: &mut Context<Self>) {
         self.catalog = catalog;
         cx.notify();
     }
@@ -415,7 +425,7 @@ impl DataView {
     // ------------------------------------------------------------ loading
 
     fn query(&self) -> TableQuery {
-        let custom = Some(Filter::new("where", self.custom_where.clone())).filter(|_| !self.custom_where.is_empty());
+        let custom = (!self.custom_where.is_empty()).then(|| Filter::new("where", self.custom_where.clone()));
         TableQuery {
             filters: custom.into_iter().collect(),
             columns: self.column_filters.clone(),
@@ -559,11 +569,8 @@ impl DataView {
     // ------------------------------------------------------------ rows
 
     /// The row as stored in the database (before drafts).
-    fn stored_row(&self, key: &str) -> Option<Row> {
-        self.originals
-            .get(key)
-            .cloned()
-            .or_else(|| self.data.as_ref()?.row_by_key(key).cloned())
+    fn stored_row(&self, key: &str) -> Option<&Row> {
+        self.originals.get(key).or_else(|| self.data.as_ref()?.row_by_key(key))
     }
 
     fn select(&mut self, key: RowKey, cx: &mut Context<Self>) {
@@ -613,10 +620,10 @@ impl DataView {
     // ------------------------------------------------------------ drafts
 
     fn remember_original(&mut self, key: &str) {
-        if !self.originals.contains_key(key) {
-            if let Some(row) = self.stored_row(key) {
-                self.originals.insert(key.to_string(), row);
-            }
+        if !self.originals.contains_key(key)
+            && let Some(row) = self.stored_row(key).cloned()
+        {
+            self.originals.insert(key.to_string(), row);
         }
     }
 
@@ -638,7 +645,7 @@ impl DataView {
         let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
             return;
         };
-        let Some(mut row) = self.stored_row(&key) else {
+        let Some(mut row) = self.stored_row(&key).cloned() else {
             return;
         };
         self.changes.apply_to(&key, &mut row, &data.columns);
@@ -663,7 +670,7 @@ impl DataView {
         let key = editor.key.clone();
         let columns = data.columns.clone();
         self.remember_original(&key);
-        let Some(stored) = self.stored_row(&key) else {
+        let Some(stored) = self.stored_row(&key).cloned() else {
             return;
         };
         self.changes.stage_row(&key, draft, &stored, &columns);
@@ -839,10 +846,13 @@ impl DataView {
         let pending = self.changes.pending_count();
         let shown = self.data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
         let elapsed = self.data.as_ref().map(|d| d.elapsed_ms).unwrap_or(0);
+        let capped = self.data.as_ref().is_some_and(|d| d.has_more) && shown >= MAX_LOADED_ROWS;
         let more = if self.loading_more {
             "Loading more…"
         } else if self.next_page.is_some() {
             "Scroll for more"
+        } else if capped {
+            "First 100,000 rows: filter or sort to see others"
         } else {
             "All rows loaded"
         };
@@ -992,7 +1002,7 @@ fn thousands(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::new();
     for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i) % 3 == 0 {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
             out.push(',');
         }
         out.push(ch);

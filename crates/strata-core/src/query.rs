@@ -377,10 +377,10 @@ impl TableQuery {
             sql.push_str(&format!(" ORDER BY {}", order.join(", ")));
         }
         sql.push_str(&format!(" LIMIT {}", self.limit + 1));
-        if let (false, Page::Offset(n)) = (keyset, &self.page) {
-            if *n > 0 {
-                sql.push_str(&format!(" OFFSET {n}"));
-            }
+        if let (false, Page::Offset(n)) = (keyset, &self.page)
+            && *n > 0
+        {
+            sql.push_str(&format!(" OFFSET {n}"));
         }
         sql
     }

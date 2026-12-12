@@ -60,7 +60,9 @@ All crates share `[workspace.package] version`. Work lands on `dev`, and
 bumps the version and `CHANGELOG.md` from the Conventional Commits. Once it
 is merged, the workflow opens a "chore: release vX.Y.Z" PR from `dev` to
 `main`. Merging that one tags `vX.Y.Z`, creates the GitHub Release and
-attaches `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`.
+attaches `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, plus a
+`Strata-vX.Y.Z-<arm64|x86_64>.dmg` that `scripts/bundle-macos.sh` builds
+around the same binary (Strata.app, ad hoc signature, not notarized).
 
 `app::update::UpdateNotice` checks GitHub at startup, off the UI thread, and
 offers to install a newer release: download, checksum, replace the `strata`
