@@ -75,7 +75,7 @@ pub struct CommandPalette {
 impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
-    pub fn new(catalog: Vec<CatalogNode>, pending_agents: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(catalog: &[CatalogNode], pending_agents: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Table, column, action…"));
         let subscriptions = vec![cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             match event {
@@ -87,7 +87,7 @@ impl CommandPalette {
         })];
         query.update(cx, |s, cx| s.focus(window, cx));
 
-        let mut items = static_items(&catalog, pending_agents);
+        let mut items = static_items(catalog, pending_agents);
         // Recent queries arrive from the backend.
         backend::spawn(cx, |b| b.query_history(), |this: &mut Self, history, cx| {
             this.items.extend(history.into_iter().filter(|h| h.sql.trim_start().to_uppercase().starts_with("SELECT ")).map(

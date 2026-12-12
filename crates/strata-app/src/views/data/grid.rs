@@ -199,8 +199,17 @@ impl DataView {
         let editable = data.read_only_reason().is_none();
         let is_selected = self.selected.as_deref() == Some(&key);
         let deleted = self.changes.is_deleted(&key);
-        let mut row = stored.clone();
-        let edited = self.changes.apply_to(&key, &mut row, columns);
+        // Only a row with drafts needs its own copy.
+        let mut drafted = None;
+        let edited = if self.changes.is_edited(&key) {
+            let mut row = stored.clone();
+            let edited = self.changes.apply_to(&key, &mut row, columns);
+            drafted = Some(row);
+            edited
+        } else {
+            vec![]
+        };
+        let row = drafted.as_ref().unwrap_or(stored);
 
         // Left accent: red for a pending delete, accent for an edit.
         let mark = if deleted {
@@ -215,7 +224,7 @@ impl DataView {
         let cells = columns.iter().enumerate().map(|(ci, col)| {
             let is_edited = edited.contains(&ci) && !deleted;
             let (value, base_color, is_null) = match &row.values[ci] {
-                None => ("NULL".to_string(), FAINT, true),
+                None => (SharedString::from("NULL"), FAINT, true),
                 Some(v) => {
                     let color = if col.is_json() {
                         MUTED
@@ -224,7 +233,7 @@ impl DataView {
                     } else {
                         CELL
                     };
-                    (v.clone(), color, false)
+                    (cell_preview(v), color, false)
                 }
             };
             let color = if deleted {

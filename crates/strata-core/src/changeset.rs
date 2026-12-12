@@ -149,6 +149,11 @@ impl ChangeSet {
     }
 
     /// Overlay the draft on `row` and return the indices of edited columns.
+    /// Whether row `key` has edited cells (not counting a delete).
+    pub fn is_edited(&self, key: &str) -> bool {
+        self.edits.contains_key(key)
+    }
+
     pub fn apply_to(&self, key: &str, row: &mut Row, columns: &[Column]) -> Vec<usize> {
         let Some(cells) = self.edits.get(key) else {
             return vec![];

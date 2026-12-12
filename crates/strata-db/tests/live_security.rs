@@ -61,7 +61,7 @@ fn nothing_writes_outside_apply() {
         QueryOutcome::Failed(_)
     ));
     // The same function in a grid filter: refused too.
-    let q = TableQuery { filters: vec![Filter::new("f", &format!("{S}.sneaky() = 1"))], ..TableQuery::default() };
+    let q = TableQuery { filters: vec![Filter::new("f", format!("{S}.sneaky() = 1"))], ..TableQuery::default() };
     assert!(db.fetch_table(&p, &items(), &q).is_err());
     assert_eq!(audit(), "0", "no function call wrote anything");
 
@@ -152,9 +152,17 @@ fn hostile_inputs_stay_inert() {
     slow.name = "slow".into();
     slow.statement_timeout_secs = Some(1);
     let started = Instant::now();
-    let outcome = db.run_sql(&slow, "SELECT pg_sleep(10)").unwrap();
+    let outcome = db.run_sql(&slow, "SELECT count(*) FROM generate_series(1, 10000000000)").unwrap();
     assert!(failed(outcome).contains("timeout"), "cancelled by statement_timeout");
     assert!(started.elapsed() < Duration::from_secs(5), "took {:?}", started.elapsed());
+
+    // ---- functions acting outside the transaction never reach the server
+    let started = Instant::now();
+    let outcome = db.run_sql(&p, "SELECT pg_sleep(10)").unwrap();
+    assert!(failed(outcome).contains("outside the read-only transaction"));
+    assert!(started.elapsed() < Duration::from_secs(1), "took {:?}", started.elapsed());
+    let outcome = db.run_sql(&p, "SELECT pg_terminate_backend(pg_backend_pid())").unwrap();
+    assert!(failed(outcome).contains("pg_terminate_backend"));
 
     // ---- the console shows at most 1000 rows
     let QueryOutcome::Rows(rs) = db.run_sql(&p, &format!("SELECT * FROM {S}.items")).unwrap() else { panic!() };
