@@ -1,0 +1,4 @@
+# GitHub asks these owners to review every pull request that touches a
+# matching path. It never asks the PR's own author, so this covers PRs from
+# release-plz and other contributors.
+* @FrekiManagarm
