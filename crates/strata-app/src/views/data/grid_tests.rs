@@ -9,7 +9,7 @@ use gpui_kit::{AppContext, Entity, ScrollDelta, TestAppContext, WindowBounds, Wi
 
 use super::DataView;
 use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
-use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
@@ -123,8 +123,8 @@ impl Backend for BigTable {
     fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
         Ok(vec![])
     }
-    fn resolve_session(&self, _: &str, _: Resolution) -> Result<()> {
-        Ok(())
+    fn resolve_session(&self, _: &str, _: Resolution) -> Result<SessionStatus> {
+        bail!("not in this test")
     }
     fn agent_access(&self) -> Vec<AgentAccessEntry> {
         vec![]
