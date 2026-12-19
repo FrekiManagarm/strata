@@ -1,7 +1,7 @@
 //! The real [`Backend`]: saved connections from the [`Store`], queries
 //! through `strata-db`.
 //!
-//! Still served by the mock: agent sessions (MCP, build step 6) and the
+//! Agent sessions are kept by [`Sessions`]. Still served by the mock: the
 //! vector explorer.
 
 use std::collections::HashMap;
@@ -10,9 +10,10 @@ use std::sync::Mutex;
 use anyhow::{Result, anyhow, bail};
 use strata_db::{ConnectParams, Db, Secret};
 
+use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
-use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::agent::{Access, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
@@ -34,8 +35,8 @@ pub struct PgBackend {
     /// Statements recorded so far, for history ids that stay unique once
     /// old entries are dropped.
     recorded: std::sync::atomic::AtomicUsize,
-    /// Agent access per connection. In memory until the MCP server lands.
-    access: Mutex<HashMap<String, Access>>,
+    /// What agents proposed, saved next to the connections.
+    sessions: Sessions,
     /// Serves the screens that don't talk to Postgres yet.
     mock: MockBackend,
 }
@@ -49,11 +50,11 @@ impl PgBackend {
     pub fn with_store(store: Store) -> Result<Self> {
         Ok(Self {
             db: Db::new()?,
+            sessions: Sessions::open(store.dir()),
             store,
             passwords: Mutex::default(),
             history: Mutex::default(),
             recorded: Default::default(),
-            access: Mutex::default(),
             mock: MockBackend::new(),
         })
     }
@@ -316,10 +317,7 @@ impl Backend for PgBackend {
             if let Some(p) = cached {
                 self.passwords.lock().unwrap().insert(name.clone(), p);
             }
-            let access = self.access.lock().unwrap().remove(old);
-            if let Some(a) = access {
-                self.access.lock().unwrap().insert(name.clone(), a);
-            }
+            self.sessions.rename_connection(old, &name)?;
             self.db.forget(old);
         }
         if !config.password.is_empty() {
@@ -332,27 +330,121 @@ impl Backend for PgBackend {
     fn delete_connection(&self, name: &str) -> Result<()> {
         self.store.remove(name)?;
         self.passwords.lock().unwrap().remove(name);
-        self.access.lock().unwrap().remove(name);
         self.db.forget(name);
         Ok(())
     }
 
     fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
-        self.mock.agent_sessions()
+        let now = sessions::now();
+        Ok(self.sessions.list().iter().map(|s| sessions::to_session(s, now)).collect())
     }
 
-    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()> {
-        self.mock.resolve_session(session_id, resolution)
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<SessionStatus> {
+        let session = self.sessions.get(session_id).ok_or_else(|| anyhow!("Unknown session {session_id}."))?;
+        let current = sessions::to_session(&session, 0).status;
+        let status = match resolution {
+            Resolution::Reject(message) => {
+                if !matches!(current, SessionStatus::Pending | SessionStatus::Blocked) {
+                    bail!("This session is already {}.", current.label());
+                }
+                SessionStatus::Rejected(message)
+            }
+            Resolution::Apply(ids) => {
+                if current != SessionStatus::Pending {
+                    bail!("This session is {}: there is nothing to apply.", current.label());
+                }
+                let chosen: Vec<&SavedChange> = session.changes.iter().filter(|c| ids.contains(&c.id)).collect();
+                if chosen.is_empty() {
+                    bail!("Pick at least one change to apply.");
+                }
+                let (saved, params) = self.connection(&session.connection)?;
+                if saved.read_only() {
+                    bail!("“{}” is a read-only {} connection: nothing was written.", saved.name, saved.environment().tag());
+                }
+                let batches = sessions::change_sets(&saved.name, &chosen)?;
+                match self.db.apply_all(&params, &batches) {
+                    Ok(_) => SessionStatus::Applied,
+                    Err(strata_db::Error::Conflict(why)) => {
+                        tracing::info!(session = session_id, "agent session stale: {why}");
+                        SessionStatus::Stale
+                    }
+                    Err(e) => return Err(e.into()),
+                }
+            }
+        };
+        self.sessions.set_status(session_id, &status)?;
+        Ok(status)
+    }
+
+    fn propose_changes(&self, proposal: &Proposal) -> Result<AgentSession> {
+        // A connection closed to agents is answered like one that doesn't
+        // exist: an agent can't tell them apart.
+        let unknown = || anyhow!("Unknown connection “{}”.", proposal.connection);
+        if proposal.connection.is_empty() {
+            return Err(unknown());
+        }
+        let saved = self.saved(&proposal.connection).map_err(|_| unknown())?;
+        let access = saved.agent_access();
+        if access == Access::None {
+            return Err(unknown());
+        }
+        if proposal.statements.is_empty() {
+            bail!("Propose at least one UPDATE or DELETE.");
+        }
+        let mut session = SavedSession {
+            id: self.sessions.new_id(),
+            agent: proposal.agent.tag().into(),
+            task: proposal.task.trim().into(),
+            connection: saved.name.clone(),
+            created: sessions::now(),
+            message: proposal.message.trim().into(),
+            status: "blocked".into(),
+            reply: None,
+            changes: vec![],
+        };
+        if access != Access::Draft {
+            // Recorded so the user sees the attempt; nothing ran.
+            self.sessions.add(session.clone())?;
+            return Ok(sessions::to_session(&session, session.created));
+        }
+
+        let (_, params) = self.connection(&saved.name)?;
+        for (i, statement) in proposal.statements.iter().enumerate() {
+            let n = i + 1;
+            // Only writes are drafted: a read here would run for nothing.
+            match strata_drafts::analyze(&statement.sql) {
+                Ok(strata_drafts::Analysis::Write(_)) => {}
+                Ok(strata_drafts::Analysis::Read { .. }) => {
+                    bail!("Statement {n} is a read, not a write: only UPDATE and DELETE can be proposed. Nothing was proposed.")
+                }
+                Ok(strata_drafts::Analysis::Refused(why)) => bail!("Statement {n}: {why} Nothing was proposed."),
+                Err(e) => bail!("Statement {n}: {e}. Nothing was proposed."),
+            }
+            let draft = match self.db.run_sql(&params, &statement.sql)? {
+                QueryOutcome::Intercepted { draft, .. } => draft,
+                QueryOutcome::Failed(e) => bail!("Statement {n}: {} Nothing was proposed.", e.message),
+                QueryOutcome::Rows(_) => bail!("Statement {n} is a read, not a write. Nothing was proposed."),
+            };
+            let id = format!("{}-{n}", session.id);
+            let change = SavedChange::from_draft(id, &statement.sql, &statement.summary, &draft)
+                .map_err(|why| anyhow!("Statement {n}: {why}. Nothing was proposed."))?;
+            session.changes.push(change);
+        }
+        if let Some(why) = sessions::overlap(&session.changes) {
+            bail!("{why} Nothing was proposed.");
+        }
+        session.status = "pending".into();
+        self.sessions.add(session.clone())?;
+        Ok(sessions::to_session(&session, session.created))
     }
 
     fn agent_access(&self) -> Vec<AgentAccessEntry> {
-        let access = self.access.lock().unwrap();
         self.store
             .list()
             .unwrap_or_default()
             .into_iter()
             .map(|c| AgentAccessEntry {
-                access: access.get(&c.name).copied().unwrap_or(Access::Read),
+                access: c.agent_access(),
                 environment: c.environment(),
                 connection: c.name,
             })
@@ -360,12 +452,11 @@ impl Backend for PgBackend {
     }
 
     fn set_agent_access(&self, connection: &str, access: Access) -> Result<()> {
-        let (saved, _) = self.connection(connection)?;
+        let saved = self.saved(connection)?;
         if !access.allowed_on(saved.environment()) {
             bail!("{} access is never available on a prod database", access.label());
         }
-        self.access.lock().unwrap().insert(saved.name, access);
-        Ok(())
+        self.store.set_agent_access(&saved.name, access)
     }
 
     fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
@@ -449,6 +540,67 @@ mod tests {
         let on_prod = users.clone().on("live-prod");
         let page = backend.fetch_table(&on_prod, &TableQuery::default()).unwrap();
         assert_eq!(page.read_only_reason(), Some(strata_core::table::ReadOnly::Connection));
+
+        // ---- agent sessions: propose, review, apply; and stale rows
+        let exec = |sql: &str| {
+            let config = format!("host={} port={} dbname={} user={} password={}", p.host, p.port, p.database, p.user, p.password);
+            tokio::runtime::Runtime::new().unwrap().block_on(async {
+                let (client, conn) = tokio_postgres::connect(&config, tokio_postgres::NoTls).await.unwrap();
+                tokio::spawn(conn);
+                client.simple_query(sql).await.unwrap()
+            })
+        };
+        let emails = || {
+            let rows = exec("SELECT string_agg(id || '=' || email, ',' ORDER BY id) FROM strata_app.users");
+            rows.into_iter()
+                .find_map(|m| match m {
+                    tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(String::from),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        };
+        backend.set_agent_access("live", Access::Draft).unwrap();
+        let statement = |sql: &str| strata_core::agent::ProposedStatement { sql: sql.into(), summary: "why".into() };
+        let proposal = |statements| Proposal {
+            agent: strata_core::agent::AgentKind::ClaudeCode,
+            task: "tidy".into(),
+            message: "m".into(),
+            connection: "live".into(),
+            statements,
+        };
+        let session = backend
+            .propose_changes(&proposal(vec![
+                statement("UPDATE strata_app.users SET email = upper(email) WHERE id <= 2"),
+                statement("DELETE FROM strata_app.users WHERE id = 4"),
+            ]))
+            .unwrap();
+        assert_eq!(session.status, SessionStatus::Pending);
+        assert_eq!(session.changes[0].columns, ["id", "email"]);
+        assert_eq!(session.changes[0].rows[0][1], strata_core::agent::Cell::diff("u1@example.com", "U1@EXAMPLE.COM"), "read from the database");
+        assert_eq!(emails(), "1=u1@example.com,2=u2@example.com,3=u3@example.com,4=u4@example.com", "nothing written yet");
+        // Only the ticked change runs.
+        let first = session.changes[0].id.clone();
+        assert_eq!(backend.resolve_session(&session.id, Resolution::Apply(vec![first])).unwrap(), SessionStatus::Applied);
+        assert_eq!(emails(), "1=U1@EXAMPLE.COM,2=U2@EXAMPLE.COM,3=u3@example.com,4=u4@example.com");
+
+        // Someone changes a row before the user approves: stale, nothing written.
+        let session = backend.propose_changes(&proposal(vec![statement("UPDATE strata_app.users SET email = 'x' || email WHERE id IN (3, 4)")])).unwrap();
+        exec("UPDATE strata_app.users SET email = 'theirs' WHERE id = 4");
+        let ids = session.changes.iter().map(|c| c.id.clone()).collect();
+        assert_eq!(backend.resolve_session(&session.id, Resolution::Apply(ids)).unwrap(), SessionStatus::Stale);
+        assert_eq!(emails(), "1=U1@EXAMPLE.COM,2=U2@EXAMPLE.COM,3=u3@example.com,4=theirs");
+
+        // Two statements on the same row, or none at all, are refused.
+        let err = backend
+            .propose_changes(&proposal(vec![statement("DELETE FROM strata_app.users WHERE id = 1"), statement("UPDATE strata_app.users SET email = 'y' WHERE id = 1")]))
+            .unwrap_err();
+        assert!(err.to_string().contains("more than one statement"), "{err}");
+        let err = backend.propose_changes(&proposal(vec![statement("DELETE FROM strata_app.users WHERE id = 99")])).unwrap_err();
+        assert!(err.to_string().contains("matches no row"), "{err}");
+
+        // Refused proposals leave nothing behind; the history is newest first.
+        let sessions = backend.agent_sessions().unwrap();
+        assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["stale", "applied"]);
         std::fs::remove_dir_all(dir).ok();
     }
 
@@ -475,7 +627,7 @@ mod tests {
         let config = backend.connection_config("prod-db").unwrap();
         let dev = "dev".to_string();
         backend.passwords.lock().unwrap().insert(dev.clone(), "cached".into());
-        backend.set_agent_access(&dev, Access::Draft).unwrap();
+        backend.set_agent_access(&dev, Access::Read).unwrap();
 
         let renamed = ConnectionConfig { name: "renamed".into(), ..backend.connection_config(&dev).unwrap() };
         backend.save_connection(&renamed, Some(&dev)).unwrap();
@@ -483,7 +635,7 @@ mod tests {
         assert_eq!(backend.passwords.lock().unwrap().get("renamed").map(String::as_str), Some("cached"));
         let access = backend.agent_access();
         let entry = access.iter().find(|e| e.connection == "renamed").expect("listed under its new name");
-        assert_eq!(entry.access, Access::Draft, "agent access follows the rename");
+        assert_eq!(entry.access, Access::Read, "agent access follows the rename");
         // Renaming onto another connection's name is refused.
         let clash = ConnectionConfig { name: "prod-db".into(), ..renamed.clone() };
         assert!(backend.save_connection(&clash, Some("renamed")).unwrap_err().to_string().contains("already exists"));
@@ -627,11 +779,55 @@ mod tests {
             assert!(backend.set_agent_access(name, Access::Read).is_ok(), "{name}: reads are fine");
         }
         assert!(backend.set_agent_access("staging", Access::Draft).is_ok());
+        // A connection marked read-only is read-only for agents too.
+        assert!(backend.set_agent_access("dev", Access::Draft).is_err());
         let access = backend.agent_access();
         let of = |n: &str| access.iter().find(|a| a.connection == n).unwrap();
         assert_eq!(of("mystery").environment, strata_core::connection::Environment::Prod, "unknown environment is prod");
         assert_eq!(of("prod-db").access, Access::Read);
         assert_eq!(of("staging").access, Access::Draft);
+        assert_eq!(of("dev").access, Access::None, "closed to agents until opened");
+        // Saved: a new backend over the same files sees the same.
+        let again = PgBackend::with_store(Store::with_secrets(&dir, std::sync::Arc::new(super::super::store::tests::MemorySecrets::default()))).unwrap();
+        assert_eq!(again.agent_access().iter().find(|a| a.connection == "staging").unwrap().access, Access::Draft);
+        std::fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn proposals_need_an_open_connection_and_never_run_on_read_access() {
+        let (backend, dir) = offline_backend(CONNECTIONS);
+        let proposal = |connection: &str| Proposal {
+            agent: strata_core::agent::AgentKind::Codex,
+            task: "clean up".into(),
+            message: "two test accounts".into(),
+            connection: connection.into(),
+            statements: vec![strata_core::agent::ProposedStatement { sql: "DELETE FROM users WHERE id = 1".into(), summary: String::new() }],
+        };
+        // Closed, missing or unnamed: the same answer.
+        for name in ["staging", "ghost", ""] {
+            assert_eq!(backend.propose_changes(&proposal(name)).unwrap_err().to_string(), format!("Unknown connection “{name}”."));
+        }
+        // Read access: recorded as blocked, nothing runs (the server is unreachable anyway).
+        backend.set_agent_access("prod-db", Access::Read).unwrap();
+        let session = backend.propose_changes(&proposal("prod-db")).unwrap();
+        assert_eq!((session.status.clone(), session.changes.len()), (SessionStatus::Blocked, 0));
+        let listed = backend.agent_sessions().unwrap();
+        assert_eq!((listed.len(), listed[0].id.as_str(), listed[0].age.as_str()), (1, session.id.as_str(), "just now"));
+        assert!(backend.resolve_session(&session.id, Resolution::Apply(vec!["x".into()])).is_err(), "nothing to apply");
+        assert_eq!(
+            backend.resolve_session(&session.id, Resolution::Reject("ask me first".into())).unwrap(),
+            SessionStatus::Rejected("ask me first".into())
+        );
+        // Draft access: statements are checked before anything runs.
+        backend.set_agent_access("staging", Access::Draft).unwrap();
+        let mut read = proposal("staging");
+        read.statements[0].sql = "SELECT * FROM users".into();
+        assert!(backend.propose_changes(&read).unwrap_err().to_string().contains("is a read"));
+        read.statements[0].sql = "DROP TABLE users".into();
+        assert!(backend.propose_changes(&read).unwrap_err().to_string().contains("Statement 1"));
+        read.statements.clear();
+        assert!(backend.propose_changes(&read).is_err());
+        assert_eq!(backend.agent_sessions().unwrap().len(), 1, "refused proposals leave nothing behind");
         std::fs::remove_dir_all(dir).ok();
     }
 

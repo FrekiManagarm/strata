@@ -8373,6 +8373,7 @@ dependencies = [
  "serde_json",
  "strata-core",
  "strata-db",
+ "strata-drafts",
  "strata-mcp",
  "tokio",
  "tokio-postgres",
