@@ -1,9 +1,11 @@
-//! The navigator: one connection's databases, schemas and tables, side by
-//! side in three columns (Miller columns), on the data screen.
+//! The navigator: one connection's databases and schemas (a tree in the
+//! first column) and the picked schema's tables (the second), on the data
+//! screen.
 //!
 //! The navigator owns the catalog (loaded from the backend) and which
-//! connection, database and schema it shows. Picking a database or a schema
-//! narrows the next column; picking a table opens it. The table column has a
+//! connection, database and schema it shows. Picking a database unfolds its
+//! schemas, picking a schema fills the table column, and picking a table
+//! opens it. The table column has a
 //! filter (`⌘P`, Enter opens the first match) and the schema's views folded
 //! underneath.
 //!
@@ -47,9 +49,8 @@ pub struct Navigator {
 
 impl EventEmitter<NavigatorEvent> for Navigator {}
 
-const DB_W: f32 = 168.;
-const SCHEMA_W: f32 = 156.;
-const TABLE_W: f32 = 212.;
+const SCOPE_W: f32 = 164.;
+const TABLE_W: f32 = 204.;
 
 /// The connection, database and schema the navigator shows, by name.
 pub struct Context3 {
@@ -250,14 +251,8 @@ impl Navigator {
 
     // ------------------------------------------------------------ columns
 
-    fn render_databases(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
-        let rows = scope.connection.databases().into_iter().map(|db| {
-            let on = scope.database.is_some_and(|d| d.id == db.id);
-            let n = catalog::schemas(db).len();
-            let id = db.id.clone();
-            miller_row(SharedString::from(format!("nav-db-{}", db.id)), on, db.label.clone(), format!("{n} sch"))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_database(id.clone(), cx)))
-        });
+    /// Databases, with the picked one unfolded into its schemas.
+    fn render_scope(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
         let body: Vec<AnyElement> = match scope.connection.error() {
             Some(err) => vec![
                 div()
@@ -269,20 +264,43 @@ impl Navigator {
                     .child(text(err.meta.clone(), 11.5, SUBTLE))
                     .into_any_element(),
             ],
-            None => rows.map(|r| r.into_any_element()).collect(),
+            None => {
+                let mut out = vec![];
+                for db in scope.connection.databases() {
+                    let open = scope.database.is_some_and(|d| d.id == db.id);
+                    let schemas = catalog::schemas(db);
+                    let id = db.id.clone();
+                    out.push(
+                        miller_row_with(
+                            SharedString::from(format!("nav-db-{}", db.id)),
+                            false,
+                            Some(div().flex_none().child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 10., DIM))),
+                            db.label.clone(),
+                            format!("{} sch", schemas.len()),
+                        )
+                        .pl(px(4.))
+                        .when(open, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
+                            .on_click(cx.listener(move |this, _, _, cx| this.pick_database(id.clone(), cx)))
+                            .into_any_element(),
+                    );
+                    if open {
+                        for s in schemas {
+                            let on = scope.schema.is_some_and(|x| x.id == s.id);
+                            let n = catalog::schema_tables(s).len();
+                            let id = s.id.clone();
+                            out.push(
+                                miller_row(SharedString::from(format!("nav-s-{}", s.id)), on, s.label.clone(), format!("{n} tbl"))
+                                    .pl(px(22.))
+                                    .on_click(cx.listener(move |this, _, _, cx| this.pick_schema(id.clone(), cx)))
+                                    .into_any_element(),
+                            );
+                        }
+                    }
+                }
+                out
+            }
         };
-        miller_column("Databases", DB_W).child(miller_list("nav-dbs-list").children(body))
-    }
-
-    fn render_schemas(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
-        let schemas = scope.database.map(catalog::schemas).unwrap_or_default();
-        miller_column("Schemas", SCHEMA_W).child(miller_list("nav-schemas-list").children(schemas.into_iter().map(|s| {
-            let on = scope.schema.is_some_and(|x| x.id == s.id);
-            let n = catalog::schema_tables(s).len();
-            let id = s.id.clone();
-            miller_row(SharedString::from(format!("nav-s-{}", s.id)), on, s.label.clone(), format!("{n} tbl"))
-                .on_click(cx.listener(move |this, _, _, cx| this.pick_schema(id.clone(), cx)))
-        })))
+        miller_column("Databases", SCOPE_W).child(miller_list("nav-scope-list").children(body))
     }
 
     fn render_tables(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
@@ -334,12 +352,12 @@ impl Navigator {
                 }
             }
         }
-        let filter = div().px(px(8.)).pb(px(6.)).child(
+        let filter = div().px(px(6.)).pb(px(4.)).child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .h(px(28.))
+                .h(px(26.))
                 .px(px(8.))
                 .rounded(px(8.))
                 .bg(c(WELL))
@@ -383,13 +401,11 @@ impl Render for Navigator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let nav = module().flex_none().h_full().flex();
         let Some(scope) = self.scope() else {
-            return nav.w(px(DB_W + SCHEMA_W + TABLE_W)).child(
+            return nav.w(px(SCOPE_W + TABLE_W)).child(
                 div().p(px(16.)).flex().flex_col().gap(px(10.)).child(lab("Databases")).child(text("No connection yet.", 13., MUTED)),
             );
         };
-        nav.child(self.render_databases(&scope, cx))
-            .child(self.render_schemas(&scope, cx))
-            .child(self.render_tables(&scope, cx))
+        nav.child(self.render_scope(&scope, cx)).child(self.render_tables(&scope, cx))
     }
 }
 
@@ -410,31 +426,37 @@ fn miller_column(label: &'static str, width: f32) -> Div {
         .flex_col()
         .border_r_1()
         .border_color(c(DIVIDER))
-        .child(lab(label).px(px(14.)).pt(px(14.)).pb(px(8.)))
+        .child(lab(label).px(px(12.)).pt(px(12.)).pb(px(6.)))
 }
 
 /// The scrolling list of a column.
 fn miller_list(id: &'static str) -> Scrollable<Stateful<Div>> {
-    div().id(id).flex_1().min_h_0().px(px(8.)).pb(px(10.)).overflow_y_scrollbar()
+    div().id(id).flex_1().min_h_0().px(px(6.)).pb(px(8.)).overflow_y_scrollbar()
 }
 
 /// A row of a column: mono label, meta on the right; black when picked.
 fn miller_row(id: SharedString, on: bool, label: String, meta: String) -> Stateful<Div> {
+    miller_row_with(id, on, None, label, meta)
+}
+
+/// A row with something before its label (a database's fold chevron).
+fn miller_row_with(id: SharedString, on: bool, lead: Option<Div>, label: String, meta: String) -> Stateful<Div> {
     div()
         .id(id)
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(6.))
         .w_full()
-        .h(px(32.))
-        .px(px(10.))
-        .rounded(px(9.))
+        .h(px(26.))
+        .px(px(8.))
+        .rounded(px(7.))
         .cursor_pointer()
         .bg(if on { c(INK) } else { ca(0) })
         .when(!on, |d| d.hover(|s| s.bg(c(HOVER))))
         .font_family(mono())
         .text_size(px(12.))
         .text_color(c(if on { 0xFFFFFF } else { TEXT }))
+        .children(lead)
         .child(div().min_w_0().truncate().child(label))
         .child(div().ml_auto().flex_none().text_size(px(10.5)).text_color(c(if on { FAINT } else { DIM })).child(meta))
 }

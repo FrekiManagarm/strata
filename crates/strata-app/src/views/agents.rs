@@ -175,9 +175,9 @@ impl AgentsView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .px(px(16.))
-            .py(px(14.))
+            .gap(px(8.))
+            .px(px(12.))
+            .py(px(10.))
             .rounded(px(12.))
             .border_1()
             .border_color(c(LINE))
@@ -277,23 +277,23 @@ impl AgentsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
-            .px(px(22.))
-            .py(px(16.))
+            .px(px(18.))
+            .py(px(12.))
             .flex()
             .flex_col()
-            .gap(px(12.))
+            .gap(px(10.))
             .children(self.error.clone().map(|e| notice(RED_WASH, Some(RED_EDGE)).child(text(e, 13., RED_SOFT))))
             .child(
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .px(px(16.))
-                    .py(px(14.))
+                    .gap(px(4.))
+                    .px(px(12.))
+                    .py(px(10.))
                     .rounded(px(12.))
                     .bg(c(WELL))
                     .child(lab("Agent says"))
-                    .child(div().text_size(px(13.5)).line_height(rems(1.55)).text_color(c(TEXT)).child(session.message.clone())),
+                    .child(div().text_size(px(13.)).line_height(rems(1.5)).text_color(c(TEXT)).child(session.message.clone())),
             )
             .when(session.status == SessionStatus::Blocked, |el| {
                 el.child(
@@ -411,9 +411,9 @@ impl AgentsView {
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .min_h(px(70.))
-            .px(px(22.))
-            .py(px(14.))
+            .min_h(px(48.))
+            .px(px(18.))
+            .py(px(8.))
             .border_t_1()
             .border_color(c(DIVIDER))
             .bg(c(SHEET))
@@ -459,9 +459,10 @@ impl AgentsView {
                 .flex()
                 .flex_none()
                 .flex_col()
-                .gap(px(6.))
-                .p(px(12.))
-                .rounded(px(12.))
+                .gap(px(3.))
+                .px(px(10.))
+                .py(px(8.))
+                .rounded(px(10.))
                 .cursor_pointer()
                 .when(on, |d| d.border(px(1.5)).border_color(c(INK)))
                 .when(!on, |d| d.border_1().border_color(c(LINE)).hover(|st| st.bg(c(HAIR))))
@@ -474,7 +475,7 @@ impl AgentsView {
                         .child(lab(s.connection.clone()).text_color(c(MUTED)))
                         .child(lab(state).ml_auto().text_color(c(state_color))),
                 )
-                .child(div().text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(s.task.clone()))
+                .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(s.task.clone()))
                 .child(mono_text(format!("{} · {count} · {}", s.agent.name(), s.age), 11., SUBTLE))
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
         });
@@ -488,20 +489,11 @@ impl AgentsView {
                     .flex()
                     .items_baseline()
                     .justify_between()
-                    .px(px(16.))
-                    .pt(px(16.))
-                    .pb(px(4.))
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(8.))
                     .child(lab("Proposals"))
                     .when(pending > 0, |d| d.child(lab(format!("{pending} to review")).text_color(c(ACCENT_SOFT)))),
-            )
-            .child(
-                div()
-                    .px(px(16.))
-                    .pb(px(12.))
-                    .text_size(px(12.))
-                    .line_height(rems(1.5))
-                    .text_color(c(MUTED))
-                    .child("Agents never write directly. Every change waits here until you apply it."),
             )
             .child(
                 div()
@@ -509,14 +501,18 @@ impl AgentsView {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scrollbar()
-                    .px(px(10.))
-                    .pb(px(10.))
+                    .px(px(8.))
+                    .pb(px(8.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .children(sessions)
                     .when(self.sessions.is_empty(), |d| {
-                        d.child(div().p(px(8.)).child(text("No proposal yet. Agents connect with `strata mcp`.", 12., SUBTLE)))
+                        d.child(div().p(px(6.)).child(text(
+                            "No proposal yet. Agents connect with `strata mcp`, and never write directly: every change waits here until you apply it.",
+                            12.,
+                            SUBTLE,
+                        )))
                     }),
             )
     }
@@ -558,19 +554,20 @@ impl AgentsView {
         });
         module()
             .flex_none()
-            .p(px(16.))
+            .px(px(14.))
+            .py(px(12.))
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(lab("Agent access · MCP").pb(px(2.)))
             .children(rows)
             .child(
                 div()
-                    .pt(px(4.))
-                    .text_size(px(11.5))
-                    .line_height(rems(1.5))
+                    .pt(px(2.))
+                    .text_size(px(11.))
+                    .line_height(rems(1.45))
                     .text_color(c(SUBTLE))
-                    .child("DRAFT: agent writes land here and nothing runs until you apply. A prod connection never goes past READ."),
+                    .child("DRAFT: agent writes wait here until you apply. Prod never goes past READ."),
             )
     }
 
@@ -583,9 +580,9 @@ impl AgentsView {
             .flex_none()
             .items_start()
             .gap(px(16.))
-            .px(px(22.))
-            .pt(px(18.))
-            .pb(px(14.))
+            .px(px(18.))
+            .pt(px(12.))
+            .pb(px(10.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .child(
@@ -594,30 +591,24 @@ impl AgentsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
+                    .gap(px(4.))
+                    .child(div().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(session.task.clone()))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(8.))
-                            .mb(px(6.))
-                            .child(led(env.map(env_color).unwrap_or(FAINT), 8.))
+                            .child(led(env.map(env_color).unwrap_or(FAINT), 7.))
                             .child(lab(match env {
                                 Some(env) => format!("{} · {}", env.label(), session.connection),
                                 None => session.connection.clone(),
-                            })),
-                    )
-                    .child(div().text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(session.task.clone()))
-                    .child(
-                        div()
-                            .mt(px(6.))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
+                            }))
+                            .child(div().w(px(1.)).h(px(12.)).bg(c(LINE)))
                             .child(agent_badge(session, 18.))
                             .child(mono_text(format!("{} · {}", session.agent.name(), session.age), 11.5, SUBTLE)),
                     ),
             )
-            .child(lab(state).text_color(c(state_color)))
+            .child(lab(state).pt(px(4.)).text_color(c(state_color)))
     }
 }
 
@@ -638,9 +629,9 @@ fn footer_btn(id: &'static str, primary: bool) -> Stateful<Div> {
         .flex_none()
         .items_center()
         .gap(px(10.))
-        .h(px(40.))
-        .px(px(16.))
-        .rounded(px(10.))
+        .h(px(32.))
+        .px(px(14.))
+        .rounded(px(8.))
         .font_family(mono())
         .text_size(px(11.))
         .cursor_pointer()
@@ -684,8 +675,8 @@ impl Render for AgentsView {
                 .h_full()
                 .flex()
                 .flex_col()
-                .child(div().px(px(22.)).pt(px(18.)).child(screen_title("MCP", "Agent review")))
-                .child(div().px(px(22.)).py(px(12.)).child(text("No agent session yet. Proposals from agents show up here for review.", 13., SUBTLE)))
+                .child(div().px(px(18.)).pt(px(12.)).child(screen_title("MCP", "Agent review")))
+                .child(div().px(px(18.)).py(px(10.)).child(text("No agent session yet. Proposals from agents show up here for review.", 13., SUBTLE)))
                 .into_any_element(),
         };
 
@@ -695,7 +686,7 @@ impl Render for AgentsView {
             .gap(px(10.))
             .child(
                 div()
-                    .w(px(340.))
+                    .w(px(300.))
                     .flex_none()
                     .h_full()
                     .flex()
