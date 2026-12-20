@@ -545,7 +545,7 @@ impl Backend for MockBackend {
         Ok(self.state().sessions.clone())
     }
 
-    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()> {
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<SessionStatus> {
         let mut state = self.state();
         let session = state
             .sessions
@@ -557,7 +557,7 @@ impl Backend for MockBackend {
             Resolution::Apply(_) => SessionStatus::Applied,
             Resolution::Reject(message) => SessionStatus::Rejected(message),
         };
-        Ok(())
+        Ok(session.status.clone())
     }
 
     fn agent_access(&self) -> Vec<AgentAccessEntry> {

@@ -91,6 +91,43 @@ fn concurrent_changes_are_never_overwritten() {
     assert_eq!(common::value(&p, &format!("SELECT plan || ',' || seats FROM {S}.accounts WHERE id = 1")).as_deref(), Some("pro,3"));
 }
 
+/// Changes to several tables run in one transaction, and a conflict in
+/// any of them is reported as such and writes nothing.
+#[test]
+fn changes_to_several_tables_apply_together_or_not_at_all() {
+    let Some(p) = common::params() else { return eprintln!("STRATA_TEST_DATABASE_URL not set: skipping") };
+    let db = Db::new().unwrap();
+    let schema = "strata_conc_many";
+    let reset = || {
+        common::fresh_schema(
+            &p,
+            schema,
+            "CREATE TABLE a (id int PRIMARY KEY, v text); CREATE TABLE b (id text PRIMARY KEY, v text);
+             INSERT INTO a VALUES (1, 'x'), (2, 'y'); INSERT INTO b VALUES ('k', NULL);",
+        )
+    };
+    let (a, b) = (TableRef::new(schema, "a").on("live"), TableRef::new(schema, "b").on("live"));
+    let batch = || {
+        let mut on_a = ChangeSet::default();
+        on_a.stage_diff("1", [("v".into(), Some("x".into()), Some("x2".into()))]);
+        on_a.toggle_delete("2");
+        let mut on_b = ChangeSet::default();
+        on_b.stage_diff("k", [("v".into(), None, Some("set".into()))]);
+        vec![(a.clone(), on_a), (b.clone(), on_b)]
+    };
+
+    reset();
+    common::exec(&p, &format!("UPDATE {schema}.b SET v = 'theirs'"));
+    let err = db.apply_all(&p, &batch()).unwrap_err();
+    assert!(matches!(err, strata_db::Error::Conflict(_)), "{err}");
+    assert_eq!(common::value(&p, &format!("SELECT string_agg(v, ',' ORDER BY id) FROM {schema}.a")).as_deref(), Some("x,y"), "a untouched");
+
+    reset();
+    assert_eq!(db.apply_all(&p, &batch()).unwrap(), (2, 1));
+    assert_eq!(common::value(&p, &format!("SELECT v FROM {schema}.a")).as_deref(), Some("x2"));
+    assert_eq!(common::value(&p, &format!("SELECT v FROM {schema}.b")).as_deref(), Some("set"));
+}
+
 /// A long statement stops on request, and the session stays usable.
 #[test]
 fn a_running_statement_can_be_cancelled() {

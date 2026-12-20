@@ -12,6 +12,10 @@ pub enum Error {
     /// Strata itself declined (unsupported statement, row count mismatch…).
     #[error("{0}")]
     Refused(String),
+    /// Apply found a row changed or deleted since it was read: nothing
+    /// was written.
+    #[error("{0}")]
+    Conflict(String),
     #[error("the database thread stopped")]
     Stopped,
 }

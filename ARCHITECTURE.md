@@ -130,7 +130,7 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   setting. A new connection can't take an existing name; editing (the gear
   on the active channel) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
-  Renaming moves its keychain entry and agent access with it, and its open
+  Renaming moves its keychain entry, agent access and agent sessions with it, and its open
   tabs follow, drafts included. Deleting (from the same dialog, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
@@ -145,8 +145,20 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   (the only way to use a key with a passphrase).
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
-  connection of the last table opened (first saved one by default). Agent
-  sessions and the vector explorer are still served by the mock.
+  connection of the last table opened (first saved one by default). The
+  vector explorer is still served by the mock.
+- Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
+  saved in `connections.toml`; missing means `none`, and a read-only
+  connection (prod included) never gets more than `read`.
+  `Backend::propose_changes` takes an agent's `UPDATE`s and `DELETE`s and
+  drafts them like the console does (`strata_drafts::analyze`, then the
+  preview `SELECT`), so the values shown as "before" come from the database.
+  With `read` access the attempt is recorded as `Blocked` and nothing runs.
+  `backend/sessions.rs` keeps sessions in `agent_sessions.json` (0600, next
+  to the connections; pending ones always, plus the last 200 resolved).
+  Apply writes exactly the reviewed rows, by primary key, for every table
+  in one transaction (`Db::apply_all`); a row changed since the agent read
+  it makes the session `Stale` and nothing is written.
 
 ## Tests
 
