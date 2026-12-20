@@ -23,6 +23,8 @@ pub enum PaletteAction {
     /// Load this SQL in the console and run it.
     RunQuery(String),
     RefreshSchema,
+    Switchboard,
+    RecentContexts,
 }
 
 pub enum PaletteEvent {
@@ -208,6 +210,8 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
             "",
             PaletteAction::Navigate(Route::Agents),
         ),
+        action("Switchboard", "Every connection".into(), "›", "⌘O", PaletteAction::Switchboard),
+        action("Recent contexts", "Where you were".into(), "›", "⌃Tab", PaletteAction::RecentContexts),
         action("Refresh schema", "Explorer".into(), "↻", "", PaletteAction::RefreshSchema),
     ]);
     items
@@ -231,7 +235,7 @@ impl Render for CommandPalette {
                     .px(px(10.))
                     .pt(px(10.))
                     .pb(px(4.))
-                    .child(text(group.label(), 11.5, SUBTLE))
+                    .child(lab(group.label()))
                     .into_any_element(),
             );
             for item in in_group {
@@ -248,7 +252,7 @@ impl Render for CommandPalette {
                         .px(px(10.))
                         .rounded(px(6.))
                         .cursor_pointer()
-                        .bg(if on { c(0x1A1C25) } else { ca(0) })
+                        .bg(if on { c(ITEM_SEL) } else { ca(0) })
                         .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
                         .child(
                             div()
@@ -290,7 +294,7 @@ impl Render for CommandPalette {
                     .max_w(px(620.))
                     .rounded(px(12.))
                     .border_1()
-                    .border_color(c(0x22242B))
+                    .border_color(c(LINE))
                     .bg(c(MODAL))
                     .shadow_2xl()
                     .overflow_hidden()

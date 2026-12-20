@@ -236,7 +236,7 @@ impl WelcomeView {
                     .pl(px(6.))
                     .pr(px(6.))
                     .border_1()
-                    .border_color(if self.error.is_some() { ca(0xEB575799) } else { c(0x23252B) })
+                    .border_color(if self.error.is_some() { ca(0xE5352B99) } else { c(LINE) })
                     .rounded(px(10.))
                     .bg(c(PANEL))
                     .child(
@@ -256,7 +256,7 @@ impl WelcomeView {
                             .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
                     ),
             )
-            .children(self.error.clone().map(|e| text(e, 12., 0xEB8A8A)))
+            .children(self.error.clone().map(|e| text(e, 12., RED_SOFT)))
             .when(self.error.is_none(), |d| match &parsed {
                 Some(p) => d.child(parsed_chips(p)),
                 None => d.child(help),
@@ -335,9 +335,9 @@ impl WelcomeView {
                 .gap(px(16.))
                 .p(px(22.))
                 .border_1()
-                .border_color(ca(0x62C07359))
+                .border_color(ca(GREEN_EDGE))
                 .rounded(px(12.))
-                .bg(ca(0x62C0730D))
+                .bg(ca(GREEN_WASH))
                 .child(
                     div()
                         .flex()
@@ -350,7 +350,7 @@ impl WelcomeView {
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
-                                .bg(ca(0x62C07329))
+                                .bg(ca(GREEN_WASH))
                                 .child(icon(IconName::Check, 14., GREEN)),
                         )
                         .child(
@@ -586,7 +586,7 @@ fn card(ic: IconName, title: &'static str, body: &'static str) -> Div {
                         .items_center()
                         .justify_center()
                         .rounded(px(8.))
-                        .bg(c(0x121318))
+                        .bg(c(HOVER))
                         .child(icon(ic, 16., ACCENT2)),
                 )
                 .child(div().font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(title)),

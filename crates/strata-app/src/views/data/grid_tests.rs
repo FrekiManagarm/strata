@@ -84,6 +84,9 @@ impl Backend for BigTable {
         rows.truncate(query.limit);
         Ok(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more, read_only: false })
     }
+    fn row_graph(&self, table: &TableRef, _: &str) -> Result<strata_core::graph::RowGraph> {
+        bail!("no relations graph for {table}")
+    }
     fn references(&self, table: &TableRef, _: &str) -> Result<Vec<Reference>> {
         if awkward(table).is_some_and(|d| d.single_key().is_none()) {
             bail!("asked for references of a table without a single-column key");

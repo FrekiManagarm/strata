@@ -35,8 +35,45 @@ pub fn logo(size: f32) -> Div {
         .gap(px(2. * u))
         .pl(px(3. * u))
         .child(bar(18., STRONG))
-        .child(bar(13., ACCENT2))
-        .child(bar(8., 0x3A3D4A))
+        .child(bar(13., ACCENT))
+        .child(bar(8., FAINT))
+}
+
+/// A mono uppercase label (`DATABASES`, `ROWS`, `WHERE`…), the design's
+/// section and field caption.
+pub fn lab(text: impl AsRef<str>) -> Div {
+    div()
+        .flex_none()
+        .font_family(mono())
+        .text_size(px(10.5))
+        .text_color(c(SUBTLE))
+        .child(SharedString::from(text.as_ref().to_uppercase()))
+}
+
+/// A screen's title block: a mono caption above a 22px title.
+pub fn screen_title(caption: impl AsRef<str>, title: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .min_w_0()
+        .child(lab(caption))
+        .child(div().font_family(mono()).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(title.into()))
+}
+
+/// A white module: 16px radius and a thin ring, the design's main surface.
+pub fn module() -> Div {
+    div()
+        .bg(c(PANEL))
+        .rounded(px(16.))
+        .border_1()
+        .border_color(c(BORDER))
+        .overflow_hidden()
+}
+
+/// An environment LED.
+pub fn led(color: u32, size: f32) -> Div {
+    div().flex_none().size(px(size)).rounded_full().bg(c(color))
 }
 
 /// A mono text span.
@@ -67,19 +104,47 @@ pub fn text(text: impl Into<SharedString>, size: f32, color: u32) -> Div {
     div().text_size(px(size)).text_color(c(color)).child(text.into())
 }
 
-/// Outlined secondary action (gpui-kit button).
-pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).outline().label(label).h(px(30.)).px(px(10.))
+/// A button label in the design's voice: mono, uppercase.
+fn caps(label: impl Into<SharedString>) -> SharedString {
+    label.into().to_uppercase().into()
 }
 
-/// Filled main action (gpui-kit button).
+/// Outlined secondary action (gpui-kit button): white, thin ring.
+pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
+    Button::new(id)
+        .outline()
+        .label(caps(label))
+        .h(px(32.))
+        .px(px(14.))
+        .rounded(px(10.))
+        .font_family(mono())
+        .text_size(px(11.))
+}
+
+/// Filled main action (gpui-kit button), in the accent.
 pub fn btn_primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).primary().label(label).h(px(30.)).px(px(12.))
+    Button::new(id)
+        .primary()
+        .label(caps(label))
+        .h(px(32.))
+        .px(px(16.))
+        .rounded(px(10.))
+        .font_family(mono())
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 /// Filled destructive action (gpui-kit button).
 pub fn btn_danger(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
-    Button::new(id).danger().label(label).h(px(30.)).px(px(12.))
+    Button::new(id)
+        .danger()
+        .label(caps(label))
+        .h(px(32.))
+        .px(px(16.))
+        .rounded(px(10.))
+        .font_family(mono())
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
 }
 
 /// Borderless small action, for status bars.
@@ -91,14 +156,15 @@ pub fn btn_ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Bu
 pub fn icon_btn(id: impl Into<ElementId>, name: IconName) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(28.))
+        .size(px(30.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(9.))
+        .bg(c(WELL))
         .text_color(c(MUTED))
         .cursor_pointer()
-        .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+        .hover(|s| s.bg(c(KEY_BG)).text_color(c(STRONG)))
         .child(Icon::new(name).size(px(14.)))
 }
 
@@ -120,31 +186,34 @@ pub fn row_icon_btn(id: impl Into<ElementId>, name: IconName, danger: bool) -> S
         .child(Icon::new(name).size(px(13.)))
 }
 
-/// One option of a segmented control.
+/// One option of a segmented control: mono uppercase, black when on.
 pub fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
-        .h(px(22.))
-        .px(px(10.))
+        .h(px(26.))
+        .px(px(12.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(4.))
+        .gap(px(6.))
+        .rounded(px(13.))
         .cursor_pointer()
+        .font_family(mono())
+        .text_size(px(10.5))
         .bg(if on { c(SEG_ON) } else { ca(0) })
-        .text_color(c(if on { STRONG } else { MUTED }))
+        .text_color(c(if on { 0xFFFFFF } else { MUTED }))
         .when(!on, |d| d.hover(|s| s.text_color(c(STRONG))))
-        .child(label.into())
+        .child(caps(label))
 }
 
 pub fn seg_group() -> Div {
     div()
         .flex()
-        .p(px(2.))
-        .border_1()
-        .border_color(c(LINE))
-        .rounded(px(6.))
-        .bg(c(BG))
+        .flex_none()
+        .items_center()
+        .p(px(3.))
+        .rounded(px(16.))
+        .bg(c(WELL))
 }
 
 /// The 52px header strip at the top of every main pane.
@@ -155,36 +224,35 @@ pub fn pane_header() -> Div {
         .flex_wrap()
         .items_center()
         .gap(px(10.))
-        .min_h(px(52.))
-        .px(px(20.))
-        .py(px(8.))
+        .min_h(px(56.))
+        .px(px(18.))
+        .py(px(10.))
         .border_b_1()
         .border_color(c(DIVIDER))
 }
 
-/// A bordered code block.
+/// A dark SQL panel.
 pub fn code_block() -> Div {
     div()
-        .px(px(12.))
-        .py(px(10.))
-        .rounded(px(6.))
-        .bg(c(BG))
-        .border_1()
-        .border_color(c(DIVIDER))
+        .px(px(16.))
+        .py(px(12.))
+        .rounded(px(12.))
+        .bg(c(CODE_BG))
         .font_family(mono())
-        .text_size(px(11.5))
+        .text_size(px(12.))
         .line_height(px(19.5))
-        .text_color(c(CELL))
+        .text_color(c(CODE_TEXT))
 }
 
-/// Dimmed full-window backdrop for dialogs.
+/// Warm-grey full-window veil for dialogs. `alpha` (0–255) is capped at the
+/// design's 30%: the screen behind stays readable.
 pub fn backdrop(id: impl Into<ElementId>, alpha: u32) -> Stateful<Div> {
     div()
         .id(id)
         .absolute()
         .inset_0()
         .occlude()
-        .bg(ca(0x04050600 | alpha))
+        .bg(ca(0x28282400 | alpha.min(0x4D)))
 }
 
 /// A dialog card.
@@ -194,10 +262,11 @@ pub fn dialog(max_w: f32) -> Div {
         .max_w(px(max_w))
         .flex()
         .flex_col()
-        .rounded(px(12.))
+        .rounded(px(20.))
         .border_1()
-        .border_color(c(LINE))
+        .border_color(c(KEY_EDGE))
         .bg(c(MODAL))
+        .overflow_hidden()
         .shadow_2xl()
 }
 
@@ -223,16 +292,23 @@ pub fn tip(label: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> 
     move |window, cx| gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
 }
 
-/// A shortcut hint: `⌘K` in a thin outlined box.
+/// A shortcut hint drawn as a key cap: `⌘K`.
 pub fn kbd(keys: impl Into<SharedString>) -> Div {
     div()
+        .flex()
         .flex_none()
-        .px(px(4.))
-        .border_1()
-        .border_color(c(0x23252B))
-        .rounded(px(4.))
+        .items_center()
+        .justify_center()
+        .min_w(px(22.))
+        .h(px(20.))
+        .px(px(5.))
+        .rounded(px(5.))
+        .bg(c(KEY_BG))
+        .border_b(px(1.5))
+        .border_color(c(KEY_EDGE))
+        .font_family(mono())
         .text_size(px(10.5))
-        .text_color(c(SUBTLE))
+        .text_color(c(MUTED))
         .child(keys.into())
 }
 
