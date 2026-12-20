@@ -14,7 +14,7 @@ use strata_core::catalog::{self, ConnectionEntry};
 /// Header and footer bands.
 const BAND: u32 = 0xDCDCD7;
 /// Room left of the wordmark for the window's traffic lights.
-const TRAFFIC_LIGHTS: f32 = 84.;
+const TRAFFIC_LIGHTS: f32 = 80.;
 
 impl Workspace {
     /// The connection the navigator (and so the screens) is on, unless the
@@ -41,10 +41,10 @@ impl Workspace {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .h(px(52.))
+            .h(px(38.))
             .pl(px(TRAFFIC_LIGHTS))
-            .pr(px(6.))
-            .rounded(px(16.))
+            .pr(px(5.))
+            .rounded(px(12.))
             .bg(c(BAND))
             .child(
                 div()
@@ -79,11 +79,11 @@ impl Workspace {
                         div()
                             .id("new-connection")
                             .flex_none()
-                            .size(px(36.))
+                            .size(px(28.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(10.))
+                            .rounded(px(8.))
                             .text_color(c(if self.show_welcome { ACCENT } else { MUTED }))
                             .cursor_pointer()
                             .hover(|s| s.bg(ca(0xFFFFFF99)).text_color(c(STRONG)))
@@ -99,10 +99,10 @@ impl Workspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(8.))
-                    .h(px(36.))
-                    .px(px(12.))
-                    .rounded(px(10.))
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .hover(|s| s.bg(ca(0xFFFFFF99)))
                     .when(self.show_welcome, |d| d.opacity(0.4))
@@ -122,15 +122,15 @@ impl Workspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(10.))
-                    .h(px(40.))
-                    .pl(px(14.))
-                    .pr(px(8.))
-                    .rounded(px(12.))
+                    .gap(px(8.))
+                    .h(px(28.))
+                    .pl(px(12.))
+                    .pr(px(5.))
+                    .rounded(px(8.))
                     .bg(c(INK))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(0x2A2A27)))
-                    .child(div().font_family(mono()).text_size(px(11.)).text_color(c(0xFFFFFF)).child("SWITCHBOARD"))
+                    .child(div().font_family(mono()).text_size(px(10.5)).text_color(c(0xFFFFFF)).child("SWITCHBOARD"))
                     .child(kbd("⌘O").bg(c(0x2A2A27)).border_b_0().text_color(c(KEY_EDGE)))
                     .tooltip(tip("Every connection, by environment"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_switchboard(window, cx))),
@@ -161,11 +161,11 @@ impl Workspace {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(10.))
-            .h(px(44.))
-            .pl(px(12.))
-            .pr(px(if on { 6. } else { 10. }))
-            .rounded(px(12.))
+            .gap(px(8.))
+            .h(px(30.))
+            .pl(px(10.))
+            .pr(px(if on { 4. } else { 8. }))
+            .rounded(px(9.))
             .cursor_pointer()
             .when(on, |d| d.bg(c(PANEL)).border_1().border_color(c(BORDER)))
             .when(!on, |d| d.hover(|s| s.bg(ca(0xFFFFFF99))))
@@ -173,8 +173,8 @@ impl Workspace {
                 d.child(
                     div()
                         .absolute()
-                        .left(px(12.))
-                        .right(px(12.))
+                        .left(px(10.))
+                        .right(px(10.))
                         .bottom_0()
                         .h(px(2.))
                         .rounded(px(2.))
@@ -182,16 +182,8 @@ impl Workspace {
                         .when(!on, |b| b.opacity(0.5)),
                 )
             })
-            .child(led(env, 8.))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .min_w_0()
-                    .max_w(px(180.))
-                    .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name.clone()))
-                    .child(div().truncate().font_family(mono()).text_size(px(10.5)).text_color(c(SUBTLE)).child(sub)),
-            )
+            .child(led(env, 7.))
+            .child(div().min_w_0().max_w(px(180.)).truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name.clone()))
             .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
             .when(i < 9, |d| d.child(kbd(format!("⌃{}", i + 1))))
             .when(on, |d| {
@@ -204,7 +196,7 @@ impl Workspace {
                         })),
                 )
             })
-            .tooltip(tip(format!("{} · {}", conn.name(), conn.environment.tag())))
+            .tooltip(tip(format!("{} · {} · {sub}", conn.name(), conn.environment.tag())))
             .on_click(cx.listener(move |this, _, window, cx| this.pick_channel(&picked, window, cx)))
             .into_any_element()
     }
@@ -220,10 +212,7 @@ impl Workspace {
         seg_group().children(screens.into_iter().map(|(route, label)| {
             let on = !self.show_welcome && on_screen(route);
             seg(SharedString::from(format!("screen-{label}")), label, on)
-                .h(px(32.))
-                .px(px(12.))
-                .rounded(px(16.))
-                .text_size(px(11.))
+                .px(px(11.))
                 .when(route == Route::Agents && self.pending_agents > 0, |d| {
                     d.child(
                         div()

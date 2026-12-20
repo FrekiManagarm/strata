@@ -72,7 +72,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Strata".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(24.), px(30.))),
+                    traffic_light_position: Some(point(px(22.), px(20.))),
                 }),
                 window_min_size: Some(size(px(1100.), px(640.))),
                 ..Default::default()
