@@ -58,6 +58,15 @@ pub struct Context3 {
     pub schema: Option<String>,
 }
 
+/// Where the navigator is, by node id: what the switchboard and the recent
+/// contexts (`⌃Tab`) go back to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Place {
+    pub connection: String,
+    pub database: Option<String>,
+    pub schema: Option<String>,
+}
+
 impl Navigator {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let search = cx.new(|cx| InputState::new(window, cx).placeholder("Filter tables…"));
@@ -113,6 +122,16 @@ impl Navigator {
             connection: scope.connection.name().to_string(),
             database: scope.database.map(|d| d.label.clone()),
             schema: scope.schema.map(|s| s.label.clone()),
+        })
+    }
+
+    /// Where the navigator is, by node id.
+    pub fn place(&self) -> Option<Place> {
+        let scope = self.scope()?;
+        Some(Place {
+            connection: scope.connection.name().to_string(),
+            database: scope.database.map(|d| d.id.clone()),
+            schema: scope.schema.map(|s| s.id.clone()),
         })
     }
 

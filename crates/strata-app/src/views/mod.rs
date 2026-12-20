@@ -17,6 +17,8 @@ pub mod connection;
 pub mod console;
 pub mod data;
 pub mod palette;
+pub mod recent;
+pub mod switchboard;
 pub mod vectors;
 pub mod welcome;
 

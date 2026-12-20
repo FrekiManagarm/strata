@@ -123,6 +123,8 @@ so an agent can't go around you. If Strata isn't open, the relay just says so.
 | <kbd>⌘S</kbd> | Apply pending changes |
 | <kbd>⌘\\</kbd> | Split the data viewer |
 | <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
+| <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
+| <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
 | <kbd>⌘B</kbd> | Show or hide the navigator |
 | <kbd>Esc</kbd> | Close the overlay, cancel the edit |
 
