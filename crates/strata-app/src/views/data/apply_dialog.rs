@@ -82,9 +82,9 @@ impl ApplyDialog {
                         .font_family(mono())
                         .text_size(px(11.5))
                         .child(div().w(px(92.)).flex_none().text_color(c(SUBTLE)).child(name.clone()))
-                        .child(div().min_w_0().truncate().text_color(c(GONE)).line_through().child(from))
+                        .child(div().min_w_0().truncate().text_color(c(DIFF_OLD)).line_through().child(from))
                         .child(div().flex_none().text_color(c(GONE)).child("→"))
-                        .child(div().min_w_0().truncate().text_color(c(ACCENT_SOFT)).child(to))
+                        .child(div().min_w_0().truncate().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(to))
                 }))
                 .into_any_element(),
             RowChange::Delete { key } => {
