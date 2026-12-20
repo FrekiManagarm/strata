@@ -180,11 +180,12 @@ pub fn connection_color(color: ConnectionColor) -> u32 {
 }
 
 /// Background of an agent's initials badge.
-pub fn agent_tint(agent: AgentKind) -> u32 {
+pub fn agent_tint(agent: &AgentKind) -> u32 {
     match agent {
         AgentKind::ClaudeCode => 0x5A3B2E,
         AgentKind::Codex => 0x2F4A45,
         AgentKind::Cursor => 0x3A3F6B,
+        AgentKind::Other(_) => 0x4A4A4A,
     }
 }
 

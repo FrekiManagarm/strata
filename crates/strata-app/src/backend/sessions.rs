@@ -32,14 +32,14 @@ const DELETE_CONTEXT_COLUMNS: usize = 4;
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct SavedSession {
     pub id: String,
-    /// `claude-code`, `codex` or `cursor`.
+    /// `claude-code`, `codex`, `cursor`, or the name another MCP client gave.
     pub agent: String,
     pub task: String,
     pub connection: String,
     /// Seconds since the Unix epoch.
     pub created: u64,
     pub message: String,
-    /// `pending`, `blocked`, `applied`, `rejected` or `stale`.
+    /// `pending`, `blocked`, `applied`, `rejected`, `stale` or `withdrawn`.
     pub status: String,
     /// The user's message when rejected.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -202,6 +202,7 @@ fn status_of(saved: &SavedSession) -> SessionStatus {
         "blocked" => SessionStatus::Blocked,
         "applied" => SessionStatus::Applied,
         "stale" => SessionStatus::Stale,
+        "withdrawn" => SessionStatus::Withdrawn,
         _ => SessionStatus::Rejected(saved.reply.clone().unwrap_or_default()),
     }
 }
@@ -213,6 +214,7 @@ fn set_status(saved: &mut SavedSession, status: &SessionStatus) {
         SessionStatus::Applied => "applied",
         SessionStatus::Rejected(_) => "rejected",
         SessionStatus::Stale => "stale",
+        SessionStatus::Withdrawn => "withdrawn",
     }
     .into();
     saved.reply = match status {
@@ -240,7 +242,7 @@ pub fn now() -> u64 {
 pub fn to_session(saved: &SavedSession, now: u64) -> AgentSession {
     AgentSession {
         id: saved.id.clone(),
-        agent: AgentKind::from_tag(&saved.agent).unwrap_or(AgentKind::ClaudeCode),
+        agent: AgentKind::from_tag(&saved.agent),
         task: saved.task.clone(),
         connection: saved.connection.clone(),
         age: age(saved.created, now),

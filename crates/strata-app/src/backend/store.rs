@@ -279,13 +279,7 @@ impl Store {
     /// The store in the user's config directory, or in `STRATA_CONFIG_DIR`
     /// when set (development and tests, to keep the real file untouched).
     pub fn open() -> Result<Self> {
-        let dir = match std::env::var_os("STRATA_CONFIG_DIR") {
-            Some(dir) => PathBuf::from(dir),
-            None => directories::ProjectDirs::from("dev", "strata", "Strata")
-                .ok_or_else(|| anyhow!("no home directory to keep connections in"))?
-                .config_dir()
-                .to_path_buf(),
-        };
+        let dir = strata_mcp::config_dir().ok_or_else(|| anyhow!("no home directory to keep connections in"))?;
         Ok(Self::in_dir(dir))
     }
 

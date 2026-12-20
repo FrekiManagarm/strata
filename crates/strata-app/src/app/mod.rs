@@ -74,6 +74,7 @@ impl Workspace {
         let data = cx.new(|cx| DataView::new(window, cx));
         let console = cx.new(|cx| ConsoleView::new(window, cx));
         let agents = cx.new(|cx| AgentsView::new(window, cx));
+        crate::mcp::watch_sessions(&agents, cx);
         let vectors = cx.new(|cx| VectorsView::new(window, cx));
         let update = cx.new(UpdateNotice::new);
         let welcome = cx.new(|cx| WelcomeView::new(window, cx));
