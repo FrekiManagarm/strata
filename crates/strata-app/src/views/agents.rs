@@ -714,7 +714,7 @@ fn status_style(status: &SessionStatus) -> (&'static str, u32) {
         SessionStatus::Pending => ACCENT_SOFT,
         SessionStatus::Blocked => RED,
         SessionStatus::Applied => GREEN,
-        SessionStatus::Rejected(_) | SessionStatus::Stale => SUBTLE,
+        SessionStatus::Rejected(_) | SessionStatus::Stale | SessionStatus::Withdrawn => SUBTLE,
     };
     (status.label(), color)
 }
@@ -728,7 +728,7 @@ fn agent_badge(session: &AgentSession, size: f32) -> impl IntoElement {
         .items_center()
         .justify_center()
         .rounded(px(size / 4.))
-        .bg(c(agent_tint(session.agent)))
+        .bg(c(agent_tint(&session.agent)))
         .text_color(c(STRONG))
         .text_size(px(if size > 24. { 11. } else { 10. }))
         .font_weight(FontWeight::SEMIBOLD)

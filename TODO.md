@@ -6,7 +6,7 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 - [ ] `strata mcp` : relais stdio ↔ socket locale (socket Unix sur macOS/Linux, pipe nommé sur Windows).
       Répondre « Open Strata » quand l'app ne tourne pas (`crates/strata-mcp`).
-- [ ] Côté app : serveur sur la socket locale et outils MCP exposés aux agents.
+- [x] Côté app : serveur sur la socket locale et outils MCP exposés aux agents.
 - [x] Vraies sessions d'agents : les écritures arrivent comme drafts dans la file de review, puis sont appliquées
       ou rejetées sur la vraie base (`propose_changes`, sessions gardées dans `agent_sessions.json`).
 - [x] Sauvegarder les accès des agents par connexion (`agent_access` dans `connections.toml`).
