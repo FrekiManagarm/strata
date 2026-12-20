@@ -16,6 +16,7 @@
 mod fixtures;
 mod mock;
 mod pg;
+mod sessions;
 mod store;
 
 use std::sync::Arc;
@@ -23,11 +24,11 @@ use std::sync::Arc;
 use anyhow::Result;
 use gpui_kit::{App, AppContext, Context, Global, Task, Window};
 
-use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
-use strata_core::console::QueryOutcome;
+use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Sort, TableQuery};
 use strata_core::table::{Reference, RowKey, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
@@ -106,6 +107,9 @@ pub trait Backend: Send + Sync + 'static {
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData>;
     /// Rows in other tables pointing at the row `key` of `table`.
     fn references(&self, table: &TableRef, key: &str) -> Result<Vec<Reference>>;
+    /// The row `key` of `table` with the rows it points at and the rows
+    /// pointing at it (the relations graph).
+    fn row_graph(&self, table: &TableRef, key: &str) -> Result<strata_core::graph::RowGraph>;
     /// Side effects of applying `changes`, for the confirmation dialog.
     fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview>;
     /// Run `changes` in one transaction.
@@ -139,13 +143,69 @@ pub trait Backend: Send + Sync + 'static {
     fn delete_connection(&self, name: &str) -> Result<()>;
 
     // ---- agents (MCP)
+    /// Sessions newest first.
     fn agent_sessions(&self) -> Result<Vec<AgentSession>>;
-    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()>;
+    /// Apply or reject a session. Returns its new status: `Stale` when rows
+    /// changed since the agent proposed (nothing was written).
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<SessionStatus>;
+    /// Turn an agent's statements into a session waiting for review. Where
+    /// the agent may only read, the session is `Blocked` and nothing runs.
+    /// Fails, with nothing recorded, when a statement isn't a write Strata
+    /// can draft, or the connection isn't open to agents.
+    fn propose_changes(&self, proposal: &Proposal) -> Result<AgentSession> {
+        let _ = proposal;
+        anyhow::bail!("This backend doesn't take proposals from agents.")
+    }
+    /// The agent `agent` takes back its session `session_id`, which the
+    /// user hasn't decided on yet. Another agent's session is unknown to it.
+    fn withdraw_session(&self, session_id: &str, agent: &AgentKind) -> Result<SessionStatus> {
+        let _ = (session_id, agent);
+        anyhow::bail!("This backend doesn't take sessions back.")
+    }
+    /// Run one read for an agent on `connection`: like [`Self::run_sql`],
+    /// but kept out of the console history, and refused where agents have
+    /// no access (as an unknown connection) or for anything but a read.
+    fn agent_read(&self, connection: &str, sql: &str) -> Result<ResultSet> {
+        agent_connection(&self.agent_access(), connection)?;
+        only_reads(sql)?;
+        rows_of(self.run_sql(connection, sql)?)
+    }
     fn agent_access(&self) -> Vec<AgentAccessEntry>;
     fn set_agent_access(&self, connection: &str, access: Access) -> Result<()>;
 
     // ---- vectors
     fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch>;
+}
+
+/// The connection named `name` as agents see it. One closed to agents is
+/// answered like one that doesn't exist: an agent can't tell them apart.
+pub fn agent_connection(entries: &[AgentAccessEntry], name: &str) -> Result<AgentAccessEntry> {
+    entries
+        .iter()
+        .find(|e| !name.is_empty() && e.connection == name && e.access != Access::None)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("Unknown connection “{name}”."))
+}
+
+/// Agents read through `agent_read`; writes go through `propose_changes`.
+fn only_reads(sql: &str) -> Result<()> {
+    match strata_drafts::analyze(sql) {
+        Ok(strata_drafts::Analysis::Write(_)) => {
+            anyhow::bail!("This is a write: propose it with propose_changes, the user reviews it first. Nothing was run.")
+        }
+        Ok(strata_drafts::Analysis::Refused(why)) => anyhow::bail!("{why}"),
+        // Unparsable SQL: the server says where it breaks.
+        Ok(strata_drafts::Analysis::Read { .. }) | Err(_) => Ok(()),
+    }
+}
+
+/// The rows of a read, or why there are none.
+fn rows_of(outcome: QueryOutcome) -> Result<ResultSet> {
+    match outcome {
+        QueryOutcome::Rows(rows) => Ok(rows),
+        QueryOutcome::Failed(e) => anyhow::bail!("{}", e.message),
+        QueryOutcome::Intercepted { .. } => anyhow::bail!("This is a write: propose it with propose_changes. Nothing was run."),
+    }
 }
 
 /// The app-wide backend, installed once at startup.

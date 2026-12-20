@@ -302,6 +302,18 @@ impl Db {
         })
     }
 
+    /// The row `key` of `table` with its parents and children through
+    /// foreign keys (the relations graph).
+    pub fn row_graph(&self, params: &ConnectParams, table: &TableRef, key: &str) -> Result<strata_core::graph::RowGraph> {
+        let session = self.session(params);
+        let (table, key) = (table.clone(), key.to_string());
+        self.run(async move {
+            let session = session.await?;
+            let client = session.lock().await;
+            introspect::row_graph(&client, &table, &key).await
+        })
+    }
+
     /// Side effects of deleting the rows in `changes` (cascades, rows that
     /// would block the delete…), per row.
     pub fn preview_apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<Vec<(RowKey, String)>> {
@@ -323,6 +335,19 @@ impl Db {
             let session = session.await?;
             let mut client = session.lock().await;
             write::apply(&mut client, &table, &changes).await
+        })
+    }
+
+    /// Run changes to several tables in one `READ WRITE` transaction: all
+    /// of them, or nothing. A row changed since it was read fails with
+    /// [`Error::Conflict`]. Returns `(updated, deleted)`.
+    pub fn apply_all(&self, params: &ConnectParams, changes: &[(TableRef, ChangeSet)]) -> Result<(usize, usize)> {
+        let session = self.session(params);
+        let changes = changes.to_vec();
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            write::apply_all(&mut client, &changes).await
         })
     }
 

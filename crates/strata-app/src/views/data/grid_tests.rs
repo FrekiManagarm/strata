@@ -9,7 +9,7 @@ use gpui_kit::{AppContext, Entity, ScrollDelta, TestAppContext, WindowBounds, Wi
 
 use super::DataView;
 use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
-use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
@@ -84,6 +84,9 @@ impl Backend for BigTable {
         rows.truncate(query.limit);
         Ok(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more, read_only: false })
     }
+    fn row_graph(&self, table: &TableRef, _: &str) -> Result<strata_core::graph::RowGraph> {
+        bail!("no relations graph for {table}")
+    }
     fn references(&self, table: &TableRef, _: &str) -> Result<Vec<Reference>> {
         if awkward(table).is_some_and(|d| d.single_key().is_none()) {
             bail!("asked for references of a table without a single-column key");
@@ -123,8 +126,8 @@ impl Backend for BigTable {
     fn agent_sessions(&self) -> Result<Vec<AgentSession>> {
         Ok(vec![])
     }
-    fn resolve_session(&self, _: &str, _: Resolution) -> Result<()> {
-        Ok(())
+    fn resolve_session(&self, _: &str, _: Resolution) -> Result<SessionStatus> {
+        bail!("not in this test")
     }
     fn agent_access(&self) -> Vec<AgentAccessEntry> {
         vec![]

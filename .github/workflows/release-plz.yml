@@ -14,7 +14,10 @@ name: Release
 #   below build `strata` per target and attach
 #   `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, which the app's
 #   self-update (crates/strata-app/src/app/update.rs) downloads, plus
-#   `Strata-vX.Y.Z-<arm64|x86_64>.dmg` (scripts/bundle-macos.sh).
+#   `Strata-vX.Y.Z-<arm64|x86_64>.dmg` (scripts/bundle-macos.sh), signed with
+#   Developer ID and notarized (secrets MACOS_CERTIFICATE,
+#   MACOS_CERTIFICATE_PASSWORD, APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID,
+#   APPLE_NOTARY_ISSUER).
 #
 # Everything is in one workflow on purpose: a release created with the default
 # GITHUB_TOKEN does not trigger other workflows (`on: release`).
@@ -103,10 +106,53 @@ jobs:
           zipsign sign tar "$ARCHIVE" "$key"
           rm -f "$key"
           zipsign verify tar "$ARCHIVE" crates/strata-app/keys/release.pub
+      - name: Developer ID certificate
+        # Imports the Developer ID Application certificate into a throwaway
+        # keychain and exposes its identity to the next step. Without the
+        # secrets the DMG falls back to an ad hoc signature, which Gatekeeper
+        # blocks on download.
+        env:
+          CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
+          CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          NOTARY_KEY: ${{ secrets.APPLE_NOTARY_KEY }}
+          NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
+          NOTARY_ISSUER: ${{ secrets.APPLE_NOTARY_ISSUER }}
+        run: |
+          if [ -z "$CERTIFICATE" ]; then
+            echo "::warning::MACOS_CERTIFICATE is not set: the DMG gets an ad hoc signature and Gatekeeper will block it."
+            exit 0
+          fi
+          keychain="$RUNNER_TEMP/signing.keychain-db"
+          password=$(uuidgen)
+          printf '%s' "$CERTIFICATE" | base64 --decode > "$RUNNER_TEMP/certificate.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security import "$RUNNER_TEMP/certificate.p12" -k "$keychain" -P "$CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          identity=$(security find-identity -v -p codesigning "$keychain" | sed -n 's/.*"\(Developer ID Application: .*\)"/\1/p' | head -n 1)
+          if [ -z "$identity" ]; then
+            echo "::error::MACOS_CERTIFICATE holds no Developer ID Application identity."
+            exit 1
+          fi
+          echo "STRATA_SIGN_IDENTITY=$identity" >> "$GITHUB_ENV"
+          if [ -z "$NOTARY_KEY" ]; then
+            echo "::warning::APPLE_NOTARY_KEY is not set: the DMG is signed but not notarized, and Gatekeeper will still warn."
+            exit 0
+          fi
+          printf '%s' "$NOTARY_KEY" | base64 --decode > "$RUNNER_TEMP/notary.p8"
+          {
+            echo "STRATA_NOTARY_KEY=$RUNNER_TEMP/notary.p8"
+            echo "STRATA_NOTARY_KEY_ID=$NOTARY_KEY_ID"
+            echo "STRATA_NOTARY_ISSUER=$NOTARY_ISSUER"
+          } >> "$GITHUB_ENV"
       - name: App and DMG
         # Strata.app in a drag-to-install DMG, for people who'd rather not run a
         # bare binary. Its name must not contain the target triple, or
-        # self_update could pick it instead of the tar.gz.
+        # self_update could pick it instead of the tar.gz. Signed with
+        # Developer ID and notarized when the step above found the secrets.
         run: |
           case "${{ matrix.target }}" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
           dmg="Strata-${{ needs.release.outputs.tag }}-$arch.dmg"

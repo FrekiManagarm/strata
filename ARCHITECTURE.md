@@ -7,7 +7,7 @@ Everything depends inwards:
 
 ```text
 crates/strata-app/src/    the `strata` binary (GPUI)
-  app/      the window: routing, overlays, keyboard shortcuts, sidebar
+  app/      the window: routing, overlays, keyboard shortcuts, channels, navigator
   views/    one GPUI entity per screen (data, console, agents, vectors…)
   ui/       design tokens, shared components, SQL highlighting
   backend/  the `Backend` trait the views call + `MockBackend`
@@ -39,9 +39,9 @@ crates/strata-core/       plain Rust: tables, drafts, SQL helpers, connections, 
    thread with the view, and is dropped if the view is gone.
 2. The view stores the result and calls `cx.notify()` to re-render.
 3. User actions that concern another screen are emitted as events
-   (`DataEvent`, `SidebarEvent`, `PaletteEvent`…). `app::Workspace` subscribes
+   (`DataEvent`, `NavigatorEvent`, `PaletteEvent`…). `app::Workspace` subscribes
    to all of them and decides what happens (navigate, open a dialog, reload the
-   explorer). Screens never hold references to each other.
+   navigator). Screens never hold references to each other.
 
 ## Drafts and Apply
 
@@ -73,8 +73,21 @@ bundle, and with `STRATA_NO_UPDATE_CHECK=1`.
 
 `app::keymap` maps keystrokes to `Command`s in the root view's capture phase
 (inputs would otherwise swallow `Esc` and `⌘↵`). The workspace handles
-`⌘K` and `Esc` on overlays itself and forwards the rest to the active screen
-through the `views::CommandTarget` trait.
+`⌘K`, `⌘O`, `⌃Tab` and `Esc` on overlays itself and forwards the rest to
+the active screen through the `views::CommandTarget` trait. The recent
+contexts HUD (`⌃Tab`) works like Alt-Tab: the workspace keeps the last six
+navigator places (`navigator::Place`, by node id) and picks the highlighted
+one when `⌃` is released (`on_modifiers_changed` on the root view).
+
+## Relations graph
+
+`views/graph.rs` shows one row with the rows it points at and the rows
+pointing at it, through single-column foreign keys (`strata_core::graph`).
+`Backend::row_graph` does it in one call: `strata_db::introspect::row_graph`
+reads the row, follows each outgoing key to its parent, and for each
+incoming key counts the referencing rows and fetches the first three, each
+titled like the inspector does (`graph::title_column`). Composite keys are
+left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 
 ## Data grid
 
@@ -115,9 +128,9 @@ through the `views::CommandTarget` trait.
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
   The connection dialog (`views/connection.rs`) shows and saves every
   setting. A new connection can't take an existing name; editing (the gear
-  in the schema panel's header) replaces the connection in place, and an
+  on the active channel) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
-  Renaming moves its keychain entry and agent access with it, and its open
+  Renaming moves its keychain entry, agent access and agent sessions with it, and its open
   tabs follow, drafts included. Deleting (from the same dialog, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
@@ -132,8 +145,20 @@ through the `views::CommandTarget` trait.
   (the only way to use a key with a passphrase).
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
-  connection of the last table opened (first saved one by default). Agent
-  sessions and the vector explorer are still served by the mock.
+  connection of the last table opened (first saved one by default). The
+  vector explorer is still served by the mock.
+- Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
+  saved in `connections.toml`; missing means `none`, and a read-only
+  connection (prod included) never gets more than `read`.
+  `Backend::propose_changes` takes an agent's `UPDATE`s and `DELETE`s and
+  drafts them like the console does (`strata_drafts::analyze`, then the
+  preview `SELECT`), so the values shown as "before" come from the database.
+  With `read` access the attempt is recorded as `Blocked` and nothing runs.
+  `backend/sessions.rs` keeps sessions in `agent_sessions.json` (0600, next
+  to the connections; pending ones always, plus the last 200 resolved).
+  Apply writes exactly the reviewed rows, by primary key, for every table
+  in one transaction (`Db::apply_all`); a row changed since the agent read
+  it makes the session `Stale` and nothing is written.
 
 ## Tests
 
@@ -163,6 +188,6 @@ point them at a database you care about.
 
 1. Create `views/<name>.rs` with a struct implementing `Render`,
    `EventEmitter<YourEvent>` and `CommandTarget`.
-2. Add a `Route` variant and a nav entry in `app/sidebar.rs`.
+2. Add a `Route` variant and a segment in `render_screens` (`app/shell.rs`).
 3. Create the entity in `Workspace::new`, subscribe to its events, and add it
    to the `match` in `Workspace::render` and `Workspace::on_key`.
