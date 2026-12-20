@@ -338,6 +338,19 @@ impl Db {
         })
     }
 
+    /// Run changes to several tables in one `READ WRITE` transaction: all
+    /// of them, or nothing. A row changed since it was read fails with
+    /// [`Error::Conflict`]. Returns `(updated, deleted)`.
+    pub fn apply_all(&self, params: &ConnectParams, changes: &[(TableRef, ChangeSet)]) -> Result<(usize, usize)> {
+        let session = self.session(params);
+        let changes = changes.to_vec();
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            write::apply_all(&mut client, &changes).await
+        })
+    }
+
     /// Run one statement from the SQL console. Reads return rows; `UPDATE`
     /// and `DELETE` come back as a draft; everything else is refused.
     pub fn run_sql(&self, params: &ConnectParams, sql: &str) -> Result<QueryOutcome> {

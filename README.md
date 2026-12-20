@@ -65,7 +65,7 @@ Strata is an early preview. Here's where each part stands:
 | Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
-| Agent review and per-connection access | UI done, served by the mock backend |
+| Agent review and per-connection access | Done: sessions and access are saved; agents reach it once the relay lands |
 | Vector explorer | UI done, served by the mock backend |
 | `strata mcp`, the relay agents connect to | Stub, coming next |
 | MySQL, SQLite | Not planned yet |

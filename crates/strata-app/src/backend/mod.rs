@@ -16,6 +16,7 @@
 mod fixtures;
 mod mock;
 mod pg;
+mod sessions;
 mod store;
 
 use std::sync::Arc;
@@ -23,7 +24,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use gpui_kit::{App, AppContext, Context, Global, Task, Window};
 
-use strata_core::agent::{Access, AgentSession, Resolution};
+use strata_core::agent::{Access, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
@@ -142,8 +143,21 @@ pub trait Backend: Send + Sync + 'static {
     fn delete_connection(&self, name: &str) -> Result<()>;
 
     // ---- agents (MCP)
+    /// Sessions newest first.
     fn agent_sessions(&self) -> Result<Vec<AgentSession>>;
-    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<()>;
+    /// Apply or reject a session. Returns its new status: `Stale` when rows
+    /// changed since the agent proposed (nothing was written).
+    fn resolve_session(&self, session_id: &str, resolution: Resolution) -> Result<SessionStatus>;
+    /// Turn an agent's statements into a session waiting for review. Where
+    /// the agent may only read, the session is `Blocked` and nothing runs.
+    /// Fails, with nothing recorded, when a statement isn't a write Strata
+    /// can draft, or the connection isn't open to agents.
+    // Called by the MCP server, which comes next.
+    #[allow(dead_code)]
+    fn propose_changes(&self, proposal: &Proposal) -> Result<AgentSession> {
+        let _ = proposal;
+        anyhow::bail!("This backend doesn't take proposals from agents.")
+    }
     fn agent_access(&self) -> Vec<AgentAccessEntry>;
     fn set_agent_access(&self, connection: &str, access: Access) -> Result<()>;
 

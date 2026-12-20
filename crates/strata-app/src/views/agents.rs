@@ -15,7 +15,7 @@ use gpui_kit::*;
 
 use crate::app::keymap::Command;
 use crate::backend::{self, AgentAccessEntry};
-use strata_core::agent::{Access, AgentSession, Cell, ChangeKind, ProposedChange, Resolution, SessionStatus};
+use strata_core::agent::{Access, AgentSession, Cell, ChangeKind, ProposedChange, Resolution, SessionStatus, display};
 use strata_core::sql;
 use crate::ui::*;
 use crate::views::CommandTarget;
@@ -110,14 +110,10 @@ impl AgentsView {
     /// Send the user's decision, then mirror it locally.
     fn resolve(&mut self, resolution: Resolution, cx: &mut Context<Self>) {
         let Some(id) = self.selected.clone() else { return };
-        let status = match &resolution {
-            Resolution::Apply(_) => SessionStatus::Applied,
-            Resolution::Reject(message) => SessionStatus::Rejected(message.clone()),
-        };
         let sid = id.clone();
         backend::spawn(cx, move |b| b.resolve_session(&sid, resolution), move |this, result, cx| {
             match result {
-                Ok(()) => {
+                Ok(status) => {
                     if let Some(s) = this.sessions.iter_mut().find(|s| s.id == id) {
                         s.status = status;
                     }
@@ -250,14 +246,14 @@ impl AgentsView {
                                 let el = div().w(px(*w)).flex_none().flex().items_center().gap(px(6.)).px(px(14.));
                                 match cell {
                                     Cell::Diff { from, to } => el
-                                        .child(div().text_color(c(DIFF_OLD)).line_through().child(from.clone()))
+                                        .child(div().text_color(c(DIFF_OLD)).line_through().child(display(from).to_string()))
                                         .child(div().text_color(c(GONE)).child("→"))
-                                        .child(div().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(to.clone())),
+                                        .child(div().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(display(to).to_string())),
                                     Cell::Plain(v) => el.child(
                                         div()
                                             .text_color(c(if is_delete { SUBTLE } else { TEXT }))
                                             .when(is_delete, |d| d.line_through())
-                                            .child(v.clone()),
+                                            .child(display(v).to_string()),
                                     ),
                                 }
                             },
@@ -310,14 +306,14 @@ impl AgentsView {
                                 .child(format!("Write blocked on {}", session.connection)),
                         )
                         .child(text(
-                            "This connection is read-only for agents. No query was run. You can ask the agent to replay its migration on staging and review it there first.",
+                            "Agents can only read this connection. No query was run. You can ask the agent to propose its changes on staging and review them there.",
                             13.,
                             CELL,
                         ))
                         .child(div().flex().child(btn_primary("replay", "Ask to replay on staging").on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.resolve(
-                                    Resolution::Reject("Replay this migration on staging, I will review it there.".into()),
+                                    Resolution::Reject("Propose these changes on staging, I will review them there.".into()),
                                     cx,
                                 )
                             }),
@@ -356,6 +352,13 @@ impl AgentsView {
                     "Applied in one transaction. The agent got the confirmation.",
                     13.,
                     GREEN_SOFT,
+                )))
+            })
+            .when(session.status == SessionStatus::Stale, |el| {
+                el.child(notice(0x121317FF, None).child(text(
+                    "Not applied: some of these rows changed since the agent read them. Nothing was written. The agent is told to read them again and propose again.",
+                    13.,
+                    CELL,
                 )))
             })
             .children(match &session.status {
@@ -711,7 +714,7 @@ fn status_style(status: &SessionStatus) -> (&'static str, u32) {
         SessionStatus::Pending => ACCENT_SOFT,
         SessionStatus::Blocked => RED,
         SessionStatus::Applied => GREEN,
-        SessionStatus::Rejected(_) => SUBTLE,
+        SessionStatus::Rejected(_) | SessionStatus::Stale => SUBTLE,
     };
     (status.label(), color)
 }

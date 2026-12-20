@@ -6,10 +6,12 @@
 
 use super::connection::Environment;
 use super::sql::{ident, quote};
+use super::table::Value;
 
-/// `42` or `-1.5` as is; anything else (`1e9`, `NaN`, `1); DROP …`) as a
-/// quoted string literal.
-fn literal(value: &str) -> String {
+/// `42` or `-1.5` as is; `NULL` for a SQL null; anything else (`1e9`,
+/// `NaN`, `1); DROP …`) as a quoted string literal.
+fn literal(value: Option<&str>) -> String {
+    let Some(value) = value else { return "NULL".into() };
     let digits = value.strip_prefix('-').unwrap_or(value);
     let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
     let number = !int.is_empty() && !frac.is_empty() && (int.chars().chain(frac.chars())).all(|c| c.is_ascii_digit());
@@ -25,6 +27,19 @@ pub enum AgentKind {
 }
 
 impl AgentKind {
+    /// How a session file names the agent.
+    pub fn tag(self) -> &'static str {
+        match self {
+            AgentKind::ClaudeCode => "claude-code",
+            AgentKind::Codex => "codex",
+            AgentKind::Cursor => "cursor",
+        }
+    }
+
+    pub fn from_tag(tag: &str) -> Option<Self> {
+        [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Cursor].into_iter().find(|a| a.tag() == tag)
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             AgentKind::ClaudeCode => "Claude Code",
@@ -43,31 +58,37 @@ impl AgentKind {
     }
 }
 
-/// A cell of a proposed row: unchanged, or changed from one value to another.
+/// A cell of a proposed row: unchanged, or changed from one value to
+/// another. `None` is SQL `NULL`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
-    Plain(String),
-    Diff { from: String, to: String },
+    Plain(Value),
+    Diff { from: Value, to: Value },
 }
 
 impl Cell {
     pub fn plain(v: impl Into<String>) -> Self {
-        Cell::Plain(v.into())
+        Cell::Plain(Some(v.into()))
     }
 
     pub fn diff(from: impl Into<String>, to: impl Into<String>) -> Self {
         Cell::Diff {
-            from: from.into(),
-            to: to.into(),
+            from: Some(from.into()),
+            to: Some(to.into()),
         }
     }
 
     /// The value after the change.
-    pub fn new_value(&self) -> &str {
+    pub fn new_value(&self) -> Option<&str> {
         match self {
-            Cell::Plain(v) | Cell::Diff { to: v, .. } => v,
+            Cell::Plain(v) | Cell::Diff { to: v, .. } => v.as_deref(),
         }
     }
+}
+
+/// A value as the review screen shows it.
+pub fn display(value: &Value) -> &str {
+    value.as_deref().unwrap_or("NULL")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,7 +107,7 @@ impl ChangeKind {
 }
 
 /// One statement an agent wants to run, with the rows it touches.
-/// The first column is the row's primary key (`id`).
+/// The first column is the table's primary key.
 #[derive(Clone, Debug)]
 pub struct ProposedChange {
     pub id: String,
@@ -99,16 +120,18 @@ pub struct ProposedChange {
 }
 
 impl ProposedChange {
-    /// The SQL this change runs once approved. Every name and value comes
-    /// from the agent, so names are quoted as identifiers and values as
-    /// literals, unless they are plain numbers.
+    /// The SQL this change runs once approved, for review. Every name and
+    /// value comes from the agent, so names are quoted as identifiers and
+    /// values as literals, unless they are plain numbers. (Apply itself
+    /// binds values as parameters.)
     pub fn to_sql(&self) -> String {
         let id = |r: &Vec<Cell>| literal(r[0].new_value());
+        let key = ident(self.columns.first().map(String::as_str).unwrap_or("id"));
         let table = self.table.split('.').map(ident).collect::<Vec<_>>().join(".");
         match self.kind {
             ChangeKind::Delete => {
                 let ids: Vec<String> = self.rows.iter().map(id).collect();
-                format!("DELETE FROM {table} WHERE id IN ({});", ids.join(", "))
+                format!("DELETE FROM {table} WHERE {key} IN ({});", ids.join(", "))
             }
             ChangeKind::Update => self
                 .rows
@@ -119,11 +142,11 @@ impl ProposedChange {
                         .iter()
                         .zip(r)
                         .filter_map(|(name, cell)| match cell {
-                            Cell::Diff { to, .. } => Some(format!("{} = {}", ident(name), literal(to))),
+                            Cell::Diff { to, .. } => Some(format!("{} = {}", ident(name), literal(to.as_deref()))),
                             Cell::Plain(_) => None,
                         })
                         .collect();
-                    format!("UPDATE {table} SET {} WHERE id = {};", set.join(", "), id(r))
+                    format!("UPDATE {table} SET {} WHERE {key} = {};", set.join(", "), id(r))
                 })
                 .collect::<Vec<_>>()
                 .join("\n"),
@@ -140,6 +163,9 @@ pub enum SessionStatus {
     Applied,
     /// Rejected, with the message sent back to the agent.
     Rejected(String),
+    /// Approved, but rows changed since the agent proposed: nothing was
+    /// written, the agent has to read again and propose again.
+    Stale,
 }
 
 impl SessionStatus {
@@ -149,6 +175,7 @@ impl SessionStatus {
             SessionStatus::Blocked => "blocked",
             SessionStatus::Applied => "applied",
             SessionStatus::Rejected(_) => "rejected",
+            SessionStatus::Stale => "stale",
         }
     }
 }
@@ -166,6 +193,27 @@ pub struct AgentSession {
     pub message: String,
     pub changes: Vec<ProposedChange>,
     pub status: SessionStatus,
+}
+
+/// What an agent sends to propose changes: one or more `UPDATE`s and
+/// `DELETE`s on one connection. They become one session, reviewed and
+/// applied in one transaction.
+#[derive(Clone, Debug)]
+pub struct Proposal {
+    pub agent: AgentKind,
+    /// What the agent says it is doing.
+    pub task: String,
+    /// Its explanation for the user.
+    pub message: String,
+    pub connection: String,
+    pub statements: Vec<ProposedStatement>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ProposedStatement {
+    pub sql: String,
+    /// One-line justification.
+    pub summary: String,
 }
 
 /// The user's answer to a session.
@@ -190,6 +238,20 @@ pub enum Access {
 
 impl Access {
     pub const ALL: [Access; 3] = [Access::None, Access::Read, Access::Draft];
+
+    /// How `connections.toml` writes it.
+    pub fn tag(self) -> &'static str {
+        match self {
+            Access::None => "none",
+            Access::Read => "read",
+            Access::Draft => "draft",
+        }
+    }
+
+    /// Case doesn't matter; anything unknown is `None`, the safe side.
+    pub fn from_tag(tag: &str) -> Self {
+        Access::ALL.into_iter().find(|a| a.tag().eq_ignore_ascii_case(tag.trim())).unwrap_or(Access::None)
+    }
 
     pub fn label(self) -> &'static str {
         match self {
@@ -230,6 +292,15 @@ mod tests {
     }
 
     #[test]
+    fn sql_targets_the_key_column_and_writes_nulls() {
+        let mut c = change(ChangeKind::Update, vec![vec![Cell::plain("ab"), Cell::Diff { from: Some("x".into()), to: None }, Cell::plain("0")]]);
+        c.columns[0] = "Code".into();
+        assert_eq!(c.to_sql(), r#"UPDATE public.users SET plan = NULL WHERE "Code" = 'ab';"#);
+        c.kind = ChangeKind::Delete;
+        assert_eq!(c.to_sql(), r#"DELETE FROM public.users WHERE "Code" IN ('ab');"#);
+    }
+
+    #[test]
     fn update_sql_sets_only_diffs() {
         let c = change(
             ChangeKind::Update,
@@ -252,6 +323,17 @@ mod tests {
         );
         c.kind = ChangeKind::Delete;
         assert_eq!(c.to_sql(), r#"DELETE FROM public."Order" WHERE id IN ('1); DROP TABLE users; --');"#);
+    }
+
+    #[test]
+    fn access_and_agents_read_back_from_their_tags() {
+        for a in Access::ALL {
+            assert_eq!(Access::from_tag(a.tag()), a);
+        }
+        assert_eq!(Access::from_tag(" Draft "), Access::Draft);
+        assert_eq!(Access::from_tag("write"), Access::None, "unknown is none");
+        assert_eq!(AgentKind::from_tag("codex"), Some(AgentKind::Codex));
+        assert_eq!(AgentKind::from_tag("nope"), None);
     }
 
     #[test]
