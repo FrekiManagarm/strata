@@ -310,8 +310,6 @@ impl Sidebar {
             .pt(px(TITLEBAR))
             .pb(px(12.))
             .bg(c(BG))
-            .border_r_1()
-            .border_color(c(DIVIDER))
             .child(
                 div()
                     .id("rail-logo")
@@ -419,7 +417,7 @@ impl Sidebar {
                     .rounded(px(8.))
                     .border_1()
                     .border_dashed()
-                    .border_color(if self.welcome { ca(0x5E6AD2B3) } else { c(CONTROL) })
+                    .border_color(if self.welcome { ca(ACCENT_EDGE) } else { c(CONTROL) })
                     .text_color(c(if self.welcome { ACCENT_SOFT } else { SUBTLE }))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
@@ -449,8 +447,6 @@ impl Sidebar {
             .pb(px(12.))
             .px(px(10.))
             .bg(c(BG))
-            .border_r_1()
-            .border_color(c(DIVIDER))
             .child(
                 div()
                     .flex()
@@ -533,8 +529,8 @@ impl Sidebar {
                     .py(px(6.))
                     .rounded(px(7.))
                     .cursor_pointer()
-                    .bg(if on { c(0x121318) } else { ca(0) })
-                    .hover(|s| s.bg(c(0x121318)))
+                    .bg(if on { c(HOVER) } else { ca(0) })
+                    .hover(|s| s.bg(c(HOVER)))
                     .when(on, |d| {
                         d.child(div().absolute().left(px(-10.)).top(px(10.)).w(px(3.)).h(px(22.)).rounded_r(px(3.)).bg(c(STRONG)))
                     })
@@ -600,7 +596,7 @@ impl Sidebar {
                             .rounded(px(8.))
                             .border_1()
                             .border_dashed()
-                            .border_color(if self.welcome { ca(0x5E6AD2B3) } else { c(CONTROL) })
+                            .border_color(if self.welcome { ca(ACCENT_EDGE) } else { c(CONTROL) })
                             .when(self.welcome, |d| d.text_color(c(ACCENT_SOFT)))
                             .child(Icon::new(IconName::Plus).size(px(14.))),
                     )
@@ -620,19 +616,16 @@ impl Sidebar {
     // ------------------------------------------------------------ schema panel
 
     fn render_panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let panel = div()
+        let panel = module()
             .w(px(PANEL_W))
             .flex_none()
-            .h_full()
+            .my(px(10.))
             .flex()
-            .flex_col()
-            .bg(c(SIDEBAR))
-            .border_r_1()
-            .border_color(c(BORDER));
+            .flex_col();
         let Some(scope) = self.scope() else {
             return panel.child(
                 div()
-                    .pt(px(TITLEBAR + 8.))
+                    .pt(px(16.))
                     .px(px(16.))
                     .flex()
                     .flex_col()
@@ -650,7 +643,7 @@ impl Sidebar {
         let header = div()
             .flex()
             .flex_col()
-            .pt(px(TITLEBAR))
+            .pt(px(8.))
             .px(px(12.))
             .pb(px(10.))
             .border_b_1()
@@ -719,10 +712,8 @@ impl Sidebar {
                 .gap(px(6.))
                 .h(px(30.))
                 .px(px(8.))
-                .border_1()
-                .border_color(c(LINE))
-                .rounded(px(6.))
-                .bg(c(BG))
+                .rounded(px(9.))
+                .bg(c(WELL))
                 .child(icon(IconName::Search, 13., SUBTLE))
                 .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).text_size(px(12.))))
                 .child(kbd("⌘P")),
@@ -840,7 +831,7 @@ impl Sidebar {
             .py(px(6.))
             .rounded(px(6.))
             .cursor_pointer()
-            .bg(if current { c(0x1A1B22) } else { ca(0) })
+            .bg(if current { c(ITEM_SEL) } else { ca(0) })
             .when(!current, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
             .font_family(mono())
             .text_size(px(12.))
@@ -853,7 +844,7 @@ impl Sidebar {
                         .flex_none()
                         .px(px(4.))
                         .rounded(px(3.))
-                        .bg(ca(0xC792F91F))
+                        .bg(ca(0x7C3AED1A))
                         .text_color(c(PURPLE))
                         .text_size(px(9.5))
                         .child("vec"),
@@ -937,13 +928,8 @@ fn section(label: &'static str, count: Option<String>) -> Div {
         .px(px(8.))
         .pt(px(14.))
         .pb(px(6.))
-        .text_size(px(11.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(c(SUBTLE))
-        .child(label)
-        .children(count.map(|n| {
-            div().ml_auto().font_family(mono()).font_weight(FontWeight::NORMAL).text_color(c(DIM)).child(n)
-        }))
+        .child(lab(label))
+        .children(count.map(|n| div().ml_auto().font_family(mono()).text_size(px(10.5)).text_color(c(DIM)).child(n)))
 }
 
 /// The database / schema chips under the connection name.
@@ -977,7 +963,7 @@ fn tile_bg(on: bool, env: u32, tint: Option<u32>) -> Hsla {
     match (on, tint) {
         (true, t) => ca(t.unwrap_or(env) << 8 | 0x24),
         (false, Some(t)) => ca(t << 8 | 0x2E),
-        (false, None) => c(0x111216),
+        (false, None) => c(WELL),
     }
 }
 
