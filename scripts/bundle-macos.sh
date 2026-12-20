@@ -8,10 +8,16 @@
 #
 # Writes <out dir>/Strata.app and <out dir>/<dmg name> (default
 # Strata-<version>.dmg). Follows https://gpui-kit.com/docs/packaging/: a
-# hand-written Info.plist, the icon from assets/brand/macos/Strata.icns, an
-# ad hoc signature. That is enough to run it on the Mac that built it; a DMG
-# downloaded from GitHub is quarantined and Gatekeeper asks before the first
-# launch (no Developer ID signature, no notarization).
+# hand-written Info.plist and the icon from assets/brand/macos/Strata.icns.
+#
+# Signing, from the environment:
+# - STRATA_SIGN_IDENTITY (e.g. "Developer ID Application: Name (TEAMID)"):
+#   the app and the DMG are signed with it, with the hardened runtime and a
+#   secure timestamp. Without it they get an ad hoc signature: enough on the
+#   Mac that built them, but Gatekeeper blocks a downloaded copy.
+# - STRATA_NOTARY_KEY (path to an App Store Connect API .p8 key),
+#   STRATA_NOTARY_KEY_ID and STRATA_NOTARY_ISSUER: the DMG is also notarized
+#   and the ticket stapled, so it opens without a warning, even offline.
 #
 # The app's self-update is off inside a .app bundle (see update.rs): bundle
 # users update by installing a newer DMG.
@@ -49,7 +55,13 @@ cat > "$app/Contents/Info.plist" <<EOF
 </plist>
 EOF
 plutil -lint "$app/Contents/Info.plist" >/dev/null
-codesign --force --deep --sign - "$app"
+identity=${STRATA_SIGN_IDENTITY:-}
+if [[ -n $identity ]]; then
+  # One executable and no nested code, so no --deep.
+  codesign --force --options runtime --timestamp --sign "$identity" "$app"
+else
+  codesign --force --deep --sign - "$app"
+fi
 codesign --verify --deep --strict "$app"
 
 # The DMG holds the app and an Applications link to drag it onto.
@@ -58,6 +70,14 @@ trap 'rm -rf "$stage"' EXIT
 ditto "$app" "$stage/Strata.app"
 ln -s /Applications "$stage/Applications"
 hdiutil create -quiet -volname Strata -srcfolder "$stage" -format UDZO "$out/$dmg"
-codesign --force --sign - "$out/$dmg"
+codesign --force ${identity:+--timestamp} --sign "${identity:--}" "$out/$dmg"
 hdiutil verify -quiet "$out/$dmg"
+
+if [[ -n $identity && -n ${STRATA_NOTARY_KEY:-} ]]; then
+  xcrun notarytool submit "$out/$dmg" --wait \
+    --key "$STRATA_NOTARY_KEY" --key-id "$STRATA_NOTARY_KEY_ID" --issuer "$STRATA_NOTARY_ISSUER"
+  xcrun stapler staple "$out/$dmg"
+  xcrun stapler validate "$out/$dmg"
+  spctl --assess --type open --context context:primary-signature --verbose "$out/$dmg"
+fi
 echo "$out/$dmg"
