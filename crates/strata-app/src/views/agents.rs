@@ -18,7 +18,7 @@ use crate::ui::*;
 use crate::views::CommandTarget;
 
 pub enum AgentsEvent {
-    /// Number of sessions waiting for review changed (sidebar badge).
+    /// Number of sessions waiting for review changed (the AGENT badge).
     PendingChanged(usize),
 }
 
@@ -553,8 +553,7 @@ impl CommandTarget for AgentsView {
 impl Render for AgentsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("Agent review"))
-            .child(mono_text(format!("{} pending · MCP", self.pending_count()), 12., SUBTLE))
+            .child(screen_title(format!("MCP · {} waiting", self.pending_count()), "Agent review"))
             .child(
                 div()
                     .ml_auto()

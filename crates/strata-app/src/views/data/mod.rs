@@ -58,9 +58,9 @@ pub enum DataEvent {
     Navigate(Route),
     /// Show the Apply confirmation for the current changeset.
     ConfirmApply,
-    /// The table in the focused pane changed (the sidebar highlights it).
+    /// The table in the focused pane changed (the navigator highlights it).
     CurrentTable(TableRef),
-    /// Scope the schema panel (picked in the breadcrumb): a connection name,
+    /// Scope the navigator (picked in the breadcrumb): a connection name,
     /// then optional database and schema node ids.
     Scope {
         connection: String,
@@ -68,9 +68,11 @@ pub enum DataEvent {
         schema: Option<String>,
     },
     OpenPalette,
-    /// Open a table the way the sidebar does (vector tables go to the
+    /// Open a table the way the navigator does (vector tables go to the
     /// vector explorer).
     OpenTable { table: TableRef, vector: bool },
+    /// Show or hide the navigator (the header's toggle).
+    ToggleNavigator,
 }
 
 /// What a left-pane tab keeps while another tab is shown.

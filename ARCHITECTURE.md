@@ -7,7 +7,7 @@ Everything depends inwards:
 
 ```text
 crates/strata-app/src/    the `strata` binary (GPUI)
-  app/      the window: routing, overlays, keyboard shortcuts, sidebar
+  app/      the window: routing, overlays, keyboard shortcuts, channels, navigator
   views/    one GPUI entity per screen (data, console, agents, vectors…)
   ui/       design tokens, shared components, SQL highlighting
   backend/  the `Backend` trait the views call + `MockBackend`
@@ -39,9 +39,9 @@ crates/strata-core/       plain Rust: tables, drafts, SQL helpers, connections, 
    thread with the view, and is dropped if the view is gone.
 2. The view stores the result and calls `cx.notify()` to re-render.
 3. User actions that concern another screen are emitted as events
-   (`DataEvent`, `SidebarEvent`, `PaletteEvent`…). `app::Workspace` subscribes
+   (`DataEvent`, `NavigatorEvent`, `PaletteEvent`…). `app::Workspace` subscribes
    to all of them and decides what happens (navigate, open a dialog, reload the
-   explorer). Screens never hold references to each other.
+   navigator). Screens never hold references to each other.
 
 ## Drafts and Apply
 
@@ -115,7 +115,7 @@ through the `views::CommandTarget` trait.
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
   The connection dialog (`views/connection.rs`) shows and saves every
   setting. A new connection can't take an existing name; editing (the gear
-  in the schema panel's header) replaces the connection in place, and an
+  on the active channel) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
   Renaming moves its keychain entry and agent access with it, and its open
   tabs follow, drafts included. Deleting (from the same dialog, after a
@@ -163,6 +163,6 @@ point them at a database you care about.
 
 1. Create `views/<name>.rs` with a struct implementing `Render`,
    `EventEmitter<YourEvent>` and `CommandTarget`.
-2. Add a `Route` variant and a nav entry in `app/sidebar.rs`.
+2. Add a `Route` variant and a segment in `render_screens` (`app/shell.rs`).
 3. Create the entity in `Workspace::new`, subscribe to its events, and add it
    to the `match` in `Workspace::render` and `Workspace::on_key`.

@@ -1,15 +1,18 @@
 //! The application window.
 //!
 //! [`Workspace`] is the root view. It owns one entity per screen and the
-//! sidebar, shows the active screen, hosts the overlays (palette, connection
-//! dialog, apply confirmation) and routes keyboard [`Command`]s.
+//! navigator, draws the shell around them (the header band with one channel
+//! per connection, the status band at the bottom, see [`shell`]), hosts the
+//! overlays (palette, connection dialog, apply confirmation) and routes
+//! keyboard [`Command`]s.
 //!
 //! Screens never reach into each other: they emit events, and the workspace
-//! reacts (navigate, open a dialog, refresh the sidebar…). That keeps every
+//! reacts (navigate, open a dialog, refresh the navigator…). That keeps every
 //! screen self-contained and the wiring in one readable place.
 
 pub mod keymap;
-pub mod sidebar;
+pub mod navigator;
+mod shell;
 pub mod update;
 
 use gpui_kit::prelude::*;
@@ -26,7 +29,7 @@ use crate::views::palette::{CommandPalette, PaletteAction, PaletteEvent};
 use crate::views::vectors::{VectorsEvent, VectorsView};
 use crate::views::welcome::{WelcomeEvent, WelcomeView};
 use keymap::{Command, command_for};
-use sidebar::{Sidebar, SidebarEvent};
+use navigator::{Navigator, NavigatorEvent};
 use strata_core::catalog::{self, CatalogNode};
 use strata_core::table::TableRef;
 use update::UpdateNotice;
@@ -50,7 +53,11 @@ enum Overlay {
 pub struct Workspace {
     focus: FocusHandle,
     route: Route,
-    sidebar: Entity<Sidebar>,
+    navigator: Entity<Navigator>,
+    /// The navigator is shown on the data screen (`⌘B` hides it).
+    navigator_open: bool,
+    /// Pending agent sessions, the badge on the AGENT segment.
+    pending_agents: usize,
     data: Entity<DataView>,
     console: Entity<ConsoleView>,
     agents: Entity<AgentsView>,
@@ -70,7 +77,7 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let sidebar = cx.new(|cx| Sidebar::new(window, cx));
+        let navigator = cx.new(|cx| Navigator::new(window, cx));
         let data = cx.new(|cx| DataView::new(window, cx));
         let console = cx.new(|cx| ConsoleView::new(window, cx));
         let agents = cx.new(|cx| AgentsView::new(window, cx));
@@ -80,7 +87,7 @@ impl Workspace {
 
         let subscriptions = vec![
             cx.subscribe_in(&welcome, window, Self::on_welcome),
-            cx.subscribe_in(&sidebar, window, Self::on_sidebar),
+            cx.subscribe_in(&navigator, window, Self::on_navigator),
             cx.subscribe_in(&data, window, Self::on_data),
             cx.subscribe_in(&console, window, Self::on_console),
             cx.subscribe_in(&agents, window, Self::on_agents),
@@ -88,7 +95,8 @@ impl Workspace {
         ];
 
         if let Some(first) = data.read(cx).current_table().cloned() {
-            sidebar.update(cx, |s, cx| s.set_current_table(&first, cx));
+            navigator.update(cx, |s, cx| s.set_current_table(&first, cx));
+            console.update(cx, |v, _| v.set_connection(first.connection.clone()));
         }
 
         let focus = cx.focus_handle();
@@ -98,7 +106,9 @@ impl Workspace {
         let mut this = Self {
             focus,
             route: Route::Data,
-            sidebar,
+            navigator,
+            navigator_open: true,
+            pending_agents: 0,
             data,
             console,
             agents,
@@ -144,7 +154,6 @@ impl Workspace {
             return;
         }
         self.route = route;
-        self.sidebar.update(cx, |s, cx| s.set_route(route, cx));
         cx.notify();
     }
 
@@ -155,7 +164,7 @@ impl Workspace {
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let catalog = self.sidebar.read(cx).catalog().clone();
+        let catalog = self.navigator.read(cx).catalog().clone();
         let pending = self.agents.read(cx).pending_count();
         let palette = cx.new(|cx| CommandPalette::new(&catalog, pending, window, cx));
         cx.subscribe_in(&palette, window, Self::on_palette).detach();
@@ -210,14 +219,24 @@ impl Workspace {
             // Other commands go to the active screen, never under an overlay.
             _ if self.overlay.is_some() => false,
             // The welcome screen has no shortcuts of its own; keys go to its field.
-            _ if self.show_welcome && command != Command::ToggleRail => false,
-            Command::ToggleRail => {
-                self.sidebar.update(cx, |s, cx| s.toggle_rail(cx));
+            Command::Channel(i) => {
+                let name = catalog::connections(self.navigator.read(cx).catalog()).get(i).map(|c| c.name().to_string());
+                if let Some(name) = name {
+                    self.pick_channel(&name, window, cx);
+                }
+                true
+            }
+            _ if self.show_welcome => false,
+            Command::ToggleNavigator => {
+                self.toggle_navigator(cx);
                 true
             }
             Command::JumpToTable => {
                 self.navigate(Route::Data, cx);
-                self.sidebar.update(cx, |s, cx| s.focus_search(window, cx));
+                if !self.navigator_open {
+                    self.toggle_navigator(cx);
+                }
+                self.navigator.update(cx, |s, cx| s.focus_search(window, cx));
                 true
             }
             Command::OpenConsole => {
@@ -238,30 +257,24 @@ impl Workspace {
 
     // ------------------------------------------------------------ events
 
-    fn on_sidebar(&mut self, _: &Entity<Sidebar>, event: &SidebarEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_navigator(&mut self, _: &Entity<Navigator>, event: &NavigatorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            SidebarEvent::Navigate(route) => self.navigate(*route, cx),
-            SidebarEvent::OpenTable { table, vector } => {
-                self.set_welcome(false, cx);
-                let connection = table.connection.clone();
-                self.console.update(cx, |v, _| v.set_connection(connection));
-                if *vector {
-                    self.vectors.update(cx, |v, cx| v.open_table(table.clone(), cx));
-                    self.navigate(Route::Vectors, cx);
-                } else {
-                    self.data.update(cx, |v, cx| v.open_table(table.clone(), window, cx));
-                    self.navigate(Route::Data, cx);
-                }
-            }
-            SidebarEvent::NewConnection => self.open_connection(window, cx),
-            SidebarEvent::EditConnection(name) => self.edit_connection(name.clone(), window, cx),
-            SidebarEvent::OpenPalette => self.open_palette(window, cx),
-            SidebarEvent::CatalogChanged => {
-                let catalog = self.sidebar.read(cx).catalog().clone();
+            NavigatorEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
+            NavigatorEvent::CatalogChanged => {
+                let catalog = self.navigator.read(cx).catalog().clone();
                 let empty = catalog::connections(&catalog).is_empty();
                 let pending = self.open_when_loaded.take();
                 let first = first_table(&catalog, pending.as_deref());
                 self.data.update(cx, |v, cx| v.set_catalog(catalog, cx));
+                // The console starts on the navigator's connection.
+                if self.console.read(cx).connection().is_empty()
+                    && let Some(ctx) = self.navigator.read(cx).context()
+                {
+                    self.console.update(cx, |v, cx| {
+                        v.set_connection(ctx.connection);
+                        cx.notify();
+                    });
+                }
                 if empty {
                     self.set_welcome(true, cx);
                     self.welcome.update(cx, |w, cx| w.focus(window, cx));
@@ -270,14 +283,55 @@ impl Workspace {
                     // clicked: leave the welcome screen on its first table.
                     self.set_welcome(false, cx);
                     if let Some(name) = pending {
-                        self.sidebar.update(cx, |s, cx| s.set_scope(name, None, None, cx));
+                        self.navigator.update(cx, |s, cx| s.set_scope(name, None, None, cx));
                     }
                     if let Some((table, vector)) = first {
-                        self.on_sidebar(&self.sidebar.clone(), &SidebarEvent::OpenTable { table, vector }, window, cx);
+                        self.open_table(table, vector, window, cx);
                     }
                 }
             }
         }
+    }
+
+    /// Open a table: vector tables in the vector explorer, others in the
+    /// data viewer.
+    fn open_table(&mut self, table: TableRef, vector: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_welcome(false, cx);
+        let connection = table.connection.clone();
+        self.console.update(cx, |v, _| v.set_connection(connection));
+        if vector {
+            self.vectors.update(cx, |v, cx| v.open_table(table, cx));
+            self.navigate(Route::Vectors, cx);
+        } else {
+            self.data.update(cx, |v, cx| v.open_table(table, window, cx));
+            self.navigate(Route::Data, cx);
+        }
+    }
+
+    /// Switch to the channel of connection `name` (header click or `⌃1–9`):
+    /// back to its open table when the viewer has one, else its first table.
+    fn pick_channel(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        let on_it = self.data.read(cx).current_table().is_some_and(|t| t.connection == name);
+        if on_it && !self.show_welcome {
+            let name = name.to_string();
+            self.navigator.update(cx, |s, cx| s.set_scope(name, None, None, cx));
+            if let Some(t) = self.data.read(cx).current_table().cloned() {
+                self.navigator.update(cx, |s, cx| s.set_current_table(&t, cx));
+            }
+            if !matches!(self.route, Route::Data | Route::Console) {
+                self.navigate(Route::Data, cx);
+            }
+            return;
+        }
+        self.open_saved(name, window, cx);
+    }
+
+    fn toggle_navigator(&mut self, cx: &mut Context<Self>) {
+        self.navigator_open = !self.navigator_open;
+        cx.notify();
     }
 
     /// Show or leave the welcome screen.
@@ -288,16 +342,14 @@ impl Workspace {
         self.show_welcome = show;
         if show {
             self.route = Route::Data;
-            self.sidebar.update(cx, |s, cx| s.set_route(Route::Data, cx));
         }
-        self.sidebar.update(cx, |s, cx| s.set_welcome(show, cx));
         cx.notify();
     }
 
     fn on_welcome(&mut self, _: &Entity<WelcomeView>, event: &WelcomeEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             WelcomeEvent::Connected => {
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.navigator.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }
             WelcomeEvent::Open(name) => self.open_saved(name, window, cx),
@@ -307,7 +359,7 @@ impl Workspace {
 
     /// Scope the explorer to a just-saved connection and open its first table.
     fn open_saved(&mut self, name: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let catalog = self.sidebar.read(cx).catalog();
+        let catalog = self.navigator.read(cx).catalog();
         let loaded = catalog::connections(catalog)
             .iter()
             .any(|c| c.name() == name);
@@ -319,15 +371,9 @@ impl Workspace {
         let first = first_table(catalog, Some(name));
         self.set_welcome(false, cx);
         let name = name.to_string();
-        self.sidebar
-            .update(cx, |s, cx| s.set_scope(name, None, None, cx));
+        self.navigator.update(cx, |s, cx| s.set_scope(name, None, None, cx));
         if let Some((table, vector)) = first {
-            self.on_sidebar(
-                &self.sidebar.clone(),
-                &SidebarEvent::OpenTable { table, vector },
-                window,
-                cx,
-            );
+            self.open_table(table, vector, window, cx);
         }
     }
 
@@ -344,7 +390,7 @@ impl Workspace {
             DataEvent::CurrentTable(table) => {
                 let connection = table.connection.clone();
                 self.console.update(cx, |v, _| v.set_connection(connection));
-                self.sidebar.update(cx, |s, cx| s.set_current_table(table, cx));
+                self.navigator.update(cx, |s, cx| s.set_current_table(table, cx));
             }
             DataEvent::Scope {
                 connection,
@@ -352,16 +398,11 @@ impl Workspace {
                 schema,
             } => {
                 let (c, d, s) = (connection.clone(), database.clone(), schema.clone());
-                self.sidebar.update(cx, |sb, cx| sb.set_scope(c, d, s, cx));
+                self.navigator.update(cx, |n, cx| n.set_scope(c, d, s, cx));
             }
             DataEvent::OpenPalette => self.open_palette(window, cx),
-            DataEvent::OpenTable { table, vector } => {
-                let event = SidebarEvent::OpenTable {
-                    table: table.clone(),
-                    vector: *vector,
-                };
-                self.on_sidebar(&self.sidebar.clone(), &event, window, cx);
-            }
+            DataEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
+            DataEvent::ToggleNavigator => self.toggle_navigator(cx),
         }
     }
 
@@ -374,8 +415,8 @@ impl Workspace {
     fn on_agents(&mut self, _: &Entity<AgentsView>, event: &AgentsEvent, _: &mut Window, cx: &mut Context<Self>) {
         match event {
             AgentsEvent::PendingChanged(n) => {
-                let n = *n;
-                self.sidebar.update(cx, |s, cx| s.set_pending_agents(n, cx));
+                self.pending_agents = *n;
+                cx.notify();
             }
         }
     }
@@ -393,19 +434,14 @@ impl Workspace {
         };
         self.close_overlay(window, cx);
         match action.clone() {
-            PaletteAction::OpenTable { table, vector } => self.on_sidebar(
-                &self.sidebar.clone(),
-                &SidebarEvent::OpenTable { table, vector },
-                window,
-                cx,
-            ),
+            PaletteAction::OpenTable { table, vector } => self.open_table(table, vector, window, cx),
             PaletteAction::Navigate(route) => self.navigate(route, cx),
             PaletteAction::NewConnection => self.open_connection(window, cx),
             PaletteAction::RunQuery(sql) => {
                 self.console.update(cx, |v, cx| v.load_and_run(&sql, window, cx));
                 self.navigate(Route::Console, cx);
             }
-            PaletteAction::RefreshSchema => self.sidebar.update(cx, |s, cx| s.reload(cx)),
+            PaletteAction::RefreshSchema => self.navigator.update(cx, |s, cx| s.reload(cx)),
         }
     }
 
@@ -414,23 +450,23 @@ impl Workspace {
             ConnectionEvent::Saved { name, renamed_from } => {
                 if let Some(old) = renamed_from {
                     self.data.update(cx, |v, cx| v.rename_connection(old, name, cx));
-                    self.sidebar.update(cx, |s, cx| s.rename_connection(old, name, cx));
+                    self.navigator.update(cx, |s, cx| s.rename_connection(old, name, cx));
                     if self.console.read(cx).connection() == old {
                         self.console.update(cx, |v, _| v.set_connection(name.clone()));
                     }
                 }
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.navigator.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }
             ConnectionEvent::Deleted(name) => {
                 self.close_overlay(window, cx);
                 self.data.update(cx, |v, cx| v.forget_connection(name, window, cx));
-                self.sidebar.update(cx, |s, cx| s.forget_connection(name, cx));
+                self.navigator.update(cx, |s, cx| s.forget_connection(name, cx));
                 if self.console.read(cx).connection() == name {
                     // Back to the default connection.
                     self.console.update(cx, |v, _| v.set_connection(String::new()));
                 }
-                self.sidebar.update(cx, |s, cx| s.reload(cx));
+                self.navigator.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }
             ConnectionEvent::Open(name) => {
@@ -480,6 +516,7 @@ impl Render for Workspace {
             Overlay::Connection(e) => e.clone().into(),
             Overlay::Apply(e) => e.clone().into(),
         });
+        let show_navigator = self.navigator_open && self.route == Route::Data && !self.show_welcome;
 
         div()
             .id("workspace")
@@ -487,17 +524,25 @@ impl Render for Workspace {
             .relative()
             .size_full()
             .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(10.))
             .bg(c(BG))
             .text_color(c(TEXT))
             .font_family(sans())
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key))
-            .child(self.sidebar.clone())
+            .child(self.render_band(cx))
             .child(
-                div().flex_1().min_w_0().h_full().p(px(10.)).flex().flex_col().child(
-                    module().flex_1().min_h_0().flex().flex_col().child(screen),
-                ),
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .flex()
+                    .gap(px(10.))
+                    .when(show_navigator, |d| d.child(self.navigator.clone()))
+                    .child(module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)),
             )
+            .child(self.render_status(cx))
             .child(self.update.clone())
             .children(overlay)
     }

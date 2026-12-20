@@ -117,12 +117,13 @@ so an agent can't go around you. If Strata isn't open, the relay just says so.
 | Keys | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Command palette |
-| <kbd>⌘P</kbd> | Jump to table |
+| <kbd>⌘P</kbd> | Filter the navigator's tables |
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
 | <kbd>⌘\\</kbd> | Split the data viewer |
-| <kbd>⌘B</kbd> | Widen or narrow the rail |
+| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
+| <kbd>⌘B</kbd> | Show or hide the navigator |
 | <kbd>Esc</kbd> | Close the overlay, cancel the edit |
 
 ## How it's built

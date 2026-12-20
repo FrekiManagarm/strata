@@ -115,7 +115,7 @@ pub struct ConnectionDialog {
     /// Picked by hand; `None` follows the guess from the host and database.
     environment: Option<Environment>,
     read_only: bool,
-    /// Tint of its tile in the rail. `None`: the environment's.
+    /// Tint of the line under its channel. `None`: the environment's.
     color: Option<ConnectionColor>,
     /// Reach the database through an SSH bastion.
     ssh: bool,
@@ -959,7 +959,7 @@ impl ConnectionDialog {
                                 .child(div().w(px(180.)).child(small(&f.project, "conn-project")))
                                 .child(text("Groups it in the explorer.", 11.5, DIM)),
                         )
-                        .child(option_row("Color").child(self.render_swatches(cx)).child(text("Tints its tile in the rail.", 11.5, DIM)))
+                        .child(option_row("Color").child(self.render_swatches(cx)).child(text("Tints the line under its channel.", 11.5, DIM)))
                         .child(
                             option_row("Statement timeout")
                                 .child(seconds(&f.timeout, "conn-timeout"))
@@ -1167,73 +1167,46 @@ impl ConnectionDialog {
                             .child(icon_btn("conn-close", IconName::X).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))),
                     ),
             )
-            // The connection as it will sit in the rail.
+            // The connection as its channel will sit in the header band.
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(14.))
-                    .p(px(14.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(c(DIVIDER))
-                    .bg(c(WELL))
+                    .p(px(6.))
+                    .rounded(px(14.))
+                    .bg(c(0xDCDCD7))
                     .child(
                         div()
-                            .w(px(56.))
-                            .flex_none()
+                            .relative()
                             .flex()
-                            .flex_col()
+                            .min_w_0()
                             .items_center()
-                            .gap(px(8.))
-                            .py(px(8.))
-                            .border_r_1()
-                            .border_color(c(DIVIDER))
-                            .child(div().size(px(28.)).rounded_full().bg(c(ROWLINE)).border_1().border_color(c(LINE)).opacity(0.5))
+                            .gap(px(10.))
+                            .h(px(44.))
+                            .pl(px(12.))
+                            .pr(px(10.))
+                            .rounded(px(12.))
+                            .bg(c(PANEL))
+                            .border_1()
+                            .border_color(c(BORDER))
+                            .child(div().absolute().left(px(12.)).right(px(12.)).bottom_0().h(px(2.)).rounded(px(2.)).bg(c(tile)))
+                            .child(led(tint, 8.))
                             .child(
                                 div()
-                                    .relative()
-                                    .size(px(36.))
+                                    .min_w_0()
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(10.))
-                                    .border_1()
-                                    .border_color(ca(tile << 8 | 0x8C))
-                                    .bg(ca(tile << 8 | 0x24))
-                                    .text_color(c(STRONG))
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(initials(&name))
-                                    .child(div().absolute().left(px(-11.)).top(px(7.)).w(px(3.)).h(px(22.)).rounded_r(px(3.)).bg(c(STRONG)))
+                                    .flex_col()
+                                    .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name.clone()))
                                     .child(
                                         div()
-                                            .absolute()
-                                            .right(px(-3.))
-                                            .bottom(px(-3.))
-                                            .size(px(10.))
-                                            .rounded_full()
-                                            .bg(c(tint))
-                                            .border_2()
-                                            .border_color(c(PANEL)),
+                                            .truncate()
+                                            .font_family(mono())
+                                            .text_size(px(10.5))
+                                            .text_color(c(SUBTLE))
+                                            .child(format!("{} · public", if db.is_empty() { "database" } else { &db })),
                                     ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.))
-                            .child(div().truncate().font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(name.clone()))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .font_family(mono())
-                                    .text_size(px(11.5))
-                                    .text_color(c(MUTED))
-                                    .child(format!("{name} / {} / public", if db.is_empty() { "database" } else { &db })),
-                            ),
+                            )
+                            .child(kbd("⌃1")),
                     ),
             )
             .child(
@@ -1569,17 +1542,6 @@ fn engine_tile(engine: Engine, size: f32, alpha: u32) -> Div {
         .child(glyph)
 }
 
-/// `analytics prod` → `AP`, `analytics` → `AN`.
-fn initials(name: &str) -> String {
-    let words: Vec<&str> = name.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
-    let s: String = match words.as_slice() {
-        [a, b, ..] => a.chars().take(1).chain(b.chars().take(1)).collect(),
-        [a] => a.chars().take(2).collect(),
-        [] => "?".into(),
-    };
-    s.to_uppercase()
-}
-
 /// The test step an error message points at (see [`STEPS`]).
 fn failed_step(message: &str) -> usize {
     let m = message.to_lowercase();
@@ -1689,7 +1651,7 @@ mod ui_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{failed_step, initials};
+    use super::failed_step;
 
     #[test]
     fn errors_point_at_a_step() {
@@ -1698,12 +1660,5 @@ mod tests {
         assert_eq!(failed_step("FATAL: password authentication failed for user \"bob\""), 2);
         assert_eq!(failed_step("db error: FATAL: database \"nope\" does not exist"), 2);
         assert_eq!(failed_step("unexpected message from server"), 3);
-    }
-
-    #[test]
-    fn initials_from_names() {
-        assert_eq!(initials("analytics"), "AN");
-        assert_eq!(initials("app-db-1"), "AD");
-        assert_eq!(initials(""), "?");
     }
 }

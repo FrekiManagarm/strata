@@ -483,26 +483,34 @@ impl Render for ConsoleView {
             self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default()
         };
 
+        let on = if self.connection.is_empty() { "default connection".to_string() } else { self.connection.clone() };
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("SQL console"))
-            .child(mono_text("localhost · app_dev", 12., SUBTLE))
-            .child(text("local", 11., GREEN))
+            .child(screen_title(format!("SQL · {on}"), "Console"))
             .child(
                 div()
                     .ml_auto()
                     .flex()
+                    .items_center()
                     .gap(px(6.))
                     .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
                     .when(self.running, |d| {
                         d.child(btn("cancel-query", "Cancel").h(px(30.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     })
                     .child(
+                        seg_group()
+                            .child(seg("tab-data", "Data", false).on_click(cx.listener(|_, _, _, cx| cx.emit(ConsoleEvent::Navigate(Route::Data)))))
+                            .child(seg("tab-sql", "SQL", true)),
+                    )
+                    .child(
                         Button::new("run")
                             .primary()
                             .icon(IconName::Play)
-                            .label(if self.running { "Running…  ⌘↵" } else { "Run  ⌘↵" })
-                            .h(px(30.))
-                            .px(px(12.))
+                            .label(if self.running { "RUNNING…  ⌘↵" } else { "RUN  ⌘↵" })
+                            .h(px(32.))
+                            .px(px(16.))
+                            .rounded(px(16.))
+                            .font_family(mono())
+                            .text_size(px(11.))
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                     ),
             );
@@ -565,7 +573,7 @@ impl Render for ConsoleView {
                                     .border_b_1()
                                     .border_color(c(DIVIDER))
                                     .child(
-                                        div().size_full().py(px(10.)).rounded(px(12.)).bg(c(WELL)).border_1().border_color(c(LINE)).child(
+                                        div().size_full().py(px(10.)).rounded(px(12.)).bg(c(PANEL)).border_1().border_color(c(CONTROL)).child(
                                             Editor::new(&self.editor)
                                                 .appearance(false)
                                                 .h_full()

@@ -20,9 +20,11 @@ pub enum Command {
     Apply,
     /// `⌘↵`: the active view's main action (run query, save draft, search).
     Submit,
-    /// `⌘B`: widen or narrow the rail.
-    ToggleRail,
-    /// `⌘P`: jump to a table (the schema panel's search).
+    /// `⌘B`: show or hide the navigator.
+    ToggleNavigator,
+    /// `⌃1`…`⌃9`: switch to the nth connection channel (0-based).
+    Channel(usize),
+    /// `⌘P`: jump to a table (the navigator's filter).
     JumpToTable,
     /// `⌘E`: open the SQL console.
     OpenConsole,
@@ -33,15 +35,33 @@ pub enum Command {
 /// The command bound to `keystroke`, if any.
 pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
     let cmd = keystroke.modifiers.platform;
+    let ctrl = keystroke.modifiers.control && !cmd && !keystroke.modifiers.alt;
     match keystroke.key.as_str() {
+        k if ctrl && k.len() == 1 && ("1"..="9").contains(&k) => Some(Command::Channel(k.parse::<usize>().ok()? - 1)),
         "k" if cmd => Some(Command::TogglePalette),
         "escape" => Some(Command::Dismiss),
         "s" if cmd => Some(Command::Apply),
         "enter" if cmd => Some(Command::Submit),
-        "b" if cmd => Some(Command::ToggleRail),
+        "b" if cmd => Some(Command::ToggleNavigator),
         "p" if cmd => Some(Command::JumpToTable),
         "e" if cmd => Some(Command::OpenConsole),
         "\\" if cmd => Some(Command::ToggleSplit),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, command_for};
+    use gpui_kit::Keystroke;
+
+    #[test]
+    fn control_digits_pick_a_channel() {
+        let key = |s: &'static str| command_for(&Keystroke::parse(s).unwrap());
+        assert_eq!(key("ctrl-1"), Some(Command::Channel(0)));
+        assert_eq!(key("ctrl-9"), Some(Command::Channel(8)));
+        assert_eq!(key("ctrl-0"), None);
+        assert_eq!(key("1"), None);
+        assert_eq!(key("cmd-b"), Some(Command::ToggleNavigator));
     }
 }
