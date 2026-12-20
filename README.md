@@ -121,7 +121,7 @@ so an agent can't go around you. If Strata isn't open, the relay just says so.
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
-| <kbd>⌘\\</kbd> | Split the data viewer |
+| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any channel |
 | <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
 | <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
 | <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
