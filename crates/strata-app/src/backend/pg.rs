@@ -13,11 +13,11 @@ use strata_db::{ConnectParams, Db, Secret};
 use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
-use strata_core::agent::{Access, AgentSession, Proposal, Resolution, SessionStatus};
+use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
-use strata_core::console::QueryOutcome;
+use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
@@ -443,6 +443,26 @@ impl Backend for PgBackend {
         Ok(sessions::to_session(&session, session.created))
     }
 
+    fn withdraw_session(&self, session_id: &str, agent: &AgentKind) -> Result<SessionStatus> {
+        let unknown = || anyhow!("Unknown session {session_id}.");
+        let session = self.sessions.get(session_id).filter(|s| s.agent == agent.tag()).ok_or_else(unknown)?;
+        super::agent_connection(&self.agent_access(), &session.connection).map_err(|_| unknown())?;
+        let current = sessions::to_session(&session, 0).status;
+        if !current.is_open() {
+            bail!("This session is already {}.", current.label());
+        }
+        self.sessions.set_status(session_id, &SessionStatus::Withdrawn)?;
+        Ok(SessionStatus::Withdrawn)
+    }
+
+    fn agent_read(&self, connection: &str, sql: &str) -> Result<ResultSet> {
+        super::agent_connection(&self.agent_access(), connection)?;
+        super::only_reads(sql)?;
+        let (_, params) = self.connection(connection)?;
+        // Not recorded: the console history is the user's.
+        super::rows_of(self.db.run_sql(&params, sql)?)
+    }
+
     fn agent_access(&self) -> Vec<AgentAccessEntry> {
         self.store
             .list()
@@ -606,6 +626,66 @@ mod tests {
         // Refused proposals leave nothing behind; the history is newest first.
         let sessions = backend.agent_sessions().unwrap();
         assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["stale", "applied"]);
+
+        // ---- the MCP tools agents call, over the same backend
+        use crate::mcp::tools;
+        let agent = strata_core::agent::AgentKind::Codex;
+        let call = |name: &str, args: serde_json::Value| {
+            let args = args.as_object().cloned().unwrap_or_default();
+            tools::call(&backend, &agent, name, &args).expect("a known tool")
+        };
+        let history = backend.query_history().len();
+        let tables = call("list_tables", serde_json::json!({ "connection": "live" })).unwrap();
+        assert!(
+            tables["tables"].as_array().unwrap().iter().any(|t| t["schema"] == "strata_app" && t["name"] == "users" && t["kind"] == "table"),
+            "{tables}"
+        );
+        let users = call("describe_table", serde_json::json!({ "connection": "live", "table": "strata_app.users" })).unwrap();
+        assert_eq!(users["table"], "strata_app.users");
+        assert_eq!(users["columns"][0], serde_json::json!({ "name": "id", "type": "integer", "nullable": false, "default": null, "primary_key": true }));
+        assert_eq!(users["columns"][1]["primary_key"], false);
+        assert!(users["indexes"][0].as_str().unwrap().contains("users_pkey"));
+        let err = call("describe_table", serde_json::json!({ "connection": "live", "table": "nope" })).unwrap_err();
+        assert!(err.contains("No table or view named “nope”"), "{err}");
+
+        let rows = call("query", serde_json::json!({ "connection": "live", "sql": "SELECT id, repeat('x', 600) AS wide FROM strata_app.users ORDER BY id", "limit": 2 })).unwrap();
+        assert_eq!((rows["row_count"].clone(), rows["more_rows"].clone()), (2.into(), true.into()));
+        assert_eq!(rows["rows"][0][0], "1");
+        assert_eq!(rows["rows"][0][1].as_str().unwrap().chars().count(), strata_mcp::VALUE_CHARS + 1, "cut, with an ellipsis");
+        let err = call("query", serde_json::json!({ "connection": "live", "sql": "DELETE FROM strata_app.users WHERE id = 2" })).unwrap_err();
+        assert!(err.contains("propose_changes"), "{err}");
+        assert_eq!(backend.query_history().len(), history, "agent reads stay out of the console history");
+
+        // Prod is read-only for agents: a proposal there is blocked.
+        backend.set_agent_access("live-prod", Access::Read).unwrap();
+        let err = call(
+            "propose_changes",
+            serde_json::json!({ "connection": "live-prod", "task": "t", "message": "m",
+                "statements": [{ "sql": "DELETE FROM strata_app.users WHERE id = 1", "summary": "s" }] }),
+        )
+        .unwrap_err();
+        assert!(err.contains("reading only"), "{err}");
+        let proposed = call(
+            "propose_changes",
+            serde_json::json!({ "connection": "live", "task": "t", "message": "m",
+                "statements": [{ "sql": "DELETE FROM strata_app.users WHERE id = 1", "summary": "s" }] }),
+        )
+        .unwrap();
+        assert_eq!((proposed["status"].as_str(), proposed["changes"][0]["rows"].as_u64()), (Some("pending"), Some(1)));
+        let id = proposed["session_id"].clone();
+        // Another agent can't see or take back this session.
+        let other = tools::call(&backend, &strata_core::agent::AgentKind::Cursor, "withdraw_session", serde_json::json!({ "session_id": id }).as_object().unwrap());
+        assert!(other.unwrap().unwrap_err().contains("Unknown session"));
+        assert_eq!(call("get_session", serde_json::json!({ "session_id": id })).unwrap()["status"], "pending");
+        assert_eq!(call("withdraw_session", serde_json::json!({ "session_id": id })).unwrap()["status"], "withdrawn");
+        assert_eq!(call("get_session", serde_json::json!({ "session_id": id })).unwrap()["status"], "withdrawn");
+        assert!(call("withdraw_session", serde_json::json!({ "session_id": id })).unwrap_err().contains("already withdrawn"));
+        assert_eq!(emails(), "1=U1@EXAMPLE.COM,2=U2@EXAMPLE.COM,3=u3@example.com,4=theirs", "agents never write");
+
+        // Closed to agents: the connection and its sessions are unknown.
+        backend.set_agent_access("live", Access::None).unwrap();
+        assert!(call("list_tables", serde_json::json!({ "connection": "live" })).unwrap_err().contains("Unknown connection"));
+        assert!(call("get_session", serde_json::json!({ "session_id": id })).unwrap_err().contains("Unknown session"));
         std::fs::remove_dir_all(dir).ok();
     }
 

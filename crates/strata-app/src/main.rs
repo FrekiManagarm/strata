@@ -8,9 +8,11 @@
 //! - [`ui`]: design tokens and shared components
 //! - [`views`]: one GPUI entity per screen
 //! - [`app`]: the window (routing, overlays, shortcuts, channels, navigator)
+//! - [`mcp`]: the MCP server agents reach through `strata mcp`
 
 mod app;
 mod backend;
+mod mcp;
 mod ui;
 mod views;
 
@@ -52,7 +54,11 @@ fn main() {
             gpui_kit::init(cx);
             ui::theme::install(cx);
             match pg {
-                Some(pg) => backend::install(pg, cx),
+                Some(pg) => {
+                    backend::install(pg, cx);
+                    // Agents only ever reach real connections, never the mock's.
+                    mcp::start(backend::get(cx), cx);
+                }
                 None => backend::install(MockBackend::new(), cx),
             }
 
