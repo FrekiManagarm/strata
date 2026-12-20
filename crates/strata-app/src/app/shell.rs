@@ -288,10 +288,10 @@ impl Workspace {
         .when(conn.read_only(), |d| {
             d.child(div().flex().items_center().gap(px(5.)).text_color(c(RED_SOFT)).child(icon(IconName::Lock, 10., RED_SOFT)).child("READ-ONLY"))
         })
-        .child(div().ml_auto().flex_none().child(if self.route == Route::Graph {
-            "CLICK A ROW TO RECENTER · ⌫ BACK"
-        } else {
-            "⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD"
+        .child(div().ml_auto().flex_none().child(match self.route {
+            Route::Graph => "CLICK A ROW TO RECENTER · ⌫ BACK",
+            Route::Agents => "APPLY ⌘↵ · ⌘K PALETTE",
+            _ => "⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD",
         }))
     }
 }

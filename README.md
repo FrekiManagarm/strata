@@ -41,7 +41,7 @@ Strata sits between them and Postgres:
 </tr>
 <tr>
 <td><b>Agent review.</b> Each agent session shows its message and the exact rows it wants to delete or change.
-Pick which changes to keep, then apply or reject. Per-connection access: None, Read or Draft.</td>
+Pick which changes to keep, then apply or reject. Per-connection access: Off, Read or Draft (prod never goes past Read).</td>
 <td><b>SQL console.</b> Editor with highlighting, result grid, query plan and history.
 Writes typed here are intercepted and turned into drafts.</td>
 </tr>

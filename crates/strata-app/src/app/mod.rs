@@ -766,9 +766,9 @@ impl Render for Workspace {
             Overlay::Connection(e) => e.clone().into(),
             Overlay::Apply(e) => e.clone().into(),
         });
-        // The data viewer draws its own module, or two when split (the
-        // navigator makes room for the second one).
-        let own_modules = matches!(self.route, Route::Data | Route::Graph) && !self.show_welcome;
+        // The data viewer, the graph and the agent review draw their own
+        // modules (the data viewer two when split: the navigator makes room).
+        let own_modules = matches!(self.route, Route::Data | Route::Graph | Route::Agents) && !self.show_welcome;
         let split = own_modules && self.data.read(cx).is_split();
         let show_navigator = self.navigator_open && self.route == Route::Data && !self.show_welcome && !split;
 
