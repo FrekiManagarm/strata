@@ -79,6 +79,16 @@ contexts HUD (`⌃Tab`) works like Alt-Tab: the workspace keeps the last six
 navigator places (`navigator::Place`, by node id) and picks the highlighted
 one when `⌃` is released (`on_modifiers_changed` on the root view).
 
+## Relations graph
+
+`views/graph.rs` shows one row with the rows it points at and the rows
+pointing at it, through single-column foreign keys (`strata_core::graph`).
+`Backend::row_graph` does it in one call: `strata_db::introspect::row_graph`
+reads the row, follows each outgoing key to its parent, and for each
+incoming key counts the referencing rows and fetches the first three, each
+titled like the inspector does (`graph::title_column`). Composite keys are
+left out. The graph keeps a trail of centered rows for ← Back and ⌫.
+
 ## Data grid
 
 - **Pages.** `TableQuery` fetches 500 rows at a time (`page_sql` asks for 501

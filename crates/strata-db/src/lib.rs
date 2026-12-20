@@ -302,6 +302,18 @@ impl Db {
         })
     }
 
+    /// The row `key` of `table` with its parents and children through
+    /// foreign keys (the relations graph).
+    pub fn row_graph(&self, params: &ConnectParams, table: &TableRef, key: &str) -> Result<strata_core::graph::RowGraph> {
+        let session = self.session(params);
+        let (table, key) = (table.clone(), key.to_string());
+        self.run(async move {
+            let session = session.await?;
+            let client = session.lock().await;
+            introspect::row_graph(&client, &table, &key).await
+        })
+    }
+
     /// Side effects of deleting the rows in `changes` (cascades, rows that
     /// would block the delete…), per row.
     pub fn preview_apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<Vec<(RowKey, String)>> {
