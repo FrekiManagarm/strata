@@ -106,6 +106,9 @@ pub trait Backend: Send + Sync + 'static {
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData>;
     /// Rows in other tables pointing at the row `key` of `table`.
     fn references(&self, table: &TableRef, key: &str) -> Result<Vec<Reference>>;
+    /// The row `key` of `table` with the rows it points at and the rows
+    /// pointing at it (the relations graph).
+    fn row_graph(&self, table: &TableRef, key: &str) -> Result<strata_core::graph::RowGraph>;
     /// Side effects of applying `changes`, for the confirmation dialog.
     fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview>;
     /// Run `changes` in one transaction.

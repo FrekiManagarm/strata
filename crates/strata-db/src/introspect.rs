@@ -3,7 +3,8 @@
 use std::collections::BTreeMap;
 
 use strata_core::catalog::{Badge, CatalogNode, NodeKind};
-use strata_core::sql::ident;
+use strata_core::graph::{self, CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, Parent, RowGraph};
+use strata_core::sql::{ident, quote};
 use strata_core::table::{Column, ColumnKind, Reference, RowKey, TableRef};
 use tokio_postgres::Client;
 
@@ -373,6 +374,144 @@ pub async fn references(client: &Client, table: &TableRef, key: &str) -> Result<
         });
     }
     Ok(out)
+}
+
+/// The single-column primary key of `columns`, if it has one.
+fn single_pk(columns: &[Column]) -> Option<&Column> {
+    let mut pk = columns.iter().filter(|c| c.primary_key);
+    match (pk.next(), pk.next()) {
+        (Some(c), None) => Some(c),
+        _ => None,
+    }
+}
+
+/// Up to `limit` rows of `table` where `column = value`, as graph rows:
+/// their key and title. `None` when the table has no single-column key.
+async fn graph_rows(client: &Client, table: &TableRef, column: &Column, value: &str, limit: usize) -> Result<Option<Vec<GraphRow>>> {
+    let columns = table_columns(client, table).await?;
+    let Some(pk) = single_pk(&columns) else {
+        return Ok(None);
+    };
+    let title = graph::title_column(&columns).map(|i| &columns[i]).unwrap_or(pk);
+    let sql = format!(
+        "SELECT {}::text, {}::text FROM {} WHERE {} = $1::text::{} LIMIT {limit}",
+        ident(&pk.name),
+        ident(&title.name),
+        table.sql(),
+        ident(&column.name),
+        column.sql_type
+    );
+    let rows = client.query(&sql, &[&value]).await?;
+    Ok(Some(
+        rows.iter()
+            .map(|r| {
+                let key: Option<String> = r.get(0);
+                let key = key.unwrap_or_default();
+                let title: Option<String> = r.get(1);
+                GraphRow {
+                    table: table.clone(),
+                    title: title.filter(|t| !t.is_empty()).unwrap_or_else(|| key.clone()),
+                    key,
+                }
+            })
+            .collect(),
+    ))
+}
+
+/// The row `key` of `table` with the rows it points at and, per foreign key
+/// pointing at it, how many rows do and the first few. Composite keys are
+/// left out.
+pub async fn row_graph(client: &Client, table: &TableRef, key: &str) -> Result<RowGraph> {
+    let columns = table_columns(client, table).await?;
+    let pk = single_pk(&columns).ok_or_else(|| Error::Refused(format!("{table} needs a single-column primary key")))?;
+    let select = columns.iter().map(|c| format!("{}::text", ident(&c.name))).collect::<Vec<_>>().join(", ");
+    let row = client
+        .query_opt(
+            &format!("SELECT {select} FROM {} WHERE {} = $1::text::{}", table.sql(), ident(&pk.name), pk.sql_type),
+            &[&key],
+        )
+        .await?
+        .ok_or_else(|| Error::Refused(format!("no row of {table} with {} = {key}", pk.name)))?;
+    let values: Vec<Option<String>> = (0..columns.len()).map(|i| row.get(i)).collect();
+    let title = graph::title_column(&columns)
+        .and_then(|i| values[i].clone())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| key.to_string());
+    let fields = columns
+        .iter()
+        .zip(&values)
+        .take(CENTER_FIELDS)
+        .map(|(c, v)| (c.name.clone(), v.clone().unwrap_or_else(|| "NULL".into())))
+        .collect();
+    let mut sql = vec![format!("select * from {} where {} = {};", table.sql(), ident(&pk.name), quote(key))];
+
+    // Parents: single-column foreign keys out of this row.
+    let outgoing = client
+        .query(
+            "SELECT n.nspname::text, c.relname::text,
+                    ARRAY(SELECT a.attname::text FROM unnest(k.conkey) WITH ORDINALITY u(attnum, ord)
+                          JOIN pg_attribute a ON a.attrelid = k.conrelid AND a.attnum = u.attnum ORDER BY u.ord),
+                    ARRAY(SELECT a.attname::text FROM unnest(k.confkey) WITH ORDINALITY u(attnum, ord)
+                          JOIN pg_attribute a ON a.attrelid = k.confrelid AND a.attnum = u.attnum ORDER BY u.ord)
+             FROM pg_constraint k JOIN pg_class c ON c.oid = k.confrelid JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE k.contype = 'f' AND k.conrelid = to_regclass($1)
+             ORDER BY 1, 2",
+            &[&table.sql()],
+        )
+        .await?;
+    let mut parents = vec![];
+    for r in &outgoing {
+        let (cols, ref_cols): (Vec<String>, Vec<String>) = (r.get(2), r.get(3));
+        let ([col], [ref_col]) = (cols.as_slice(), ref_cols.as_slice()) else {
+            continue;
+        };
+        let Some(value) = columns.iter().position(|c| c.name == *col).and_then(|i| values[i].clone()) else {
+            continue;
+        };
+        let parent = TableRef::new(r.get::<_, String>(0), r.get::<_, String>(1)).on(&table.connection);
+        let parent_columns = table_columns(client, &parent).await?;
+        let Some(ref_column) = parent_columns.iter().find(|c| c.name == *ref_col) else {
+            continue;
+        };
+        sql.push(format!("select * from {} where {} = {};", parent.sql(), ident(ref_col), quote(&value)));
+        if let Some(row) = graph_rows(client, &parent, ref_column, &value, 1).await?.and_then(|rows| rows.into_iter().next()) {
+            parents.push(Parent { column: col.clone(), row });
+        }
+    }
+
+    // Children: foreign keys pointing at this row's key.
+    let mut children = vec![];
+    if let Ok((pk, incoming)) = incoming_keys(client, table).await {
+        for fk in incoming {
+            let source = fk.source.clone().on(&table.connection);
+            let count = count_referencing(client, &fk, &pk, key).await?;
+            let column = table_columns(client, &source).await?.into_iter().find(|c| c.name == fk.column);
+            let rows = match (&column, count) {
+                (Some(column), 1..) => graph_rows(client, &source, column, key, CHILD_ROWS).await?.unwrap_or_default(),
+                _ => vec![],
+            };
+            sql.push(format!("select * from {} where {} = {} limit {CHILD_ROWS};", source.sql(), ident(&fk.column), quote(key)));
+            children.push(Children {
+                table: source,
+                column: fk.column,
+                count,
+                rows,
+            });
+        }
+    }
+
+    Ok(RowGraph {
+        center: GraphRow {
+            table: table.clone(),
+            key: key.to_string(),
+            title,
+        },
+        key_column: pk.name.clone(),
+        fields,
+        parents,
+        children,
+        sql,
+    })
 }
 
 /// What deleting each row in `keys` would do elsewhere, one level deep.

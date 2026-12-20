@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::DataView;
+use super::{DataEvent, DataView};
 use super::tabs::Side;
 use strata_core::catalog;
 use strata_core::json;
@@ -184,16 +184,11 @@ impl DataView {
     /// The text column whose value titles the row: the one picked, else a
     /// `name`, `title` or `label` column, else the first text column.
     fn title_column_index(&self, columns: &[Column]) -> Option<usize> {
-        let candidates: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].kind == ColumnKind::Text).collect();
-        let picked = self.title_column.as_ref().and_then(|n| candidates.iter().copied().find(|&i| columns[i].name == *n));
-        picked
-            .or_else(|| {
-                candidates.iter().copied().find(|&i| {
-                    let n = columns[i].name.to_lowercase();
-                    ["name", "title", "label"].iter().any(|k| n == *k || n.ends_with(&format!("_{k}")))
-                })
-            })
-            .or_else(|| candidates.first().copied())
+        let picked = self
+            .title_column
+            .as_ref()
+            .and_then(|n| (0..columns.len()).find(|&i| columns[i].kind == ColumnKind::Text && columns[i].name == *n));
+        picked.or_else(|| strata_core::graph::title_column(columns))
     }
 
     /// Use the next text column as the title.
@@ -523,6 +518,21 @@ impl DataView {
                                 .child(icon(IconName::Copy, 12., TEXT))
                                 .child("Copy as JSON")
                                 .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
+                        )
+                        .child(
+                            chip("insp-graph")
+                                .child(icon(IconName::Network, 12., TEXT))
+                                .child("Graph")
+                                .tooltip(tip("This row's parents and children, through foreign keys"))
+                                .on_click(cx.listener({
+                                    let key = key.clone();
+                                    move |this, _, _, cx| {
+                                        cx.emit(DataEvent::OpenGraph {
+                                            table: this.table.clone(),
+                                            key: key.clone(),
+                                        })
+                                    }
+                                })),
                         )
                         .when(read_only.is_none(), |d| {
                             d.child(

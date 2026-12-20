@@ -23,6 +23,8 @@ pub enum PaletteAction {
     /// Load this SQL in the console and run it.
     RunQuery(String),
     RefreshSchema,
+    Switchboard,
+    RecentContexts,
 }
 
 pub enum PaletteEvent {
@@ -208,6 +210,8 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
             "",
             PaletteAction::Navigate(Route::Agents),
         ),
+        action("Switchboard", "Every connection".into(), "›", "⌘O", PaletteAction::Switchboard),
+        action("Recent contexts", "Where you were".into(), "›", "⌃Tab", PaletteAction::RecentContexts),
         action("Refresh schema", "Explorer".into(), "↻", "", PaletteAction::RefreshSchema),
     ]);
     items
