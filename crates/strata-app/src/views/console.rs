@@ -189,7 +189,7 @@ impl ConsoleView {
                     .font_family(mono())
                     .text_size(px(12.))
                     .child(
-                        div().flex().flex_none().h(px(34.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(
+                        div().flex().flex_none().h(px(30.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(
                             rs.columns.iter().map(|col| {
                                 div()
                                     .w(px(result_width(col)))
@@ -396,11 +396,11 @@ impl ConsoleView {
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("history")
-            .w(px(300.))
+            .w(px(248.))
             .flex_none()
             .h_full()
-            .px(px(10.))
-            .py(px(14.))
+            .px(px(8.))
+            .py(px(10.))
             .border_l_1()
             .border_color(c(DIVIDER))
             .bg(c(PANEL))
@@ -408,7 +408,7 @@ impl ConsoleView {
             .flex_col()
             .gap(px(2.))
             .overflow_y_scrollbar()
-            .child(div().px(px(8.)).pb(px(8.)).child(lab("History")))
+            .child(div().px(px(6.)).pb(px(4.)).child(lab("History")))
             .children(self.history.iter().map(|h| {
                 let on = self.active_history.as_deref() == Some(&h.id);
                 let detail_color = match h.status {
@@ -421,9 +421,9 @@ impl ConsoleView {
                     .id(SharedString::from(format!("hist-{}", h.id)))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(5.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .bg(if on { c(ITEM_SEL) } else { ca(0) })
@@ -443,14 +443,15 @@ impl ConsoleView {
                         cx.notify();
                     }))
             }))
-            .child(div().px(px(8.)).pt(px(16.)).pb(px(8.)).child(lab("Saved")))
+            .child(div().px(px(6.)).pt(px(12.)).pb(px(4.)).child(lab("Saved")))
             .children(self.saved.iter().map(|name| {
                 div()
                     .id(SharedString::from(format!("saved-{name}")))
-                    .px(px(10.))
-                    .py(px(8.))
+                    .px(px(8.))
+                    .py(px(5.))
                     .rounded(px(6.))
                     .cursor_pointer()
+                    .text_size(px(12.5))
                     .text_color(c(CELL))
                     .hover(|s| s.bg(c(ITEM_HOVER)))
                     .child(name.clone())
@@ -494,7 +495,7 @@ impl Render for ConsoleView {
                     .gap(px(6.))
                     .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
                     .when(self.running, |d| {
-                        d.child(btn("cancel-query", "Cancel").h(px(30.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
+                        d.child(btn("cancel-query", "Cancel").h(px(28.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     })
                     .child(
                         seg_group()
@@ -506,9 +507,9 @@ impl Render for ConsoleView {
                             .primary()
                             .icon(IconName::Play)
                             .label(if self.running { "RUNNING…  ⌘↵" } else { "RUN  ⌘↵" })
-                            .h(px(32.))
-                            .px(px(16.))
-                            .rounded(px(16.))
+                            .h(px(28.))
+                            .px(px(14.))
+                            .rounded(px(14.))
                             .font_family(mono())
                             .text_size(px(11.))
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
@@ -528,11 +529,12 @@ impl Render for ConsoleView {
                     let on = self.tab == tab;
                     div()
                         .id(label)
-                        .h(px(38.))
+                        .h(px(32.))
                         .px(px(10.))
                         .flex()
                         .items_center()
                         .cursor_pointer()
+                        .text_size(px(12.5))
                         .border_b_2()
                         .border_color(if on { c(STRONG) } else { ca(0) })
                         .text_color(c(if on { STRONG } else { SUBTLE }))
@@ -566,21 +568,13 @@ impl Render for ConsoleView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .h(px(240.))
-                                    .px(px(18.))
-                                    .py(px(14.))
+                                    .h(px(200.))
+                                    .px(px(6.))
+                                    .py(px(8.))
                                     .bg(c(PANEL))
                                     .border_b_1()
                                     .border_color(c(DIVIDER))
-                                    .child(
-                                        div().size_full().py(px(10.)).rounded(px(12.)).bg(c(PANEL)).border_1().border_color(c(CONTROL)).child(
-                                            Editor::new(&self.editor)
-                                                .appearance(false)
-                                                .h_full()
-                                                .font_family(mono())
-                                                .text_size(px(13.)),
-                                        ),
-                                    ),
+                                    .child(Editor::new(&self.editor).appearance(false).h_full().font_family(mono()).text_size(px(13.))),
                             )
                             .child(tabs)
                             .child(self.render_results(cx)),
@@ -603,7 +597,7 @@ fn result_width(c: &Column) -> f32 {
 fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
     div()
         .flex()
-        .h(px(30.))
+        .h(px(28.))
         .children(row.values.iter().zip(columns).map(|(v, col)| {
             let (t, color) = match v {
                 None => (SharedString::from("NULL"), FAINT),
