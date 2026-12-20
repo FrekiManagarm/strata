@@ -18,42 +18,65 @@ fn literal(value: Option<&str>) -> String {
     if number { value.to_string() } else { quote(value) }
 }
 
-/// The coding agents Strata knows how to present.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The agent behind a session, from the name its MCP client gives.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AgentKind {
     ClaudeCode,
     Codex,
     Cursor,
+    /// Any other MCP client, by the name it gave.
+    Other(String),
 }
 
+/// Longest client name kept for an unknown agent.
+const OTHER_NAME_CHARS: usize = 40;
+
 impl AgentKind {
-    /// How a session file names the agent.
-    pub fn tag(self) -> &'static str {
+    const KNOWN: [AgentKind; 3] = [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Cursor];
+
+    /// How a session file names the agent: a known tag, or the client's
+    /// own name.
+    pub fn tag(&self) -> &str {
         match self {
             AgentKind::ClaudeCode => "claude-code",
             AgentKind::Codex => "codex",
             AgentKind::Cursor => "cursor",
+            AgentKind::Other(name) => name,
         }
     }
 
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        [AgentKind::ClaudeCode, AgentKind::Codex, AgentKind::Cursor].into_iter().find(|a| a.tag() == tag)
+    pub fn from_tag(tag: &str) -> Self {
+        Self::KNOWN.into_iter().find(|a| a.tag() == tag).unwrap_or_else(|| AgentKind::Other(tag.to_string()))
     }
 
-    pub fn name(self) -> &'static str {
+    /// The agent behind an MCP client, from the `clientInfo.name` it sends
+    /// (`claude-code`, `codex-mcp-client`, `cursor-vscode`…).
+    pub fn from_client(name: &str) -> Self {
+        let name = name.trim();
+        let lower = name.to_ascii_lowercase();
+        if let Some(known) = Self::KNOWN.into_iter().find(|a| lower.starts_with(a.tag())) {
+            return known;
+        }
+        let name: String = name.chars().filter(|c| !c.is_control()).take(OTHER_NAME_CHARS).collect();
+        AgentKind::Other(if name.is_empty() { "Unknown agent".into() } else { name })
+    }
+
+    pub fn name(&self) -> &str {
         match self {
             AgentKind::ClaudeCode => "Claude Code",
             AgentKind::Codex => "Codex",
             AgentKind::Cursor => "Cursor",
+            AgentKind::Other(name) => name,
         }
     }
 
     /// Two letters shown in the agent's badge.
-    pub fn initials(self) -> &'static str {
+    pub fn initials(&self) -> String {
         match self {
-            AgentKind::ClaudeCode => "CC",
-            AgentKind::Codex => "CX",
-            AgentKind::Cursor => "CU",
+            AgentKind::ClaudeCode => "CC".into(),
+            AgentKind::Codex => "CX".into(),
+            AgentKind::Cursor => "CU".into(),
+            AgentKind::Other(name) => name.chars().filter(|c| c.is_alphanumeric()).take(2).collect::<String>().to_uppercase(),
         }
     }
 }
@@ -166,6 +189,8 @@ pub enum SessionStatus {
     /// Approved, but rows changed since the agent proposed: nothing was
     /// written, the agent has to read again and propose again.
     Stale,
+    /// Taken back by the agent before the user decided.
+    Withdrawn,
 }
 
 impl SessionStatus {
@@ -176,7 +201,13 @@ impl SessionStatus {
             SessionStatus::Applied => "applied",
             SessionStatus::Rejected(_) => "rejected",
             SessionStatus::Stale => "stale",
+            SessionStatus::Withdrawn => "withdrawn",
         }
+    }
+
+    /// Still waiting for the user: the agent may take it back.
+    pub fn is_open(&self) -> bool {
+        matches!(self, SessionStatus::Pending | SessionStatus::Blocked)
     }
 }
 
@@ -332,8 +363,20 @@ mod tests {
         }
         assert_eq!(Access::from_tag(" Draft "), Access::Draft);
         assert_eq!(Access::from_tag("write"), Access::None, "unknown is none");
-        assert_eq!(AgentKind::from_tag("codex"), Some(AgentKind::Codex));
-        assert_eq!(AgentKind::from_tag("nope"), None);
+        assert_eq!(AgentKind::from_tag("codex"), AgentKind::Codex);
+        assert_eq!(AgentKind::from_tag("Zed"), AgentKind::Other("Zed".into()));
+        assert_eq!(AgentKind::from_tag(AgentKind::Other("Zed".into()).tag()), AgentKind::Other("Zed".into()));
+    }
+
+    #[test]
+    fn agents_are_known_by_their_client_name() {
+        assert_eq!(AgentKind::from_client("claude-code"), AgentKind::ClaudeCode);
+        assert_eq!(AgentKind::from_client("codex-mcp-client"), AgentKind::Codex);
+        assert_eq!(AgentKind::from_client("Cursor-VSCode"), AgentKind::Cursor);
+        let zed = AgentKind::from_client(" zed\u{7} ");
+        assert_eq!((zed.name(), zed.initials().as_str()), ("zed", "ZE"));
+        assert_eq!(AgentKind::from_client("  "), AgentKind::Other("Unknown agent".into()));
+        assert_eq!(AgentKind::from_client(&"x".repeat(100)).name().len(), 40);
     }
 
     #[test]
