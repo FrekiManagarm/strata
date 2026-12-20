@@ -41,7 +41,7 @@ Strata sits between them and Postgres:
 </tr>
 <tr>
 <td><b>Agent review.</b> Each agent session shows its message and the exact rows it wants to delete or change.
-Pick which changes to keep, then apply or reject. Per-connection access: None, Read or Draft.</td>
+Pick which changes to keep, then apply or reject. Per-connection access: Off, Read or Draft (prod never goes past Read).</td>
 <td><b>SQL console.</b> Editor with highlighting, result grid, query plan and history.
 Writes typed here are intercepted and turned into drafts.</td>
 </tr>
@@ -117,12 +117,15 @@ so an agent can't go around you. If Strata isn't open, the relay just says so.
 | Keys | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Command palette |
-| <kbd>⌘P</kbd> | Jump to table |
+| <kbd>⌘P</kbd> | Filter the navigator's tables |
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
-| <kbd>⌘\\</kbd> | Split the data viewer |
-| <kbd>⌘B</kbd> | Widen or narrow the rail |
+| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any channel |
+| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
+| <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
+| <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
+| <kbd>⌘B</kbd> | Show or hide the navigator |
 | <kbd>Esc</kbd> | Close the overlay, cancel the edit |
 
 ## How it's built

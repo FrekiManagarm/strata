@@ -530,12 +530,7 @@ impl CommandTarget for VectorsView {
 impl Render for VectorsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("Vector explorer"))
-            .child(mono_text(
-                format!("{} · {} vector(1536) · 12,480 rows", self.table, self.column),
-                12.,
-                SUBTLE,
-            ))
+            .child(screen_title(format!("{} · {} vector(1536) · 12,480 rows", self.table, self.column), "Vector explorer"))
             .child(div().ml_auto().child(text("HNSW index · text-embedding-3-small", 12., SUBTLE)));
 
         let result = self.result.clone();

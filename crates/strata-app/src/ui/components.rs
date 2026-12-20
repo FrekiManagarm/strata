@@ -50,6 +50,17 @@ pub fn lab(text: impl AsRef<str>) -> Div {
         .child(SharedString::from(text.as_ref().to_uppercase()))
 }
 
+/// A screen's title block: a mono caption above a 22px title.
+pub fn screen_title(caption: impl AsRef<str>, title: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .min_w_0()
+        .child(lab(caption))
+        .child(div().font_family(mono()).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(title.into()))
+}
+
 /// A white module: 16px radius and a thin ring, the design's main surface.
 pub fn module() -> Div {
     div()
@@ -58,6 +69,11 @@ pub fn module() -> Div {
         .border_1()
         .border_color(c(BORDER))
         .overflow_hidden()
+}
+
+/// An environment LED.
+pub fn led(color: u32, size: f32) -> Div {
+    div().flex_none().size(px(size)).rounded_full().bg(c(color))
 }
 
 /// A mono text span.
