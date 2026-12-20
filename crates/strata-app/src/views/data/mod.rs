@@ -969,7 +969,7 @@ impl Render for DataView {
             div()
                 .flex_1()
                 .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element()
         } else if self.data.is_none() {
             div().flex_1().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element()
@@ -990,7 +990,7 @@ impl Render for DataView {
             .child(self.render_filters(cx))
             .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(c(DIVIDER)).child(body))
             .children(pending_sql.map(|s| {
-                div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().bg(c(PANEL)).child(sql_text(s)))
+                div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().child(sql_text(s)))
             }))
             .child(self.render_footer(cx))
             .into_any_element()

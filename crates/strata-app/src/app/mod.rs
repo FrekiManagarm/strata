@@ -122,6 +122,11 @@ impl Workspace {
     fn dev_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match std::env::var("STRATA_DEV_OPEN").ok().as_deref() {
             Some("connection") => self.open_connection(window, cx),
+            Some("palette") => self.open_palette(window, cx),
+            Some("console") => self.navigate(Route::Console, cx),
+            Some("agents") => self.navigate(Route::Agents, cx),
+            Some("vectors") => self.navigate(Route::Vectors, cx),
+            Some("welcome") => self.set_welcome(true, cx),
             Some(other) => {
                 if let Some(name) = other.strip_prefix("edit:") {
                     self.edit_connection(name.to_string(), window, cx);
@@ -488,7 +493,11 @@ impl Render for Workspace {
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key))
             .child(self.sidebar.clone())
-            .child(div().flex_1().min_w_0().h_full().flex().flex_col().child(screen))
+            .child(
+                div().flex_1().min_w_0().h_full().p(px(10.)).flex().flex_col().child(
+                    module().flex_1().min_h_0().flex().flex_col().child(screen),
+                ),
+            )
             .child(self.update.clone())
             .children(overlay)
     }

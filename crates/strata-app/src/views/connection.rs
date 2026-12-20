@@ -637,7 +637,7 @@ impl ConnectionDialog {
             .p(px(4.))
             .rounded(px(10.))
             .border_1()
-            .border_color(c(0x23252B))
+            .border_color(c(LINE))
             .bg(c(MODAL))
             .shadow_lg()
             .font_family(sans())
@@ -749,8 +749,8 @@ impl ConnectionDialog {
                     .py(px(6.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(if missing_host { ca(0xEB575799) } else { c(0x23252B) })
-                    .bg(c(BG))
+                    .border_color(if missing_host { ca(0xE5352B99) } else { c(LINE) })
+                    .bg(c(WELL))
                     .font_family(mono())
                     .text_size(px(13.5))
                     .child(engine_button)
@@ -821,7 +821,7 @@ impl ConnectionDialog {
                             .child(
                                 div()
                                     .w(px(12.))
-                                    .text_color(c(if *ok { GREEN } else { 0xEB8A8A }))
+                                    .text_color(c(if *ok { GREEN } else { RED_SOFT }))
                                     .child(if *ok { "✓" } else { "✕" }),
                             )
                             .child(*rule)
@@ -1177,7 +1177,7 @@ impl ConnectionDialog {
                     .rounded(px(10.))
                     .border_1()
                     .border_color(c(DIVIDER))
-                    .bg(c(BG))
+                    .bg(c(WELL))
                     .child(
                         div()
                             .w(px(56.))
@@ -1215,7 +1215,7 @@ impl ConnectionDialog {
                                             .rounded_full()
                                             .bg(c(tint))
                                             .border_2()
-                                            .border_color(c(BG)),
+                                            .border_color(c(PANEL)),
                                     ),
                             ),
                     )
@@ -1256,7 +1256,7 @@ impl ConnectionDialog {
                                     .items_center()
                                     .justify_center()
                                     .rounded_full()
-                                    .bg(ca(if ok { 0x62C07324 } else { 0xE2B34024 }))
+                                    .bg(ca(if ok { GREEN_WASH } else { YELLOW_WASH }))
                                     .text_color(c(if ok { GREEN } else { YELLOW }))
                                     .text_size(px(10.))
                                     .child(if ok { "✓" } else { "!" }),
@@ -1363,7 +1363,7 @@ impl ConnectionDialog {
                 |(i, (state, meta))| {
                     let (fg, ring, bg) = match state {
                         Step::Done => (TEXT, GREEN, Some(GREEN)),
-                        Step::Failed => (0xEB8A8A, RED, Some(RED)),
+                        Step::Failed => (RED_SOFT, RED, Some(RED)),
                         Step::Running => (STRONG, ACCENT2, None),
                         Step::Pending => (DIM, CONTROL, None),
                     };
@@ -1397,7 +1397,7 @@ impl ConnectionDialog {
                                 .border_1()
                                 .border_color(c(ring))
                                 .when_some(bg, |d, bg| d.bg(c(bg)))
-                                .text_color(c(BG))
+                                .text_color(c(0xFFFFFF))
                                 .text_size(px(10.))
                                 .child(mark),
                         )
@@ -1415,10 +1415,10 @@ impl ConnectionDialog {
                         .py(px(9.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(ca(0xEB575759))
-                        .bg(ca(0xEB57570F))
+                        .border_color(ca(RED_EDGE))
+                        .bg(ca(RED_WASH))
                         .line_height(rems(1.45))
-                        .child(mono_text(message.clone(), 11.5, 0xEB8A8A))
+                        .child(mono_text(message.clone(), 11.5, RED_SOFT))
                         .child(text(step_fix(*step), 12., CELL)),
                 ),
                 _ => None,
@@ -1505,7 +1505,7 @@ fn section_label(label: &'static str, help: &'static str) -> impl IntoElement {
         .flex()
         .items_baseline()
         .gap(px(8.))
-        .child(text(label, 12., CELL).font_weight(FontWeight::MEDIUM).flex_none())
+        .child(lab(label))
         .child(text(help, 11.5, DIM).min_w_0().truncate())
 }
 

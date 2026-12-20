@@ -179,7 +179,7 @@ impl AgentsView {
             .flex_none()
             .rounded(px(10.))
             .border_1()
-            .border_color(c(if on && pending { 0x24263A } else { DIVIDER }))
+            .border_color(c(if on && pending { INK } else { DIVIDER }))
             .bg(c(PANEL))
             .opacity(if on || !pending { 1. } else { 0.55 })
             .child(
@@ -202,7 +202,7 @@ impl AgentsView {
                             .border_1()
                             .border_color(c(if on { ACCENT_SOFT } else { FAINT }))
                             .bg(if on { c(ACCENT_SOFT) } else { ca(0) })
-                            .text_color(c(BG))
+                            .text_color(c(0xFFFFFF))
                             .text_size(px(11.))
                             .when(pending, |d| d.cursor_pointer())
                             .child(if on { "✓" } else { "" })
@@ -237,9 +237,9 @@ impl AgentsView {
                                 let el = div().w(px(*w)).flex_none().flex().items_center().gap(px(6.)).px(px(14.));
                                 match cell {
                                     Cell::Diff { from, to } => el
-                                        .child(div().text_color(c(GONE)).line_through().child(from.clone()))
+                                        .child(div().text_color(c(DIFF_OLD)).line_through().child(from.clone()))
                                         .child(div().text_color(c(GONE)).child("→"))
-                                        .child(div().text_color(c(ACCENT_SOFT)).child(to.clone())),
+                                        .child(div().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(to.clone())),
                                     Cell::Plain(v) => el.child(
                                         div()
                                             .text_color(c(if is_delete { SUBTLE } else { TEXT }))
@@ -273,7 +273,7 @@ impl AgentsView {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .children(self.error.clone().map(|e| notice(0xEB57570F, Some(0xEB575759)).child(text(e, 13., RED_SOFT))))
+            .children(self.error.clone().map(|e| notice(RED_WASH, Some(RED_EDGE)).child(text(e, 13., RED_SOFT))))
             .child(
                 div()
                     .flex()
@@ -305,13 +305,13 @@ impl AgentsView {
                             .flex_col()
                             .gap(px(4.))
                             .min_w_0()
-                            .child(text("Agent message", 12., SUBTLE))
+                            .child(lab("Agent message"))
                             .child(div().line_height(rems(1.6)).text_color(c(TEXT)).child(session.message.clone())),
                     ),
             )
             .when(session.status == SessionStatus::Blocked, |el| {
                 el.child(
-                    notice(0xEB57570D, Some(0xEB575759))
+                    notice(RED_WASH, Some(RED_EDGE))
                         .gap(px(8.))
                         .child(
                             div()
@@ -336,7 +336,7 @@ impl AgentsView {
             })
             .children(changes)
             .when(applied && !session.changes.is_empty(), |el| {
-                el.child(notice(0x62C07314, None).child(text(
+                el.child(notice(GREEN_WASH, None).child(text(
                     "Applied in one transaction. The agent got the confirmation.",
                     13.,
                     GREEN_SOFT,
@@ -344,7 +344,7 @@ impl AgentsView {
             })
             .children(match &session.status {
                 SessionStatus::Rejected(message) => Some(
-                    notice(0x121317FF, None).child(
+                    notice(0xF4F4F0FF, None).child(
                         div()
                             .text_color(c(CELL))
                             .child(format!("Rejected. Your message was sent back to the agent: “{message}”")),
@@ -513,7 +513,7 @@ impl AgentsView {
             .flex_col()
             .gap(px(2.))
             .overflow_y_scrollbar()
-            .child(div().px(px(8.)).pb(px(8.)).child(text("Waiting for your review", 12., SUBTLE)))
+            .child(div().px(px(8.)).pb(px(8.)).child(lab("Waiting for your review")))
             .children(sessions)
             .child(
                 div()
@@ -526,7 +526,7 @@ impl AgentsView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(text("Agent access (MCP)", 12., SUBTLE))
+                    .child(lab("Agent access (MCP)"))
                     .children(access)
                     .child(text(
                         "In draft mode, agent writes land here and nothing runs until you approve. A prod database can never be opened to agent writes.",

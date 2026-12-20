@@ -190,7 +190,7 @@ impl Render for SidePane {
         let body: AnyElement = match (&self.data, &self.error) {
             (_, Some(err)) => div()
                 .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 12.5, RED_SOFT)))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 12.5, RED_SOFT)))
                 .into_any_element(),
             (None, None) => div().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element(),
             (Some(data), None) if data.rows.is_empty() => {
@@ -236,7 +236,7 @@ impl Render for SidePane {
                                     div()
                                         .px(px(4.))
                                         .rounded(px(3.))
-                                        .bg(ca(0x8B93E824))
+                                        .bg(ca(ACCENT_WASH))
                                         .text_color(c(ACCENT2))
                                         .font_family(sans())
                                         .text_size(px(9.))
