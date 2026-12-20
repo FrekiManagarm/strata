@@ -80,6 +80,8 @@ pub struct Workspace {
     /// `STRATA_DEV_OPEN=recent`: show the recent contexts once the catalog
     /// is in (debug builds, for screenshots).
     dev_recent: bool,
+    /// `STRATA_DEV_OPEN=split`: split the data viewer once the catalog is in.
+    dev_split: bool,
     update: Entity<UpdateNotice>,
     _subscriptions: Vec<Subscription>,
 }
@@ -128,6 +130,7 @@ impl Workspace {
             overlay: None,
             recent: vec![],
             dev_recent: false,
+            dev_split: false,
             update,
             _subscriptions: subscriptions,
         };
@@ -145,6 +148,7 @@ impl Workspace {
             Some("connection") => self.open_connection(window, cx),
             Some("palette") => self.open_palette(window, cx),
             Some("switchboard") => self.open_switchboard(window, cx),
+            Some("split") => self.dev_split = true,
             // The recent list fills as you move; show the HUD once the
             // catalog has loaded.
             Some("recent") => self.dev_recent = true,
@@ -418,6 +422,9 @@ impl Workspace {
                 let pending = self.open_when_loaded.take();
                 let first = first_table(&catalog, pending.as_deref(), None, None);
                 self.data.update(cx, |v, cx| v.set_catalog(catalog.clone(), cx));
+                if !empty && std::mem::take(&mut self.dev_split) {
+                    self.data.update(cx, |v, cx| v.handle_command(Command::ToggleSplit, window, cx));
+                }
                 // The console starts on the navigator's connection.
                 if self.console.read(cx).connection().is_empty()
                     && let Some(ctx) = self.navigator.read(cx).context()
@@ -728,7 +735,11 @@ impl Render for Workspace {
             Overlay::Connection(e) => e.clone().into(),
             Overlay::Apply(e) => e.clone().into(),
         });
-        let show_navigator = self.navigator_open && self.route == Route::Data && !self.show_welcome;
+        // The data viewer draws its own module, or two when split (the
+        // navigator makes room for the second one).
+        let own_modules = self.route == Route::Data && !self.show_welcome;
+        let split = own_modules && self.data.read(cx).is_split();
+        let show_navigator = self.navigator_open && own_modules && !split;
 
         div()
             .id("workspace")
@@ -753,7 +764,11 @@ impl Render for Workspace {
                     .flex()
                     .gap(px(10.))
                     .when(show_navigator, |d| d.child(self.navigator.clone()))
-                    .child(module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)),
+                    .child(if own_modules {
+                        div().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
+                    } else {
+                        module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
+                    }),
             )
             .child(self.render_status(cx))
             .child(self.update.clone())

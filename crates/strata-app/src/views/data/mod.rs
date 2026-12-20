@@ -277,6 +277,11 @@ impl DataView {
     }
 
     /// The table in the focused pane, once one is open.
+    /// Two panes side by side: the view draws its own two modules.
+    pub fn is_split(&self) -> bool {
+        self.side.is_some() && self.tabs.split()
+    }
+
     pub fn current_table(&self) -> Option<&TableRef> {
         if self.blank {
             return None;
@@ -954,7 +959,7 @@ impl CommandTarget for DataView {
 impl Render for DataView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blank {
-            return div()
+            let empty = div()
                 .id("data-empty")
                 .test_support()
                 .size_full()
@@ -966,6 +971,7 @@ impl Render for DataView {
                 .child(text("No table open", 14., STRONG))
                 .child(text("Pick a table in the explorer, or press ⌘K to search for one.", 13., SUBTLE))
                 .into_any_element();
+            return module().size_full().child(empty).into_any_element();
         }
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
@@ -983,7 +989,7 @@ impl Render for DataView {
             .then(|| self.pending_sql())
             .flatten();
 
-        div()
+        let screen = div()
             .size_full()
             .flex()
             .flex_col()
@@ -995,7 +1001,8 @@ impl Render for DataView {
                 div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().child(sql_text(s)))
             }))
             .child(self.render_footer(cx))
-            .into_any_element()
+            .into_any_element();
+        self.render_split(screen, cx)
     }
 }
 
