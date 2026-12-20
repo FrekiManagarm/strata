@@ -2,7 +2,7 @@
 //!
 //! [`Workspace`] is the root view. It owns one entity per screen and the
 //! navigator, draws the shell around them (the header band with one channel
-//! per connection, the status band at the bottom, see [`shell`]), hosts the
+//! per connection, see [`shell`]), hosts the
 //! overlays (palette, switchboard, recent contexts, connection dialog, apply
 //! confirmation) and routes keyboard [`Command`]s.
 //!
@@ -802,7 +802,6 @@ impl Render for Workspace {
                         module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
                     }),
             )
-            .child(self.render_status(cx))
             .child(self.update.clone())
             .children(overlay)
     }

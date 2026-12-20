@@ -1,7 +1,6 @@
 //! The shell around the screens: the header band (one channel per saved
 //! connection, `⌃1–9`, the screen switch, the recent contexts and the
-//! switchboard) and the status band at the
-//! bottom (where you are, and the keys worth knowing).
+//! switchboard).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -248,50 +247,6 @@ impl Workspace {
                         this.navigate(route, cx);
                     }))
                 })
-        }))
-    }
-
-    pub(super) fn render_status(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let band = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(18.))
-            .h(px(34.))
-            .px(px(14.))
-            .rounded(px(12.))
-            .bg(c(BAND))
-            .font_family(mono())
-            .text_size(px(10.5))
-            .text_color(c(MUTED));
-        let catalog = self.navigator.read(cx).catalog().clone();
-        let context = self.navigator.read(cx).context().filter(|_| !self.show_welcome);
-        let conn = context
-            .as_ref()
-            .and_then(|ctx| catalog::connections(&catalog).into_iter().find(|c| c.name() == ctx.connection));
-        let (Some(ctx), Some(conn)) = (context, conn) else {
-            return band
-                .child(div().flex().items_center().gap(px(8.)).child(led(FAINT, 7.)).child("NO CHANNEL"))
-                .child("PASSWORDS GO TO THE SYSTEM KEYCHAIN · STRATA NEVER READS .ENV FILES")
-                .child(div().ml_auto().child("⌘O SWITCHBOARD · ⌘K PALETTE"));
-        };
-        let place = [Some(ctx.connection.clone()), ctx.database, ctx.schema].into_iter().flatten().collect::<Vec<_>>().join(" / ");
-        band.child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .child(led(env_color(conn.environment), 7.))
-                .child(conn.environment.tag().to_uppercase()),
-        )
-        .child(div().truncate().child(place))
-        .when(conn.read_only(), |d| {
-            d.child(div().flex().items_center().gap(px(5.)).text_color(c(RED_SOFT)).child(icon(IconName::Lock, 10., RED_SOFT)).child("READ-ONLY"))
-        })
-        .child(div().ml_auto().flex_none().child(match self.route {
-            Route::Graph => "CLICK A ROW TO RECENTER · ⌫ BACK",
-            Route::Agents => "APPLY ⌘↵ · ⌘K PALETTE",
-            _ => "⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD",
         }))
     }
 }

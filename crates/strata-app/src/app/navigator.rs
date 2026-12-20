@@ -115,8 +115,7 @@ impl Navigator {
         &self.catalog
     }
 
-    /// Where the navigator is, by name, for the header channels and the
-    /// status band.
+    /// Where the navigator is, by name, for the header channels.
     pub fn context(&self) -> Option<Context3> {
         let scope = self.scope()?;
         Some(Context3 {
