@@ -14,7 +14,7 @@ use gpui_kit::*;
 
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::DataView;
+use super::{DataEvent, DataView};
 use super::tabs::Side;
 use strata_core::catalog;
 use strata_core::json;
@@ -184,16 +184,11 @@ impl DataView {
     /// The text column whose value titles the row: the one picked, else a
     /// `name`, `title` or `label` column, else the first text column.
     fn title_column_index(&self, columns: &[Column]) -> Option<usize> {
-        let candidates: Vec<usize> = (0..columns.len()).filter(|&i| columns[i].kind == ColumnKind::Text).collect();
-        let picked = self.title_column.as_ref().and_then(|n| candidates.iter().copied().find(|&i| columns[i].name == *n));
-        picked
-            .or_else(|| {
-                candidates.iter().copied().find(|&i| {
-                    let n = columns[i].name.to_lowercase();
-                    ["name", "title", "label"].iter().any(|k| n == *k || n.ends_with(&format!("_{k}")))
-                })
-            })
-            .or_else(|| candidates.first().copied())
+        let picked = self
+            .title_column
+            .as_ref()
+            .and_then(|n| (0..columns.len()).find(|&i| columns[i].kind == ColumnKind::Text && columns[i].name == *n));
+        picked.or_else(|| strata_core::graph::title_column(columns))
     }
 
     /// Use the next text column as the title.
@@ -335,7 +330,7 @@ impl DataView {
                     .font_family(mono())
                     .text_size(px(11.5))
                     .child(div().text_color(c(SUBTLE)).child(self.table.name.clone()))
-                    .child(div().text_color(c(0x3A3D45)).child("·"))
+                    .child(div().text_color(c(FAINT)).child("·"))
                     .child(div().truncate().text_color(c(CELL)).child(key_label)),
             )
             .when(data.single_key().is_some(), |d| {
@@ -375,7 +370,7 @@ impl DataView {
             badges.push((format!("{nulls} NULL"), MUTED, HOVER, false));
         }
         if !drafted.is_empty() {
-            badges.push((format!("{} edited", drafted.len()), ACCENT_SOFT, 0x5E6AD229, true));
+            badges.push((format!("{} edited", drafted.len()), ACCENT_SOFT, ACCENT_WASH, true));
         }
         if !references.is_empty() {
             let n = references.len();
@@ -395,7 +390,7 @@ impl DataView {
                 .gap(px(6.))
                 .rounded(px(6.))
                 .border_1()
-                .border_color(c(0x23252B))
+                .border_color(c(LINE))
                 .text_color(c(TEXT))
                 .cursor_pointer()
                 .hover(|s| s.bg(c(CHIP_HOVER)))
@@ -490,10 +485,10 @@ impl DataView {
                         .py(px(9.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(ca(0xEB575759))
-                        .bg(ca(0xEB57570F))
+                        .border_color(ca(RED_EDGE))
+                        .bg(ca(RED_WASH))
                         .text_size(px(12.))
-                        .text_color(c(0xEB8A8A))
+                        .text_color(c(RED_SOFT))
                         .child(div().flex_1().child("Marked for deletion. It goes away when you apply."))
                         .when(read_only.is_none(), |d| {
                             d.child(
@@ -524,6 +519,21 @@ impl DataView {
                                 .child("Copy as JSON")
                                 .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
                         )
+                        .child(
+                            chip("insp-graph")
+                                .child(icon(IconName::Network, 12., TEXT))
+                                .child("Graph")
+                                .tooltip(tip("This row's parents and children, through foreign keys"))
+                                .on_click(cx.listener({
+                                    let key = key.clone();
+                                    move |this, _, _, cx| {
+                                        cx.emit(DataEvent::OpenGraph {
+                                            table: this.table.clone(),
+                                            key: key.clone(),
+                                        })
+                                    }
+                                })),
+                        )
                         .when(read_only.is_none(), |d| {
                             d.child(
                                 div()
@@ -535,7 +545,7 @@ impl DataView {
                                     .justify_center()
                                     .rounded(px(6.))
                                     .border_1()
-                                    .border_color(c(0x23252B))
+                                    .border_color(c(LINE))
                                     .text_color(c(MUTED))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(RED)))
@@ -560,7 +570,7 @@ impl DataView {
                                 .flex()
                                 .items_center()
                                 .rounded(px(5.))
-                                .bg(ca(0x5E6AD224))
+                                .bg(ca(ACCENT_WASH))
                                 .text_color(c(ACCENT_SOFT))
                                 .child("Editing"),
                         )
@@ -616,7 +626,7 @@ impl DataView {
                     let group = Group::of(col);
                     if last_group != Some(group) {
                         last_group = Some(group);
-                        rows.push(text(group.label(), 11., DIM).font_weight(FontWeight::MEDIUM).px(px(16.)).pt(px(14.)).pb(px(4.)).into_any_element());
+                        rows.push(lab(group.label()).px(px(16.)).pt(px(14.)).pb(px(4.)).into_any_element());
                     }
                     rows.push(self.render_field(i, col, stored, &shown, &drafted, deleted, editor, changed(i, cx), cx));
                 }
@@ -664,7 +674,7 @@ impl DataView {
                             .rounded(px(10.))
                             .border_1()
                             .border_color(c(BORDER))
-                            .bg(c(BG))
+                            .bg(c(WELL))
                             .child(
                                 div()
                                     .flex()
@@ -696,7 +706,7 @@ impl DataView {
                                             .gap(px(6.))
                                             .rounded(px(6.))
                                             .border_1()
-                                            .border_color(c(0x23252B))
+                                            .border_color(c(LINE))
                                             .text_color(c(TEXT))
                                             .cursor_pointer()
                                             .hover(|s| s.bg(c(CHIP_HOVER)))
@@ -780,7 +790,7 @@ impl DataView {
         let value = &shown.values[i];
         let value_el: AnyElement = match editor.and_then(|e| e.field(i)) {
             Some(FieldEditor::Choice { options, value, .. }) => seg_group()
-                .border_color(if is_changed { ca(0x8B93E88C) } else { c(CONTROL) })
+                .border_color(if is_changed { ca(ACCENT_EDGE) } else { c(CONTROL) })
                 .children(options.iter().map(|opt| {
                     let o = opt.clone();
                     seg(SharedString::from(format!("choice-{i}-{opt}")), opt.clone(), value == opt).on_click(cx.listener(move |this, _, _, cx| {
@@ -795,7 +805,7 @@ impl DataView {
                 .h(px(30.))
                 .font_family(mono())
                 .text_size(px(12.))
-                .when(is_changed, |i| i.border_color(ca(0x8B93E88C)))
+                .when(is_changed, |i| i.border_color(ca(ACCENT_EDGE)))
                 .into_any_element(),
             Some(FieldEditor::Json { editor: state, .. }) => {
                 let lines = state.read(cx).value().lines().count().max(1);
@@ -804,12 +814,12 @@ impl DataView {
                     .h(px((lines as f32 * 19.5 + 20.).clamp(96., 300.)))
                     .py(px(10.))
                     .rounded(px(6.))
-                    .bg(c(BG))
+                    .bg(c(WELL))
                     .border_1()
                     .border_color(if error.is_some() {
-                        ca(0xEB575799)
+                        ca(0xE5352B99)
                     } else if is_changed {
-                        ca(0x8B93E88C)
+                        ca(ACCENT_EDGE)
                     } else {
                         c(CONTROL)
                     })
@@ -936,9 +946,9 @@ impl DataView {
 /// `PK` or `UQ` next to a key column's name.
 fn key_badge(col: &Column) -> Option<Div> {
     let (label, fg, bg) = if col.primary_key {
-        ("PK", YELLOW, 0xE2B34029)
+        ("PK", YELLOW, YELLOW_WASH)
     } else if col.unique {
-        ("UQ", ACCENT2, 0x8B93E829)
+        ("UQ", ACCENT2, ACCENT_WASH)
     } else {
         return None;
     };

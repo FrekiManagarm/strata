@@ -230,6 +230,11 @@ impl Backend for PgBackend {
         Ok(self.db.references(&params, table, key)?)
     }
 
+    fn row_graph(&self, table: &TableRef, key: &str) -> Result<strata_core::graph::RowGraph> {
+        let (_, params) = self.connection(&table.connection)?;
+        Ok(self.db.row_graph(&params, table, key)?)
+    }
+
     fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview> {
         let (_, params) = self.connection(&table.connection)?;
         Ok(ApplyPreview {

@@ -58,9 +58,9 @@ pub enum DataEvent {
     Navigate(Route),
     /// Show the Apply confirmation for the current changeset.
     ConfirmApply,
-    /// The table in the focused pane changed (the sidebar highlights it).
+    /// The table in the focused pane changed (the navigator highlights it).
     CurrentTable(TableRef),
-    /// Scope the schema panel (picked in the breadcrumb): a connection name,
+    /// Scope the navigator (picked in the breadcrumb): a connection name,
     /// then optional database and schema node ids.
     Scope {
         connection: String,
@@ -68,9 +68,13 @@ pub enum DataEvent {
         schema: Option<String>,
     },
     OpenPalette,
-    /// Open a table the way the sidebar does (vector tables go to the
+    /// Open a table the way the navigator does (vector tables go to the
     /// vector explorer).
     OpenTable { table: TableRef, vector: bool },
+    /// Show or hide the navigator (the header's toggle).
+    ToggleNavigator,
+    /// Show the relations graph of row `key` of `table` (the inspector).
+    OpenGraph { table: TableRef, key: RowKey },
 }
 
 /// What a left-pane tab keeps while another tab is shown.
@@ -275,6 +279,23 @@ impl DataView {
     }
 
     /// The table in the focused pane, once one is open.
+    /// Open `table` on the row where `key_column = key` (back from the
+    /// relations graph): the WHERE filter narrows the grid to it, and the
+    /// inspector shows it.
+    pub fn open_row(&mut self, table: TableRef, key_column: &str, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_table(table, window, cx);
+        let condition = format!("{} = {}", strata_core::sql::ident(key_column), strata_core::sql::quote(&key));
+        self.where_input.update(cx, |input, cx| input.set_value(condition.clone(), window, cx));
+        self.apply_where(condition, cx);
+        self.inspector_open = true;
+        self.select(key, cx);
+    }
+
+    /// Two panes side by side: the view draws its own two modules.
+    pub fn is_split(&self) -> bool {
+        self.side.is_some() && self.tabs.split()
+    }
+
     pub fn current_table(&self) -> Option<&TableRef> {
         if self.blank {
             return None;
@@ -952,7 +973,7 @@ impl CommandTarget for DataView {
 impl Render for DataView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blank {
-            return div()
+            let empty = div()
                 .id("data-empty")
                 .test_support()
                 .size_full()
@@ -964,12 +985,13 @@ impl Render for DataView {
                 .child(text("No table open", 14., STRONG))
                 .child(text("Pick a table in the explorer, or press ⌘K to search for one.", 13., SUBTLE))
                 .into_any_element();
+            return module().size_full().child(empty).into_any_element();
         }
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
                 .flex_1()
                 .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element()
         } else if self.data.is_none() {
             div().flex_1().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element()
@@ -981,7 +1003,7 @@ impl Render for DataView {
             .then(|| self.pending_sql())
             .flatten();
 
-        div()
+        let screen = div()
             .size_full()
             .flex()
             .flex_col()
@@ -990,10 +1012,11 @@ impl Render for DataView {
             .child(self.render_filters(cx))
             .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(c(DIVIDER)).child(body))
             .children(pending_sql.map(|s| {
-                div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().bg(c(PANEL)).child(sql_text(s)))
+                div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().child(sql_text(s)))
             }))
             .child(self.render_footer(cx))
-            .into_any_element()
+            .into_any_element();
+        self.render_split(screen, cx)
     }
 }
 

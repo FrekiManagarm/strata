@@ -207,7 +207,7 @@ impl VectorsView {
             let color = if self.color_by_source {
                 ca((source_color(&p.source) << 8) | 0x88)
             } else {
-                c(0x33353D)
+                c(CONTROL)
             };
             div()
                 .absolute()
@@ -258,7 +258,7 @@ impl VectorsView {
             vec![
                 ("Neighbors".into(), ACCENT2, ACCENT2),
                 ("Outdated source".into(), BG, YELLOW),
-                ("Other chunks".into(), 0x33353D, 0x33353D),
+                ("Other chunks".into(), CONTROL, CONTROL),
             ]
         };
         // The detail card opens to the left of points on the right half.
@@ -269,7 +269,7 @@ impl VectorsView {
             .flex_1()
             .min_h(px(420.))
             .overflow_hidden()
-            .bg(c(BG))
+            .bg(c(SHEET))
             .opacity(if self.busy { 0.4 } else { 1. })
             .children(cloud)
             .children(neighbors)
@@ -294,8 +294,8 @@ impl VectorsView {
                     .py(px(12.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(c(0x22242B))
-                    .bg(ca(0x0E0F12F0))
+                    .border_color(c(LINE))
+                    .bg(ca(0xFFFFFFF0))
                     .shadow_lg()
                     .flex()
                     .flex_col()
@@ -353,7 +353,7 @@ impl VectorsView {
                             .items_center()
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(c(0x22242B))
+                            .border_color(c(LINE))
                             .bg(c(PANEL))
                             .text_color(c(CELL))
                             .cursor_pointer()
@@ -407,8 +407,8 @@ impl VectorsView {
                     .p(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(c(0x2A2C40))
-                    .bg(c(0x0F1018))
+                    .border_color(ca(ACCENT_EDGE))
+                    .bg(ca(ACCENT_WASH))
                     .child(div().text_color(c(ACCENT_SOFT)).font_weight(FontWeight::MEDIUM).child("Diagnosis"))
                     .child(div().text_size(px(12.5)).line_height(rems(1.5)).text_color(c(CELL)).child(diagnosis))
                     .when(outdated > 0 || !self.excluded_sources.is_empty(), |el| {
@@ -422,7 +422,7 @@ impl VectorsView {
                                     .items_center()
                                     .rounded(px(6.))
                                     .border_1()
-                                    .border_color(c(0x2A2C40))
+                                    .border_color(ca(ACCENT_EDGE))
                                     .text_color(c(ACCENT_SOFT))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(c(CHIP_HOVER)))
@@ -507,7 +507,7 @@ impl VectorsView {
                             .text_size(px(12.))
                             .text_color(c(ACCENT2))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(c(0xB4BAF2)))
+                            .hover(|s| s.text_color(c(ACCENT)))
                             .child(open_label)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(VectorsEvent::Navigate(Route::Data)))),
                     ),
@@ -530,12 +530,7 @@ impl CommandTarget for VectorsView {
 impl Render for VectorsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("Vector explorer"))
-            .child(mono_text(
-                format!("{} · {} vector(1536) · 12,480 rows", self.table, self.column),
-                12.,
-                SUBTLE,
-            ))
+            .child(screen_title(format!("{} · {} vector(1536) · 12,480 rows", self.table, self.column), "Vector explorer"))
             .child(div().ml_auto().child(text("HNSW index · text-embedding-3-small", 12., SUBTLE)));
 
         let result = self.result.clone();
@@ -543,7 +538,7 @@ impl Render for VectorsView {
         let body: AnyElement = match (&self.error, &result, &current) {
             (Some(err), _, _) => div()
                 .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element(),
             (None, Some(result), Some(cur)) => div()
                 .flex_1()

@@ -4,10 +4,13 @@ use std::ops::Range;
 
 use gpui_kit::*;
 
-use super::theme::{ACCENT2, c};
+use super::theme::c;
+
+/// Keyword tint on the dark SQL panels.
+const KEYWORD: u32 = 0xFF8A4C;
 use strata_core::sql::KEYWORDS;
 
-/// `sql` as styled text, keywords in the accent color. Keywords inside
+/// `sql` as styled text for a dark panel, keywords in a light accent. Keywords inside
 /// string literals or after a `.` (`public.users`) stay plain.
 pub fn sql_text(sql: impl Into<SharedString>) -> StyledText {
     let sql: SharedString = sql.into();
@@ -30,7 +33,7 @@ pub fn sql_text(sql: impl Into<SharedString>) -> StyledText {
             let after_dot = start > 0 && bytes[start - 1] == b'.';
             if !after_dot && KEYWORDS.contains(&&sql[start..i]) {
                 let style = HighlightStyle {
-                    color: Some(c(ACCENT2)),
+                    color: Some(c(KEYWORD)),
                     ..Default::default()
                 };
                 highlights.push((start..i, style));
