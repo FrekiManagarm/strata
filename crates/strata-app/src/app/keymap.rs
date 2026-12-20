@@ -24,6 +24,10 @@ pub enum Command {
     ToggleNavigator,
     /// `⌃1`…`⌃9`: switch to the nth connection channel (0-based).
     Channel(usize),
+    /// `⌘O`: the switchboard, every connection by environment.
+    Switchboard,
+    /// `⌃Tab` (`⌃⇧Tab` backwards): step through the recent contexts.
+    Recent { back: bool },
     /// `⌘P`: jump to a table (the navigator's filter).
     JumpToTable,
     /// `⌘E`: open the SQL console.
@@ -37,12 +41,14 @@ pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
     let cmd = keystroke.modifiers.platform;
     let ctrl = keystroke.modifiers.control && !cmd && !keystroke.modifiers.alt;
     match keystroke.key.as_str() {
+        "tab" if ctrl => Some(Command::Recent { back: keystroke.modifiers.shift }),
         k if ctrl && k.len() == 1 && ("1"..="9").contains(&k) => Some(Command::Channel(k.parse::<usize>().ok()? - 1)),
         "k" if cmd => Some(Command::TogglePalette),
         "escape" => Some(Command::Dismiss),
         "s" if cmd => Some(Command::Apply),
         "enter" if cmd => Some(Command::Submit),
         "b" if cmd => Some(Command::ToggleNavigator),
+        "o" if cmd => Some(Command::Switchboard),
         "p" if cmd => Some(Command::JumpToTable),
         "e" if cmd => Some(Command::OpenConsole),
         "\\" if cmd => Some(Command::ToggleSplit),
@@ -63,5 +69,14 @@ mod tests {
         assert_eq!(key("ctrl-0"), None);
         assert_eq!(key("1"), None);
         assert_eq!(key("cmd-b"), Some(Command::ToggleNavigator));
+    }
+
+    #[test]
+    fn switching_contexts() {
+        let key = |s: &'static str| command_for(&Keystroke::parse(s).unwrap());
+        assert_eq!(key("cmd-o"), Some(Command::Switchboard));
+        assert_eq!(key("ctrl-tab"), Some(Command::Recent { back: false }));
+        assert_eq!(key("ctrl-shift-tab"), Some(Command::Recent { back: true }));
+        assert_eq!(key("tab"), None);
     }
 }

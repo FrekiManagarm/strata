@@ -1,5 +1,6 @@
 //! The shell around the screens: the header band (one channel per saved
-//! connection, `⌃1–9`, and the screen switch) and the status band at the
+//! connection, `⌃1–9`, the screen switch, the recent contexts and the
+//! switchboard) and the status band at the
 //! bottom (where you are, and the keys worth knowing).
 
 use gpui_kit::assets::IconName;
@@ -93,6 +94,48 @@ impl Workspace {
                     ),
             )
             .child(self.render_screens(cx))
+            .child(
+                div()
+                    .id("recent-contexts")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(36.))
+                    .px(px(12.))
+                    .rounded(px(10.))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ca(0xFFFFFF99)))
+                    .when(self.show_welcome, |d| d.opacity(0.4))
+                    .child(lab("Recent").text_color(c(MUTED)))
+                    .child(kbd("⌃"))
+                    .child(kbd("Tab"))
+                    .tooltip(tip("Recent contexts  ⌃Tab"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        if !this.show_welcome {
+                            this.open_recent(false, window, cx);
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("switchboard")
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(10.))
+                    .h(px(40.))
+                    .pl(px(14.))
+                    .pr(px(8.))
+                    .rounded(px(12.))
+                    .bg(c(INK))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(0x2A2A27)))
+                    .child(div().font_family(mono()).text_size(px(11.)).text_color(c(0xFFFFFF)).child("SWITCHBOARD"))
+                    .child(kbd("⌘O").bg(c(0x2A2A27)).border_b_0().text_color(c(KEY_EDGE)))
+                    .tooltip(tip("Every connection, by environment"))
+                    .on_click(cx.listener(|this, _, window, cx| this.open_switchboard(window, cx))),
+            )
     }
 
     fn render_channel(&self, i: usize, conn: &ConnectionEntry, on: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -230,7 +273,7 @@ impl Workspace {
             return band
                 .child(div().flex().items_center().gap(px(8.)).child(led(FAINT, 7.)).child("NO CHANNEL"))
                 .child("PASSWORDS GO TO THE SYSTEM KEYCHAIN · STRATA NEVER READS .ENV FILES")
-                .child(div().ml_auto().child("⌘K PALETTE"));
+                .child(div().ml_auto().child("⌘O SWITCHBOARD · ⌘K PALETTE"));
         };
         let place = [Some(ctx.connection.clone()), ctx.database, ctx.schema].into_iter().flatten().collect::<Vec<_>>().join(" / ");
         band.child(
@@ -245,6 +288,6 @@ impl Workspace {
         .when(conn.read_only(), |d| {
             d.child(div().flex().items_center().gap(px(5.)).text_color(c(RED_SOFT)).child(icon(IconName::Lock, 10., RED_SOFT)).child("READ-ONLY"))
         })
-        .child(div().ml_auto().flex_none().child("⌃1–9 CHANNEL · ⌘B NAVIGATOR · ⌘K PALETTE"))
+        .child(div().ml_auto().flex_none().child("⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD"))
     }
 }

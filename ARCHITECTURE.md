@@ -73,8 +73,11 @@ bundle, and with `STRATA_NO_UPDATE_CHECK=1`.
 
 `app::keymap` maps keystrokes to `Command`s in the root view's capture phase
 (inputs would otherwise swallow `Esc` and `⌘↵`). The workspace handles
-`⌘K` and `Esc` on overlays itself and forwards the rest to the active screen
-through the `views::CommandTarget` trait.
+`⌘K`, `⌘O`, `⌃Tab` and `Esc` on overlays itself and forwards the rest to
+the active screen through the `views::CommandTarget` trait. The recent
+contexts HUD (`⌃Tab`) works like Alt-Tab: the workspace keeps the last six
+navigator places (`navigator::Place`, by node id) and picks the highlighted
+one when `⌃` is released (`on_modifiers_changed` on the root view).
 
 ## Data grid
 
