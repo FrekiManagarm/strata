@@ -39,10 +39,10 @@ impl DataView {
 
         let header = div()
             .flex()
-            .h(px(38.))
+            .h(px(36.))
             .bg(c(PANEL))
-            .border_b_1()
-            .border_color(c(BORDER))
+            .border_b(px(1.5))
+            .border_color(c(INK))
             .font_family(mono())
             .text_size(px(12.))
             .child(
@@ -53,8 +53,6 @@ impl DataView {
                     .items_center()
                     .justify_end()
                     .px(px(10.))
-                    .border_r_1()
-                    .border_color(c(DIVIDER))
                     .text_color(c(FAINT))
                     .child("#"),
             )
@@ -74,10 +72,8 @@ impl DataView {
                     .gap(px(4.))
                     .pl(px(14.))
                     .pr(px(6.))
-                    .border_r_1()
-                    .border_color(c(DIVIDER))
-                    .bg(if open { c(0x111218) } else { c(PANEL) })
-                    .when(filtered.is_some(), |d| d.border_b_1().border_color(ca(0x5E6AD28C)))
+                    .bg(if open { c(WELL) } else { c(PANEL) })
+                    .when(filtered.is_some(), |d| d.border_b_1().border_color(ca(ACCENT_EDGE)))
                     .child(
                         div()
                             .id(SharedString::from(format!("th-{}", col.name)))
@@ -98,6 +94,7 @@ impl DataView {
                                 CELL
                             }))
                             .hover(|s| s.text_color(c(STRONG)))
+                            .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .child(col.name.clone())
                             .child(
@@ -253,9 +250,8 @@ impl DataView {
                 .px(px(14.))
                 .overflow_hidden()
                 .border_b_1()
-                .border_r_1()
                 .border_color(c(ROWLINE))
-                .when(is_edited, |d| d.bg(ca(0x5E6AD214)))
+                .when(is_edited, |d| d.bg(ca(ACCENT_WASH)))
                 .text_color(c(color))
                 .child(
                     div()
@@ -338,12 +334,11 @@ impl DataView {
                     .items_center()
                     .justify_end()
                     .px(px(10.))
-                    .bg(if is_selected { c(SEL) } else { c(BG) })
+                    .bg(if is_selected { c(SEL) } else { c(PANEL) })
                     .border_b_1()
-                    .border_r_1()
-                    .border_color(c(DIVIDER))
+                    .border_color(c(ROWLINE))
                     .text_size(px(11.))
-                    .text_color(c(if is_selected { 0xB4BAF2 } else { FAINT }))
+                    .text_color(c(if is_selected { ACCENT } else { FAINT }))
                     .children(mark.map(|m| div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(c(m))))
                     .child((i + 1).to_string()),
             )

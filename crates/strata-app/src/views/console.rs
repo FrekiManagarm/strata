@@ -275,7 +275,7 @@ impl ConsoleView {
             .mx(px(20.))
             .my(px(16.))
             .child(
-                notice(0xEB57570F, Some(0xEB575759))
+                notice(RED_WASH, Some(RED_EDGE))
                     .child(div().text_color(c(RED_SOFT)).font_weight(FontWeight::MEDIUM).child(title))
                     .child(mono_text(format!("ERROR: {}", e.message), 12., TEXT))
                     .children(e.suggestion.clone().map(|(from, to)| {
@@ -292,7 +292,7 @@ impl ConsoleView {
                                     .font_family(mono())
                                     .text_color(c(ACCENT2))
                                     .cursor_pointer()
-                                    .hover(|s| s.text_color(c(0xB4BAF2)))
+                                    .hover(|s| s.text_color(c(ACCENT)))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.apply_suggestion(&from, &to, window, cx)
@@ -318,8 +318,8 @@ impl ConsoleView {
                     .py(px(12.))
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(c(0x2A2C40))
-                    .bg(c(0x0F1018))
+                    .border_color(ca(ACCENT_EDGE))
+                    .bg(ca(ACCENT_WASH))
                     .child(
                         div()
                             .flex_1()
@@ -408,7 +408,7 @@ impl ConsoleView {
             .flex_col()
             .gap(px(2.))
             .overflow_y_scrollbar()
-            .child(div().px(px(8.)).pb(px(8.)).child(text("History", 12., SUBTLE)))
+            .child(div().px(px(8.)).pb(px(8.)).child(lab("History")))
             .children(self.history.iter().map(|h| {
                 let on = self.active_history.as_deref() == Some(&h.id);
                 let detail_color = match h.status {
@@ -443,7 +443,7 @@ impl ConsoleView {
                         cx.notify();
                     }))
             }))
-            .child(div().px(px(8.)).pt(px(16.)).pb(px(8.)).child(text("Saved", 12., SUBTLE)))
+            .child(div().px(px(8.)).pt(px(16.)).pb(px(8.)).child(lab("Saved")))
             .children(self.saved.iter().map(|name| {
                 div()
                     .id(SharedString::from(format!("saved-{name}")))
@@ -483,26 +483,34 @@ impl Render for ConsoleView {
             self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default()
         };
 
+        let on = if self.connection.is_empty() { "default connection".to_string() } else { self.connection.clone() };
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("SQL console"))
-            .child(mono_text("localhost · app_dev", 12., SUBTLE))
-            .child(text("local", 11., GREEN))
+            .child(screen_title(format!("SQL · {on}"), "Console"))
             .child(
                 div()
                     .ml_auto()
                     .flex()
+                    .items_center()
                     .gap(px(6.))
                     .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
                     .when(self.running, |d| {
                         d.child(btn("cancel-query", "Cancel").h(px(30.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
                     })
                     .child(
+                        seg_group()
+                            .child(seg("tab-data", "Data", false).on_click(cx.listener(|_, _, _, cx| cx.emit(ConsoleEvent::Navigate(Route::Data)))))
+                            .child(seg("tab-sql", "SQL", true)),
+                    )
+                    .child(
                         Button::new("run")
                             .primary()
                             .icon(IconName::Play)
-                            .label(if self.running { "Running…  ⌘↵" } else { "Run  ⌘↵" })
-                            .h(px(30.))
-                            .px(px(12.))
+                            .label(if self.running { "RUNNING…  ⌘↵" } else { "RUN  ⌘↵" })
+                            .h(px(32.))
+                            .px(px(16.))
+                            .rounded(px(16.))
+                            .font_family(mono())
+                            .text_size(px(11.))
                             .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
                     ),
             );
@@ -558,17 +566,20 @@ impl Render for ConsoleView {
                             .child(
                                 div()
                                     .flex_none()
-                                    .h(px(220.))
-                                    .py(px(10.))
+                                    .h(px(240.))
+                                    .px(px(18.))
+                                    .py(px(14.))
                                     .bg(c(PANEL))
                                     .border_b_1()
                                     .border_color(c(DIVIDER))
                                     .child(
-                                        Editor::new(&self.editor)
-                                            .appearance(false)
-                                            .h_full()
-                                            .font_family(mono())
-                                            .text_size(px(12.5)),
+                                        div().size_full().py(px(10.)).rounded(px(12.)).bg(c(PANEL)).border_1().border_color(c(CONTROL)).child(
+                                            Editor::new(&self.editor)
+                                                .appearance(false)
+                                                .h_full()
+                                                .font_family(mono())
+                                                .text_size(px(13.)),
+                                        ),
                                     ),
                             )
                             .child(tabs)

@@ -251,7 +251,7 @@ impl DataView {
                                     .justify_center()
                                     .rounded(px(4.))
                                     .border_1()
-                                    .border_color(c(if on { ACCENT } else { 0x3A3D45 }))
+                                    .border_color(c(if on { ACCENT } else { FAINT }))
                                     .when(on, |d| d.bg(c(ACCENT)).child(Icon::new(IconName::Check).size(px(10.)).text_color(c(STRONG)))),
                             )
                             .child(
@@ -337,14 +337,14 @@ impl DataView {
                             .items_center()
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(if p.error.is_some() { ca(0xEB575799) } else { c(LINE) })
-                            .bg(c(BG))
+                            .border_color(if p.error.is_some() { ca(0xE5352B99) } else { c(LINE) })
+                            .bg(c(WELL))
                             .font_family(mono())
                             .text_size(px(12.))
                             .child(div().flex_none().pl(px(9.)).pr(px(4.)).text_color(c(SUBTLE)).child(col.name.clone()))
                             .child(div().flex_1().min_w_0().child(Input::new(&p.condition).appearance(false).h(px(26.)).font_family(mono()).text_size(px(12.)))),
                     )
-                    .children(p.error.clone().map(|e| text(e, 11.5, 0xEB8A8A).mt(px(6.)).ml(px(2.)))),
+                    .children(p.error.clone().map(|e| text(e, 11.5, RED_SOFT).mt(px(6.)).ml(px(2.)))),
             )
             .child(
                 section()
