@@ -442,13 +442,13 @@ impl DataView {
             .into_any_element()
     }
 
-    /// The header strip: breadcrumb, row count, refresh and the actions menu.
+    /// The header: navigator toggle, where the table lives and its name,
+    /// the row count, then pending changes, find, refresh, the actions menu
+    /// and the DATA/SQL switch.
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let stats = self
-            .data
-            .as_ref()
-            .map(|d| format!("{} rows · {}", super::thousands(d.stats.row_estimate), super::bytes(d.stats.size_bytes)))
-            .unwrap_or_default();
+        let rows = self.data.as_ref().map(|d| super::thousands(d.stats.row_estimate)).unwrap_or_else(|| "–".into());
+        let size = self.data.as_ref().map(|d| super::bytes(d.stats.size_bytes));
+        let pending = self.changes.pending_count();
         let spinning = self.loading && !cx.reduce_motion();
         let refresh_icon = Icon::new(IconName::RefreshCw).size(px(14.));
         let refresh_icon: AnyElement = if spinning {
@@ -462,31 +462,112 @@ impl DataView {
         } else {
             refresh_icon.into_any_element()
         };
-        pane_header()
-            .child(self.render_breadcrumb(cx))
-            .child(text(stats, 13., SUBTLE))
+        let (path, title) = self.render_breadcrumb(cx);
+        div()
+            .flex()
+            .flex_none()
+            .items_end()
+            .gap(px(16.))
+            .px(px(18.))
+            .pt(px(16.))
+            .pb(px(14.))
+            .border_b_1()
+            .border_color(c(DIVIDER))
+            .child(
+                icon_btn("toggle-navigator", IconName::PanelLeft)
+                    .tooltip(tip("Navigator  ⌘B"))
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ToggleNavigator))),
+            )
+            .child(div().min_w_0().flex().flex_col().gap(px(4.)).child(path).child(title))
+            .child(
+                div()
+                    .flex_none()
+                    .ml(px(8.))
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(2.))
+                    .child(lab(match &size {
+                        Some(size) => format!("Rows · {size}"),
+                        None => "Rows".into(),
+                    }))
+                    .child(div().font_family(mono()).text_size(px(22.)).font_weight(FontWeight::LIGHT).text_color(c(STRONG)).child(rows)),
+            )
             .children(self.read_only().map(|r| {
                 div()
                     .id("read-only-badge")
                     .test_support()
                     .flex()
+                    .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(22.))
-                    .px(px(8.))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(c(LINE))
-                    .text_size(px(12.))
-                    .text_color(c(MUTED))
-                    .child(Icon::new(IconName::Lock).size(px(12.)))
-                    .child(r.label())
+                    .h(px(28.))
+                    .px(px(10.))
+                    .mb(px(2.))
+                    .rounded(px(14.))
+                    .bg(ca(0xE5352B14))
+                    .font_family(mono())
+                    .text_size(px(10.5))
+                    .text_color(c(RED_SOFT))
+                    .child(Icon::new(IconName::Lock).size(px(11.)))
+                    .child(r.label().to_uppercase())
             }))
+            .child(div().ml_auto())
             .child(
                 div()
-                    .ml_auto()
                     .flex()
+                    .flex_none()
+                    .items_center()
                     .gap(px(6.))
+                    .when(pending > 0, |d| {
+                        d.child(
+                            div()
+                                .id("review-pending")
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .h(px(34.))
+                                .pl(px(12.))
+                                .pr(px(8.))
+                                .rounded(px(17.))
+                                .bg(c(ACCENT))
+                                .text_color(c(0xFFFFFF))
+                                .font_family(mono())
+                                .text_size(px(11.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(c(ACCENT_HOVER)))
+                                .child(div().size(px(6.)).rounded_full().bg(c(0xFFFFFF)))
+                                .child(format!("{pending} PENDING · REVIEW"))
+                                .child(
+                                    div()
+                                        .px(px(5.))
+                                        .h(px(20.))
+                                        .flex()
+                                        .items_center()
+                                        .rounded(px(5.))
+                                        .bg(ca(0x00000038))
+                                        .text_size(px(10.5))
+                                        .child("⌘S"),
+                                )
+                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ConfirmApply))),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("find")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(34.))
+                            .px(px(10.))
+                            .rounded(px(17.))
+                            .bg(c(WELL))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(KEY_BG)))
+                            .child(lab("Find"))
+                            .child(kbd("⌘K"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::OpenPalette))),
+                    )
                     .child(
                         chip_btn("refresh")
                             .child(refresh_icon)
@@ -498,7 +579,12 @@ impl DataView {
                                 }
                             })),
                     )
-                    .child(self.render_menu(cx)),
+                    .child(self.render_menu(cx))
+                    .child(
+                        seg_group()
+                            .child(seg("tab-data", "Data", true))
+                            .child(seg("tab-sql", "SQL", false).on_click(cx.listener(|this, _, _, cx| this.go(Route::Console, cx)))),
+                    ),
             )
     }
 
@@ -594,91 +680,94 @@ impl DataView {
         ])
     }
 
-    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(crumbs) = self.crumbs() else {
+    /// The path above the title (`CONNECTION / DATABASE / SCHEMA`) and the
+    /// table name as the title. Each part opens a list to switch.
+    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
+        let Some(mut crumbs) = self.crumbs() else {
             // Catalog not loaded yet: the plain qualified name.
-            return div()
-                .flex()
-                .font_family(mono())
-                .child(div().text_color(c(MUTED)).child(format!("{}.", self.table.schema)))
-                .child(div().text_color(c(STRONG)).child(self.table.name.clone()))
-                .into_any_element();
+            return (
+                lab(&self.table.schema).into_any_element(),
+                title_text(self.table.name.clone()).into_any_element(),
+            );
         };
-        let last = crumbs.len() - 1;
-        div()
+        let table = crumbs.pop().expect("the table crumb");
+        let last = crumbs.len();
+        let path = div()
             .flex()
             .items_center()
-            .ml(px(-7.))
-            .font_family(mono())
-            .text_size(px(12.5))
+            .ml(px(-5.))
             .children(crumbs.into_iter().enumerate().map(|(i, crumb)| {
-                let popup = Popup::Crumb(i);
-                let open = self.popup == Some(popup);
                 div()
-                    .relative()
                     .flex()
                     .items_center()
-                    .when(i > 0, |d| d.child(div().px(px(1.)).text_color(c(FAINT)).child("/")))
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("crumb-{i}")))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .px(px(7.))
-                            .rounded(px(5.))
-                            .cursor_pointer()
-                            .bg(if open { c(HOVER) } else { ca(0) })
-                            .text_color(c(if i == last { STRONG } else { MUTED }))
-                            .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
-                            .when_some(crumb.dot, |d, dot| d.child(div().size(px(6.)).rounded_full().bg(c(dot))))
-                            .child(crumb.label.clone())
-                            .child(icon(IconName::ChevronDown, 11., DIM))
-                            .tooltip(tip(crumb.kind))
-                            .on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(popup, cx))),
-                    )
-                    .when(open, |d| {
-                        let panel = self
-                            .popup_panel(popup, cx)
-                            .min_w(px(220.))
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .pt(px(6.))
-                                    .pb(px(4.))
-                                    .font_family(sans())
-                                    .text_size(px(11.))
-                                    .text_color(c(SUBTLE))
-                                    .child(crumb.kind),
-                            )
-                            // Long lists (a schema with dozens of tables) scroll
-                            // inside the panel instead of spilling over the grid.
-                            .child(div().id(SharedString::from(format!("crumb-{i}-options"))).max_h(px(330.)).overflow_y_scrollbar().children(
-                                crumb.options.into_iter().enumerate().map(|(j, o)| {
-                                let action = o.action.clone();
-                                div()
-                                    .id(SharedString::from(format!("crumb-{i}-opt-{j}")))
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .h(px(28.))
-                                    .px(px(8.))
-                                    .rounded(px(5.))
-                                    .cursor_pointer()
-                                    .font_family(mono())
-                                    .text_size(px(12.))
-                                    .bg(if o.selected { c(ITEM_SEL) } else { ca(0) })
-                                    .text_color(c(if o.selected { STRONG } else { CELL }))
-                                    .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
-                                    .when_some(o.dot, |d, dot| d.child(div().size(px(6.)).rounded_full().bg(c(dot))))
-                                    .child(o.label)
-                                    .child(div().ml_auto().pl(px(16.)).text_size(px(10.5)).text_color(c(DIM)).child(o.meta))
-                                    .on_click(cx.listener(move |this, _, window, cx| this.run_crumb(action.clone(), window, cx)))
-                            })));
-                        d.child(floating(panel, Anchor::TopLeft))
-                    })
+                    .when(i > 0, |d| d.child(lab("/").px(px(1.))))
+                    .child(self.render_crumb(i, crumb, false, cx))
             }))
+            .into_any_element();
+        let title = div().ml(px(-5.)).child(self.render_crumb(last, table, true, cx)).into_any_element();
+        (path, title)
+    }
+
+    /// One part of the breadcrumb, small (path) or big (title), with its list.
+    fn render_crumb(&self, i: usize, crumb: Crumb, big: bool, cx: &mut Context<Self>) -> AnyElement {
+        let popup = Popup::Crumb(i);
+        let open = self.popup == Some(popup);
+        let label: SharedString = if big { crumb.label.clone().into() } else { crumb.label.to_uppercase().into() };
+        div()
+            .relative()
+            .child(
+                div()
+                    .id(SharedString::from(format!("crumb-{i}")))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(if big { 30. } else { 20. }))
+                    .px(px(5.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .bg(if open { c(HOVER) } else { ca(0) })
+                    .font_family(mono())
+                    .when(big, |d| d.text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
+                    .when(!big, |d| d.text_size(px(10.5)).text_color(c(SUBTLE)))
+                    .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                    .when_some(crumb.dot.filter(|_| !big), |d, dot| d.child(div().size(px(6.)).rounded_full().bg(c(dot))))
+                    .child(label)
+                    .when(big, |d| d.child(icon(IconName::ChevronDown, 12., DIM)))
+                    .tooltip(tip(crumb.kind))
+                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(popup, cx))),
+            )
+            .when(open, |d| {
+                let panel = self
+                    .popup_panel(popup, cx)
+                    .min_w(px(220.))
+                    .child(lab(crumb.kind).px(px(8.)).pt(px(6.)).pb(px(4.)))
+                    // Long lists (a schema with dozens of tables) scroll
+                    // inside the panel instead of spilling over the grid.
+                    .child(div().id(SharedString::from(format!("crumb-{i}-options"))).max_h(px(330.)).overflow_y_scrollbar().children(
+                        crumb.options.into_iter().enumerate().map(|(j, o)| {
+                            let action = o.action.clone();
+                            div()
+                                .id(SharedString::from(format!("crumb-{i}-opt-{j}")))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .h(px(32.))
+                                .px(px(10.))
+                                .rounded(px(8.))
+                                .cursor_pointer()
+                                .font_family(mono())
+                                .text_size(px(12.))
+                                .bg(if o.selected { c(INK) } else { ca(0) })
+                                .text_color(c(if o.selected { 0xFFFFFF } else { TEXT }))
+                                .when(!o.selected, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
+                                .when_some(o.dot, |d, dot| d.child(div().size(px(7.)).rounded_full().bg(c(dot))))
+                                .child(o.label)
+                                .child(div().ml_auto().pl(px(16.)).text_size(px(10.5)).text_color(c(if o.selected { FAINT } else { DIM })).child(o.meta))
+                                .on_click(cx.listener(move |this, _, window, cx| this.run_crumb(action.clone(), window, cx)))
+                        }),
+                    ));
+                d.child(floating(panel, Anchor::TopLeft))
+            })
             .into_any_element()
     }
 
@@ -917,4 +1006,9 @@ fn chip_btn(id: &'static str) -> Stateful<Div> {
         .cursor_pointer()
         .text_color(c(CELL))
         .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
+}
+
+/// The table name as the header's title, before the catalog is loaded.
+fn title_text(name: String) -> Div {
+    div().px(px(5.)).font_family(mono()).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name)
 }
