@@ -73,6 +73,8 @@ pub enum DataEvent {
     OpenTable { table: TableRef, vector: bool },
     /// Show or hide the navigator (the header's toggle).
     ToggleNavigator,
+    /// Show the relations graph of row `key` of `table` (the inspector).
+    OpenGraph { table: TableRef, key: RowKey },
 }
 
 /// What a left-pane tab keeps while another tab is shown.
@@ -277,6 +279,18 @@ impl DataView {
     }
 
     /// The table in the focused pane, once one is open.
+    /// Open `table` on the row where `key_column = key` (back from the
+    /// relations graph): the WHERE filter narrows the grid to it, and the
+    /// inspector shows it.
+    pub fn open_row(&mut self, table: TableRef, key_column: &str, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_table(table, window, cx);
+        let condition = format!("{} = {}", strata_core::sql::ident(key_column), strata_core::sql::quote(&key));
+        self.where_input.update(cx, |input, cx| input.set_value(condition.clone(), window, cx));
+        self.apply_where(condition, cx);
+        self.inspector_open = true;
+        self.select(key, cx);
+    }
+
     /// Two panes side by side: the view draws its own two modules.
     pub fn is_split(&self) -> bool {
         self.side.is_some() && self.tabs.split()

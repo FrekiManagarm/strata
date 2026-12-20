@@ -17,6 +17,7 @@ use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
+use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
@@ -208,6 +209,62 @@ impl Backend for MockBackend {
                 count: user.sessions,
             },
         ])
+    }
+
+    fn row_graph(&self, table: &TableRef, key: &str) -> Result<RowGraph> {
+        if *table != fixtures::users_table() {
+            return Err(no_data(table));
+        }
+        let state = self.state();
+        let user = state
+            .users
+            .iter()
+            .find(|u| u.row.values[0].as_deref() == Some(key))
+            .ok_or_else(|| anyhow!("no row with id = {key}"))?;
+        let columns = fixtures::users_columns();
+        let value = |name: &str| {
+            let i = columns.iter().position(|c| c.name == name)?;
+            user.row.values.get(i).cloned().flatten()
+        };
+        let title = value("full_name").unwrap_or_else(|| key.to_string());
+        let fields = columns
+            .iter()
+            .zip(&user.row.values)
+            .take(CENTER_FIELDS)
+            .map(|(c, v)| (c.name.clone(), v.clone().unwrap_or_else(|| "NULL".into())))
+            .collect();
+        let id: u64 = key.parse().unwrap_or(0);
+        let child = |name: &str, count: u64, what: &str| Children {
+            table: TableRef::new("public", name),
+            column: "user_id".into(),
+            count,
+            rows: (0..count.min(CHILD_ROWS as u64))
+                .map(|i| {
+                    let key = (id * 10 + i).to_string();
+                    GraphRow {
+                        table: TableRef::new("public", name),
+                        title: format!("{what} {key}"),
+                        key,
+                    }
+                })
+                .collect(),
+        };
+        Ok(RowGraph {
+            center: GraphRow {
+                table: table.clone(),
+                key: key.to_string(),
+                title,
+            },
+            key_column: "id".into(),
+            fields,
+            parents: vec![],
+            children: vec![child("orders", user.orders, "Order"), child("sessions", user.sessions, "Session")],
+            sql: vec![
+                format!("select * from public.users where id = {key};"),
+                format!("select * from public.orders where user_id = {key} limit {CHILD_ROWS};"),
+                format!("select * from public.sessions where user_id = {key} limit {CHILD_ROWS};"),
+            ],
+        })
     }
 
     fn preview_apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyPreview> {

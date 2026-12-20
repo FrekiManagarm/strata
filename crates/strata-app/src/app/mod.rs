@@ -25,6 +25,7 @@ use crate::views::connection::{ConnectionDialog, ConnectionEvent};
 use crate::views::console::{ConsoleEvent, ConsoleView};
 use crate::views::data::apply_dialog::{ApplyDialog, ApplyDialogEvent};
 use crate::views::data::{DataEvent, DataView};
+use crate::views::graph::{GraphEvent, GraphView};
 use crate::views::palette::{CommandPalette, PaletteAction, PaletteEvent};
 use crate::views::recent::{RecentCard, RecentContexts, RecentEvent};
 use crate::views::switchboard::{Switchboard, SwitchboardEvent};
@@ -43,6 +44,8 @@ pub enum Route {
     Console,
     Agents,
     Vectors,
+    /// The relations graph of one row (part of DATA).
+    Graph,
 }
 
 /// At most one overlay is open at a time.
@@ -66,6 +69,7 @@ pub struct Workspace {
     console: Entity<ConsoleView>,
     agents: Entity<AgentsView>,
     vectors: Entity<VectorsView>,
+    graph: Entity<GraphView>,
     welcome: Entity<WelcomeView>,
     /// No connection is saved (or one was just made from the welcome screen
     /// and the user hasn't opened it yet): the welcome screen replaces the
@@ -93,6 +97,7 @@ impl Workspace {
         let console = cx.new(|cx| ConsoleView::new(window, cx));
         let agents = cx.new(|cx| AgentsView::new(window, cx));
         let vectors = cx.new(|cx| VectorsView::new(window, cx));
+        let graph = cx.new(GraphView::new);
         let update = cx.new(UpdateNotice::new);
         let welcome = cx.new(|cx| WelcomeView::new(window, cx));
 
@@ -103,6 +108,7 @@ impl Workspace {
             cx.subscribe_in(&console, window, Self::on_console),
             cx.subscribe_in(&agents, window, Self::on_agents),
             cx.subscribe_in(&vectors, window, Self::on_vectors),
+            cx.subscribe_in(&graph, window, Self::on_graph),
         ];
 
         if let Some(first) = data.read(cx).current_table().cloned() {
@@ -124,6 +130,7 @@ impl Workspace {
             console,
             agents,
             vectors,
+            graph,
             welcome,
             show_welcome: false,
             open_when_loaded: None,
@@ -149,6 +156,11 @@ impl Workspace {
             Some("palette") => self.open_palette(window, cx),
             Some("switchboard") => self.open_switchboard(window, cx),
             Some("split") => self.dev_split = true,
+            Some("graph") => {
+                let users = strata_core::table::TableRef::new("public", "users");
+                self.graph.update(cx, |g, cx| g.open(users, "100226".into(), window, cx));
+                self.navigate(Route::Graph, cx);
+            }
             // The recent list fills as you move; show the HUD once the
             // catalog has loaded.
             Some("recent") => self.dev_recent = true,
@@ -394,6 +406,7 @@ impl Workspace {
                 Route::Console => self.console.update(cx, |v, cx| v.handle_command(command, window, cx)),
                 Route::Agents => self.agents.update(cx, |v, cx| v.handle_command(command, window, cx)),
                 Route::Vectors => self.vectors.update(cx, |v, cx| v.handle_command(command, window, cx)),
+                Route::Graph => self.graph.update(cx, |v, cx| v.handle_command(command, window, cx)),
             },
         };
         if handled {
@@ -582,6 +595,11 @@ impl Workspace {
             DataEvent::OpenPalette => self.open_palette(window, cx),
             DataEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
             DataEvent::ToggleNavigator => self.toggle_navigator(cx),
+            DataEvent::OpenGraph { table, key } => {
+                let (table, key) = (table.clone(), key.clone());
+                self.graph.update(cx, |g, cx| g.open(table, key, window, cx));
+                self.navigate(Route::Graph, cx);
+            }
         }
     }
 
@@ -598,6 +616,18 @@ impl Workspace {
                 cx.notify();
             }
         }
+    }
+
+    fn on_graph(&mut self, _: &Entity<GraphView>, event: &GraphEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            GraphEvent::OpenInData { table, key_column, key } => {
+                let (table, key_column, key) = (table.clone(), key_column.clone(), key.clone());
+                self.data.update(cx, |v, cx| v.open_row(table, &key_column, key, window, cx));
+                self.navigate(Route::Data, cx);
+            }
+            GraphEvent::Close => self.navigate(Route::Data, cx),
+        }
+        window.focus(&self.focus, cx);
     }
 
     fn on_vectors(&mut self, _: &Entity<VectorsView>, event: &VectorsEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -727,6 +757,7 @@ impl Render for Workspace {
             Route::Console => self.console.clone().into(),
             Route::Agents => self.agents.clone().into(),
             Route::Vectors => self.vectors.clone().into(),
+            Route::Graph => self.graph.clone().into(),
         };
         let overlay: Option<AnyView> = self.overlay.as_ref().map(|o| match o {
             Overlay::Palette(e) => e.clone().into(),
@@ -737,9 +768,9 @@ impl Render for Workspace {
         });
         // The data viewer draws its own module, or two when split (the
         // navigator makes room for the second one).
-        let own_modules = self.route == Route::Data && !self.show_welcome;
+        let own_modules = matches!(self.route, Route::Data | Route::Graph) && !self.show_welcome;
         let split = own_modules && self.data.read(cx).is_split();
-        let show_navigator = self.navigator_open && own_modules && !split;
+        let show_navigator = self.navigator_open && self.route == Route::Data && !self.show_welcome && !split;
 
         div()
             .id("workspace")

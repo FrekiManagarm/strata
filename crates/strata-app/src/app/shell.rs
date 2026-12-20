@@ -215,7 +215,7 @@ impl Workspace {
     fn render_screens(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let screens = [(Route::Data, "Data"), (Route::Agents, "Agent"), (Route::Vectors, "Vectors")];
         let on_screen = |route: Route| match route {
-            Route::Data => matches!(self.route, Route::Data | Route::Console),
+            Route::Data => matches!(self.route, Route::Data | Route::Console | Route::Graph),
             r => self.route == r,
         };
         seg_group().children(screens.into_iter().map(|(route, label)| {
@@ -288,6 +288,10 @@ impl Workspace {
         .when(conn.read_only(), |d| {
             d.child(div().flex().items_center().gap(px(5.)).text_color(c(RED_SOFT)).child(icon(IconName::Lock, 10., RED_SOFT)).child("READ-ONLY"))
         })
-        .child(div().ml_auto().flex_none().child("⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD"))
+        .child(div().ml_auto().flex_none().child(if self.route == Route::Graph {
+            "CLICK A ROW TO RECENTER · ⌫ BACK"
+        } else {
+            "⌃1–9 CHANNEL · ⌃TAB RECENT · ⌘O SWITCHBOARD"
+        }))
     }
 }
