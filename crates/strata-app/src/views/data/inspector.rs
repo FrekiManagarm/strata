@@ -317,9 +317,9 @@ impl DataView {
             .flex_none()
             .items_center()
             .gap(px(6.))
-            .h(px(40.))
-            .pl(px(16.))
-            .pr(px(8.))
+            .h(px(34.))
+            .pl(px(12.))
+            .pr(px(6.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .child(
@@ -395,86 +395,121 @@ impl DataView {
                 .cursor_pointer()
                 .hover(|s| s.bg(c(CHIP_HOVER)))
         };
+        // The row's actions: square icon buttons, named by their tooltips.
+        let action = |id: &'static str, ic: IconName, label: &'static str, danger: bool| {
+            div()
+                .id(id)
+                .size(px(26.))
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .border_1()
+                .border_color(c(LINE))
+                .text_color(c(if danger { MUTED } else { TEXT }))
+                .cursor_pointer()
+                .hover(move |s| s.bg(c(CHIP_HOVER)).text_color(c(if danger { RED } else { STRONG })))
+                .child(Icon::new(ic).size(px(13.)))
+                .tooltip(tip(label))
+        };
         let summary = div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap(px(12.))
-            .px(px(16.))
-            .pt(px(16.))
-            .pb(px(14.))
+            .gap(px(8.))
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(10.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(8.))
+                    .min_w_0()
                     .child(
                         div()
-                            .size(px(40.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(10.))
-                            .bg(c(SEL))
-                            .border_1()
-                            .border_color(c(LINE))
-                            .child(icon(IconName::Table2, 16., ACCENT2)),
+                            .id("insp-title")
+                            .flex_shrink_0()
+                            .max_w(px(220.))
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(c(if deleted { GONE } else { STRONG }))
+                            .when(deleted, |d| d.line_through())
+                            .child(title),
                     )
-                    .child(
+                    .children(title_index.map(|i| {
                         div()
-                            .min_w_0()
+                            .id("insp-title-column")
                             .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .id("insp-title")
-                                    .truncate()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(if deleted { GONE } else { STRONG }))
-                                    .when(deleted, |d| d.line_through())
-                                    .child(title),
-                            )
-                            .children(title_index.map(|i| {
-                                div()
-                                    .id("insp-title-column")
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.))
-                                    .h(px(20.))
-                                    .ml(px(-5.))
-                                    .px(px(5.))
-                                    .rounded(px(4.))
-                                    .text_size(px(11.5))
-                                    .text_color(c(SUBTLE))
-                                    .child("Title from")
-                                    .child(div().font_family(mono()).text_color(c(CELL)).child(columns[i].name.clone()))
-                                    .when(can_cycle, |d| {
-                                        d.cursor_pointer()
-                                            .hover(|s| s.bg(c(HOVER)))
-                                            .child(icon(IconName::ChevronDown, 9., SUBTLE))
-                                            .tooltip(tip("Column used as the title. Click to change."))
-                                            .on_click(cx.listener(|this, _, _, cx| this.cycle_title(cx)))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .items_center()
+                            .gap(px(4.))
+                            .h(px(20.))
+                            .px(px(5.))
+                            .rounded(px(4.))
+                            .text_size(px(11.))
+                            .text_color(c(SUBTLE))
+                            .child("from")
+                            .child(div().font_family(mono()).text_color(c(CELL)).child(columns[i].name.clone()))
+                            .when(can_cycle, |d| {
+                                d.cursor_pointer()
+                                    .hover(|s| s.bg(c(HOVER)))
+                                    .child(icon(IconName::ChevronDown, 9., SUBTLE))
+                                    .tooltip(tip("Column used as the title. Click to change."))
+                                    .on_click(cx.listener(|this, _, _, cx| this.cycle_title(cx)))
+                            })
+                    }))
+                    .child(div().flex_1())
+                    .when(!editing && !deleted, |d| {
+                        d.when(read_only.is_none(), |d| {
+                            d.child(action("insp-edit", IconName::Pencil, "Edit", false).on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))))
+                        })
+                        .child(
+                            action("insp-copy", IconName::Copy, "Copy as JSON", false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
+                        )
+                        .child(action("insp-graph", IconName::Network, "Graph: this row's parents and children, through foreign keys", false).on_click(
+                            cx.listener({
+                                let key = key.clone();
+                                move |this, _, _, cx| {
+                                    cx.emit(DataEvent::OpenGraph {
+                                        table: this.table.clone(),
+                                        key: key.clone(),
                                     })
-                            })),
-                    ),
+                                }
+                            }),
+                        ))
+                        .when(read_only.is_none(), |d| {
+                            d.child(
+                                action("insp-del", IconName::Trash, "Delete this row", true)
+                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&k_del, cx))),
+                            )
+                        })
+                    }),
             )
-            .child(div().flex().flex_wrap().gap(px(6.)).children(badges.into_iter().map(|(label, fg, bg, dot)| {
+            .child(
                 div()
-                    .h(px(22.))
-                    .px(px(8.))
                     .flex()
                     .items_center()
-                    .gap(px(5.))
-                    .rounded(px(11.))
-                    .bg(if bg > 0xFFFFFF { ca(bg) } else { c(bg) })
-                    .text_size(px(11.5))
-                    .text_color(c(fg))
-                    .when(dot, |d| d.child(div().size(px(6.)).rounded_full().bg(c(fg))))
-                    .child(label)
-            })))
+                    .gap(px(6.))
+                    .child(div().flex_1().min_w_0().flex().flex_wrap().gap(px(5.)).children(badges.into_iter().map(|(label, fg, bg, dot)| {
+                        div()
+                            .h(px(20.))
+                            .px(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .rounded(px(10.))
+                            .bg(if bg > 0xFFFFFF { ca(bg) } else { c(bg) })
+                            .text_size(px(11.))
+                            .text_color(c(fg))
+                            .when(dot, |d| d.child(div().size(px(6.)).rounded_full().bg(c(fg))))
+                            .child(label)
+                    })))
+            )
             .when(deleted, |d| {
                 d.child(
                     div()
@@ -496,62 +531,6 @@ impl DataView {
                                     .child(icon(IconName::Undo2, 13., TEXT))
                                     .child("Restore")
                                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&k_restore, cx))),
-                            )
-                        }),
-                )
-            })
-            .when(!editing && !deleted, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .gap(px(6.))
-                        .when(read_only.is_none(), |d| {
-                            d.child(
-                                chip("insp-edit")
-                                    .child(icon(IconName::Pencil, 13., TEXT))
-                                    .child("Edit")
-                                    .on_click(cx.listener(|this, _, window, cx| this.start_edit(window, cx))),
-                            )
-                        })
-                        .child(
-                            chip("insp-copy")
-                                .child(icon(IconName::Copy, 12., TEXT))
-                                .child("Copy as JSON")
-                                .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
-                        )
-                        .child(
-                            chip("insp-graph")
-                                .child(icon(IconName::Network, 12., TEXT))
-                                .child("Graph")
-                                .tooltip(tip("This row's parents and children, through foreign keys"))
-                                .on_click(cx.listener({
-                                    let key = key.clone();
-                                    move |this, _, _, cx| {
-                                        cx.emit(DataEvent::OpenGraph {
-                                            table: this.table.clone(),
-                                            key: key.clone(),
-                                        })
-                                    }
-                                })),
-                        )
-                        .when(read_only.is_none(), |d| {
-                            d.child(
-                                div()
-                                    .id("insp-del")
-                                    .ml_auto()
-                                    .size(px(28.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(c(LINE))
-                                    .text_color(c(MUTED))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(RED)))
-                                    .tooltip(tip("Delete this row"))
-                                    .child(Icon::new(IconName::Trash).size(px(13.)))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&k_del, cx))),
                             )
                         }),
                 )
@@ -592,7 +571,7 @@ impl DataView {
                     div()
                         .id(SharedString::from(format!("itab-{id}")))
                         .test_support()
-                        .h(px(34.))
+                        .h(px(30.))
                         .px(px(6.))
                         .flex()
                         .items_center()
@@ -626,7 +605,7 @@ impl DataView {
                     let group = Group::of(col);
                     if last_group != Some(group) {
                         last_group = Some(group);
-                        rows.push(lab(group.label()).px(px(16.)).pt(px(14.)).pb(px(4.)).into_any_element());
+                        rows.push(lab(group.label()).px(px(12.)).pt(px(10.)).pb(px(2.)).into_any_element());
                     }
                     rows.push(self.render_field(i, col, stored, &shown, &drafted, deleted, editor, changed(i, cx), cx));
                 }
@@ -892,9 +871,9 @@ impl DataView {
         let label_color = if is_changed { ACCENT_SOFT } else { SUBTLE };
         div()
             .flex()
-            .gap(px(12.))
-            .px(px(16.))
-            .py(px(7.))
+            .gap(px(10.))
+            .px(px(12.))
+            .py(px(4.))
             .border_l_2()
             .border_color(if is_changed { c(ACCENT2) } else { ca(0) })
             .font_family(mono())
@@ -902,9 +881,6 @@ impl DataView {
                 div()
                     .w(px(112.))
                     .flex_none()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
                     .pt(px(if editor.and_then(|e| e.field(i)).is_some() { 7. } else { 1. }))
                     .child(
                         div()
@@ -916,8 +892,7 @@ impl DataView {
                             .text_color(c(label_color))
                             .child(div().truncate().child(col.name.clone()))
                             .children(key_badge(col)),
-                    )
-                    .child(div().text_size(px(10.)).text_color(c(FAINT)).child(col.ty.clone())),
+                    ),
             )
             .child(
                 div()
@@ -939,6 +914,8 @@ impl DataView {
                             .child(div().line_through().child(w))
                     })),
             )
+            // The type, faint at the end of the line.
+            .child(div().flex_none().max_w(px(72.)).truncate().pt(px(2.)).text_size(px(10.)).text_color(c(FAINT)).child(col.ty.clone()))
             .into_any_element()
     }
 }

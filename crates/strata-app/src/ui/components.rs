@@ -50,15 +50,15 @@ pub fn lab(text: impl AsRef<str>) -> Div {
         .child(SharedString::from(text.as_ref().to_uppercase()))
 }
 
-/// A screen's title block: a mono caption above a 22px title.
+/// A screen's title: a 15px title followed by its mono caption, on one line.
 pub fn screen_title(caption: impl AsRef<str>, title: impl Into<SharedString>) -> Div {
     div()
         .flex()
-        .flex_col()
-        .gap(px(4.))
+        .items_baseline()
+        .gap(px(10.))
         .min_w_0()
-        .child(lab(caption))
-        .child(div().font_family(mono()).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(title.into()))
+        .child(div().flex_none().font_family(mono()).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(title.into()))
+        .child(lab(caption).truncate())
 }
 
 /// A white module: 16px radius and a thin ring, the design's main surface.
@@ -156,7 +156,7 @@ pub fn btn_ghost(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Bu
 pub fn icon_btn(id: impl Into<ElementId>, name: IconName) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(30.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
@@ -216,7 +216,7 @@ pub fn seg_group() -> Div {
         .bg(c(WELL))
 }
 
-/// The 52px header strip at the top of every main pane.
+/// The 42px header strip at the top of every main pane.
 pub fn pane_header() -> Div {
     div()
         .flex()
@@ -224,9 +224,9 @@ pub fn pane_header() -> Div {
         .flex_wrap()
         .items_center()
         .gap(px(10.))
-        .min_h(px(56.))
-        .px(px(18.))
-        .py(px(10.))
+        .min_h(px(42.))
+        .px(px(14.))
+        .py(px(7.))
         .border_b_1()
         .border_color(c(DIVIDER))
 }
