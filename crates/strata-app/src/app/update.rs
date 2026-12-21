@@ -22,14 +22,19 @@
 //! The current version is the workspace version (`[workspace.package]`),
 //! baked in at compile time.
 //!
-//! Self-update only applies to the portable binary. It is off in debug builds,
-//! inside a macOS `.app` bundle (replacing the executable would break the
-//! bundle's signature), and when `STRATA_NO_UPDATE_CHECK` is set.
+//! Self-update is off in debug builds, when `STRATA_NO_UPDATE_CHECK` is set,
+//! and inside a `.app` that isn't laid out as `X.app/Contents/MacOS/<bin>`.
+//! A portable binary is replaced in place; a bundle is replaced as a whole
+//! (replacing only its executable would break the bundle's signature).
+
+use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::ui::*;
+
+mod bundle;
 
 const REPO_OWNER: &str = "FrekiManagarm";
 const REPO_NAME: &str = "strata";
@@ -43,25 +48,38 @@ const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/relea
 /// The version this binary was built as.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Whether this build should look for updates at all.
-fn enabled() -> bool {
+/// How this copy of Strata was installed, which decides what an update replaces.
+#[derive(Clone, Debug, PartialEq)]
+enum InstallKind {
+    /// A portable `strata` executable, replaced in place.
+    Binary,
+    /// A macOS app bundle (the path of `X.app`), replaced as a whole.
+    Bundle(PathBuf),
+}
+
+/// How this build was installed, or `None` when it should not look for updates at all.
+fn installation() -> Option<InstallKind> {
     let exe = std::env::current_exe().ok();
-    should_check(
+    install_kind(
         cfg!(debug_assertions),
         std::env::var_os("STRATA_NO_UPDATE_CHECK").is_some(),
         exe.as_deref(),
     )
 }
 
-fn should_check(debug_build: bool, opted_out: bool, exe: Option<&std::path::Path>) -> bool {
+fn install_kind(debug_build: bool, opted_out: bool, exe: Option<&Path>) -> Option<InstallKind> {
     if debug_build || opted_out {
-        return false;
+        return None;
     }
-    match exe {
-        // Inside `Foo.app/Contents/MacOS/`: the bundle is updated as a whole, not by us.
-        Some(path) => !path.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")),
-        None => false,
+    let exe = exe?;
+    if let Some(root) = bundle::bundle_root(exe) {
+        return Some(InstallKind::Bundle(root));
     }
+    // Inside a `.app` but not laid out as `X.app/Contents/MacOS/<bin>`: unknown layout, touch nothing.
+    if exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
+        return None;
+    }
+    Some(InstallKind::Binary)
 }
 
 fn updater(tag: Option<&str>) -> self_update::errors::Result<self_update::backends::github::Update> {
@@ -107,12 +125,13 @@ enum State {
 /// The bottom-right notice: hidden unless an update is available or underway.
 pub struct UpdateNotice {
     state: State,
+    kind: Option<InstallKind>,
 }
 
 impl UpdateNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let notice = Self { state: State::Idle };
-        if enabled() {
+        let notice = Self { state: State::Idle, kind: installation() };
+        if notice.kind.is_some() {
             let task = crate::backend::blocking(cx, check);
             cx.spawn(async move |this, cx| {
                 let Some(result) = task.await else { return };
@@ -222,25 +241,31 @@ impl Render for UpdateNotice {
 
 #[cfg(test)]
 mod tests {
-    use super::should_check;
+    use super::{install_kind, InstallKind};
     use std::path::Path;
 
     #[test]
     fn checks_a_portable_release_binary() {
-        assert!(should_check(false, false, Some(Path::new("/Users/me/.local/bin/strata"))));
+        assert_eq!(install_kind(false, false, Some(Path::new("/Users/me/.local/bin/strata"))), Some(InstallKind::Binary));
     }
 
     #[test]
     fn never_checks_debug_builds_or_when_opted_out() {
         let exe = Some(Path::new("/usr/local/bin/strata"));
-        assert!(!should_check(true, false, exe));
-        assert!(!should_check(false, true, exe));
+        assert_eq!(install_kind(true, false, exe), None);
+        assert_eq!(install_kind(false, true, exe), None);
     }
 
     #[test]
-    fn leaves_app_bundles_alone() {
-        let exe = Some(Path::new("/Applications/Strata.app/Contents/MacOS/strata"));
-        assert!(!should_check(false, false, exe));
+    fn updates_app_bundles_as_a_whole() {
+        let exe = Path::new("/Applications/Strata.app/Contents/MacOS/strata");
+        assert_eq!(install_kind(false, false, Some(exe)), Some(InstallKind::Bundle("/Applications/Strata.app".into())));
+    }
+
+    #[test]
+    fn leaves_unknown_bundle_layouts_alone() {
+        let exe = Path::new("/Applications/Strata.app/Contents/Resources/strata");
+        assert_eq!(install_kind(false, false, Some(exe)), None);
     }
 
     /// Signed with the release signing key: proves `keys/release.pub` is
@@ -272,6 +297,6 @@ mod tests {
 
     #[test]
     fn does_not_check_without_a_known_executable() {
-        assert!(!should_check(false, false, None));
+        assert_eq!(install_kind(false, false, None), None);
     }
 }
