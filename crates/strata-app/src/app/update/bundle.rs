@@ -74,7 +74,10 @@ pub(super) fn swap_bundle(new_app: &Path, app: &Path) -> anyhow::Result<()> {
     std::fs::rename(app, &backup).with_context(|| format!("couldn't move {} aside", app.display()))?;
     if let Err(e) = std::fs::rename(new_app, app) {
         if let Err(restore) = std::fs::rename(&backup, app) {
-            tracing::error!("couldn't restore {} from {}: {restore}", app.display(), backup.display());
+            anyhow::bail!(
+                "couldn't move the new app into place ({e}) and couldn't put the previous app back ({restore}); it is at {}",
+                backup.display()
+            );
         }
         return Err(anyhow::Error::new(e).context("couldn't move the new app into place"));
     }
@@ -103,6 +106,11 @@ pub(super) fn install_from_archive(
     keys: &[self_update::VerifyingKey],
     requirement: &str,
 ) -> anyhow::Result<()> {
+    // `version` names a folder that is later removed: keep it to one plain path component.
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-');
+    if version.is_empty() || !version.chars().all(plain) || version.chars().all(|c| c == '.') {
+        anyhow::bail!("{version:?} is not a valid version");
+    }
     self_update::verify_signature(archive, keys).context("the update's signature doesn't match")?;
     let parent = app.parent().context("the app has no parent folder")?;
     let staging = Staging(parent.join(format!(".strata-update-{version}")));
@@ -116,6 +124,10 @@ pub(super) fn install_from_archive(
         "couldn't unpack the update",
     )?;
     let new_app = staging.0.join("Strata.app");
+    let is_dir = std::fs::symlink_metadata(&new_app).map(|m| m.is_dir()).unwrap_or(false);
+    if !is_dir {
+        anyhow::bail!("the update doesn't hold a Strata.app folder");
+    }
     verify_bundle(&new_app, version, requirement)?;
     swap_bundle(&new_app, app)
 }
@@ -287,8 +299,30 @@ mod tests {
         let result = install_from_archive(&archive, &install.join("Strata.app"), "9.9.9", &[super::super::RELEASE_KEY], BUNDLE_REQUIREMENT);
         let left = leftovers(&install);
         std::fs::remove_dir_all(dir).ok();
-        assert!(result.is_err());
+        let err = format!("{:#}", result.unwrap_err());
+        assert!(err.contains("signature"), "{err}");
         assert_eq!(left, Vec::<String>::new());
+    }
+
+    #[test]
+    fn versions_with_path_separators_are_refused() {
+        let dir = temp_dir("bundle-bad-version");
+        let app = dir.join("install/Strata.app");
+        std::fs::create_dir_all(&app).unwrap();
+        let archive = dir.join("Strata-v9.9.9-arm64.app.tar.gz");
+        std::fs::write(&archive, "never read").unwrap();
+        let results: Vec<_> = ["../x", "1/2", "", ".."]
+            .iter()
+            .map(|v| install_from_archive(&archive, &app, v, &[super::super::RELEASE_KEY], BUNDLE_REQUIREMENT))
+            .collect();
+        let left = leftovers(&dir.join("install"));
+        let outside = dir.join("x").exists();
+        std::fs::remove_dir_all(dir).ok();
+        for r in results {
+            assert!(format!("{:#}", r.unwrap_err()).contains("not a valid version"));
+        }
+        assert_eq!(left, Vec::<String>::new());
+        assert!(!outside);
     }
 
     /// End to end against a real archive, e.g. one built by the release workflow and signed
