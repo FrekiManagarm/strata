@@ -39,7 +39,7 @@ impl DataView {
 
         let header = div()
             .flex()
-            .h(px(36.))
+            .h(px(30.))
             .bg(c(PANEL))
             .border_b(px(1.5))
             .border_color(c(INK))
@@ -318,7 +318,7 @@ impl DataView {
             .id(SharedString::from(format!("r-{key}")))
             .group(group)
             .flex()
-            .h(px(32.))
+            .h(px(28.))
             .bg(if is_selected { c(SEL) } else { ca(0) })
             .cursor_pointer()
             .when(!is_selected, |d| d.hover(|s| s.bg(c(ROWLINE))))
