@@ -33,10 +33,11 @@
 //!   zipsign signature above, and the unpacked bundle must pass `codesign`
 //!   against `bundle::BUNDLE_REQUIREMENT` (Developer ID, Strata's
 //!   identifier, our team) and be exactly the version offered before it
-//!   takes the old one's place. Restarting opens the new bundle and quits.
-//!   When the folder holding the app can't be written to (a mounted DMG, an
-//!   `/Applications` the user can't write to), the notice only links to the
-//!   release page.
+//!   takes the old one's place. Restarting quits, and a detached helper
+//!   opens the new bundle once this process is gone. When the folder holding
+//!   the app can't be written to (a mounted DMG, an `/Applications` the user
+//!   can't write to), or the install fails, the notice links to the release
+//!   page.
 //!
 //! The running process keeps the old code until the user restarts.
 
@@ -134,7 +135,14 @@ enum State {
     Download(String),
     Installing(String),
     ReadyToRestart(String),
-    Failed(String),
+    /// The error, and for a bundle the version whose release page is the way forward.
+    Failed(String, Option<String>),
+}
+
+/// A button opening the release page of `version`.
+fn download_button(version: &str, cx: &mut Context<UpdateNotice>) -> AnyElement {
+    let url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/v{version}");
+    btn_primary("update-download", "Download").on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))).into_any_element()
 }
 
 /// The bottom-right notice: hidden unless an update is available or underway.
@@ -179,6 +187,7 @@ impl UpdateNotice {
         cx.notify();
         let v = version.clone();
         let kind = self.kind.clone();
+        let is_bundle = matches!(kind, Some(InstallKind::Bundle(_)));
         let task = crate::backend::blocking(cx, move || match kind {
             Some(InstallKind::Bundle(app)) => bundle::install_bundle(&v, &app),
             _ => install(&v),
@@ -190,7 +199,7 @@ impl UpdateNotice {
                     Ok(()) => State::ReadyToRestart(version),
                     Err(e) => {
                         tracing::warn!("update to {version} failed: {e:#}");
-                        State::Failed(format!("{e:#}"))
+                        State::Failed(format!("{e:#}"), is_bundle.then_some(version))
                     }
                 };
                 cx.notify();
@@ -205,7 +214,7 @@ impl UpdateNotice {
             match bundle::relaunch(app) {
                 Ok(()) => cx.quit(),
                 Err(e) => {
-                    self.state = State::Failed(format!("couldn't restart: {e}"));
+                    self.state = State::Failed(format!("couldn't restart: {e}"), None);
                     cx.notify();
                 }
             }
@@ -213,7 +222,7 @@ impl UpdateNotice {
         }
         // Replaces this process with the new executable; returns only on failure.
         let Err(e) = self_update::restart::restart();
-        self.state = State::Failed(format!("couldn't restart: {e}"));
+        self.state = State::Failed(format!("couldn't restart: {e}"), None);
         cx.notify();
     }
 
@@ -235,17 +244,7 @@ impl Render for UpdateNotice {
                         .into_any_element(),
                 ),
             ),
-            State::Download(v) => {
-                let url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/v{v}");
-                (
-                    format!("Strata {v} is available"),
-                    Some(
-                        btn_primary("update-download", "Download")
-                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
-                            .into_any_element(),
-                    ),
-                )
-            }
+            State::Download(v) => (format!("Strata {v} is available"), Some(download_button(v, cx))),
             State::Installing(v) => (format!("Installing Strata {v}…"), None),
             State::ReadyToRestart(v) => (
                 format!("Strata {v} is installed"),
@@ -255,7 +254,7 @@ impl Render for UpdateNotice {
                         .into_any_element(),
                 ),
             ),
-            State::Failed(e) => (format!("Update failed: {e}"), None),
+            State::Failed(e, download) => (format!("Update failed: {e}"), download.as_deref().map(|v| download_button(v, cx))),
         };
         let dismissable = !matches!(self.state, State::Installing(_));
 

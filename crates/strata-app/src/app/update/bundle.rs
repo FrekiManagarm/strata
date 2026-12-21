@@ -150,6 +150,7 @@ pub(super) fn pick_asset(release: &self_update::Release, name: &str) -> anyhow::
 /// `app`, then installs it with [`install_from_archive`].
 pub(super) fn install_bundle(version: &str, app: &Path) -> anyhow::Result<()> {
     check_version(version)?;
+    sweep_leftovers(app);
     let release = super::updater(None)?.get_release_version(&format!("v{version}"))?;
     let asset = pick_asset(&release, &asset_name(version, std::env::consts::ARCH))?;
     let parent = app.parent().context("the app has no parent folder")?;
@@ -168,13 +169,50 @@ pub(super) fn install_bundle(version: &str, app: &Path) -> anyhow::Result<()> {
     install_from_archive(&archive, app, version, &[super::RELEASE_KEY], BUNDLE_REQUIREMENT)
 }
 
-/// Opens a new instance of the bundle at `app`; the caller then quits this one.
+/// Opens the bundle at `app` once this process has exited; the caller quits right after.
+/// Waiting matters: a new instance started while this one still holds the MCP socket
+/// would leave it to us and never serve agents.
 pub(super) fn relaunch(app: &Path) -> std::io::Result<()> {
-    let status = Command::new("/usr/bin/open").arg("-n").arg(app).status()?;
-    if !status.success() {
-        return Err(std::io::Error::other(format!("open exited with {status}")));
+    use std::process::Stdio;
+    relaunch_command(std::process::id(), app)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map(drop)
+}
+
+/// A detached shell that waits for `pid` to exit, then opens `app`. Both are passed as
+/// positional arguments, never spliced into the script.
+fn relaunch_command(pid: u32, app: &Path) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(r#"while kill -0 "$1" 2>/dev/null; do sleep 0.1; done; exec /usr/bin/open -n "$2""#)
+        .arg("sh")
+        .arg(pid.to_string())
+        .arg(app);
+    cmd
+}
+
+/// Best effort: removes what a crashed earlier update left next to `app`, the
+/// `.<app name>.old-*` backups and `.strata-update-*` staging and download folders.
+pub(super) fn sweep_leftovers(app: &Path) {
+    let (Some(parent), Some(name)) = (app.parent(), app.file_name()) else { return };
+    let backup = format!(".{}.old-", name.to_string_lossy());
+    let Ok(entries) = std::fs::read_dir(parent) else { return };
+    for entry in entries.filter_map(Result::ok) {
+        let file_name = entry.file_name().to_string_lossy().into_owned();
+        if !file_name.starts_with(&backup) && !file_name.starts_with(".strata-update-") {
+            continue;
+        }
+        // `file_type` doesn't follow symlinks: only real folders go.
+        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_dir_all(entry.path()) {
+            tracing::warn!("couldn't remove {}: {e}", entry.path().display());
+        }
     }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -208,6 +246,33 @@ mod tests {
         let release = release(&["strata-v0.3.0-aarch64-apple-darwin.tar.gz", "Strata-v0.3.0-arm64.app.tar.gz", "Strata-v0.3.0-x86_64.app.tar.gz"]);
         let asset = pick_asset(&release, &asset_name("0.3.0", "x86_64")).unwrap();
         assert_eq!(asset.name(), "Strata-v0.3.0-x86_64.app.tar.gz");
+    }
+
+    #[test]
+    fn relaunch_waits_for_this_process_and_passes_paths_as_arguments() {
+        let cmd = relaunch_command(4242, Path::new("/A/My \"Apps\"/Strata.app"));
+        assert_eq!(cmd.get_program(), "/bin/sh");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(args[0], "-c");
+        assert!(args[1].contains(r#"kill -0 "$1""#) && args[1].contains(r#"open -n "$2""#), "{}", args[1]);
+        assert!(!args[1].contains("Strata.app") && !args[1].contains("4242"));
+        assert_eq!(args[2..], ["sh", "4242", "/A/My \"Apps\"/Strata.app"]);
+    }
+
+    #[test]
+    fn sweep_removes_only_update_leftovers() {
+        let dir = temp_dir("bundle-sweep");
+        let app = dir.join("Strata.app");
+        for d in ["Strata.app", ".Strata.app.old-123", ".strata-update-0.3.0", ".strata-update-0.3.0.download", ".other", ".Other.app.old-1"] {
+            std::fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        std::fs::write(dir.join(".strata-update-0.3.0.download/x"), "partial").unwrap();
+        std::fs::write(dir.join(".strata-update-file"), "not a folder").unwrap();
+        sweep_leftovers(&app);
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(Result::ok).map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        left.sort();
+        std::fs::remove_dir_all(dir).ok();
+        assert_eq!(left, [".Other.app.old-1", ".other", ".strata-update-file", "Strata.app"]);
     }
 
     #[test]
