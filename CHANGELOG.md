@@ -7,6 +7,59 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/FrekiManagarm/strata/compare/v0.2.2...v0.2.3) - 2026-12-21
+
+### Added
+
+- let coding agents reach Strata over MCP while the app is open
+- relations graph of a row (parents, children, recenter)
+- save agent access and apply reviewed agent changes to the real database
+- pick a color for each connection
+- connect through an SSH tunnel
+- filter each column from its header and redesign the row details panel
+- edit connections and save every setting from the dialog
+- welcome screen when no database is connected
+- lens navigation for the data viewer
+- paginate table reads (keyset on the primary key, OFFSET otherwise)
+- wire PgBackend and the keychain store
+- cancel a running statement from the console
+- free-form WHERE filter above the grid
+
+### Fixed
+
+- fit the top band on one line
+- drop the status band at the bottom of the window
+- tighten the layout so tables, rows and proposals get more room
+- bound the console history and skip copying grid rows without drafts
+- stop the inspector redoing work on every frame
+- keep secrets out of config files, logs and command lines
+- quote names and values in the SQL shown for agent changes
+- [**breaking**] require TLS for servers off this machine
+- harden the data viewer against real-world tables
+- optimistic concurrency on Apply, no silent char(n)/bit(n) truncation
+- restore workspace build after strata-core extraction
+- close database sessions left unused for 10 minutes
+- load grid pages in one round trip after the first
+- bound SSH and tunneled logins, and pin standard string quoting
+- [**breaking**] refuse functions that act outside the read-only transaction
+
+### Other
+
+- Merge remote-tracking branch 'origin/dev' into feat/mcp-server
+- Merge remote-tracking branch 'origin/dev' into feat/agent-review
+- Merge branch 'fix/hardening' into fix/hardening-followup
+- Merge remote-tracking branch 'origin/dev' into fix/hardening
+- clear clippy warnings
+- Merge remote-tracking branch 'origin/main' into feat/connection-settings
+- push
+- Merge pull request #8 from FrekiManagarm/fix/data-viewer-stability
+- SQL snapshots, property tests and console classification battery
+- Merge branch 'main' of github.com:FrekiManagarm/strata
+- add NOSE INSP type
+- check the statement timeout without pg_sleep, which is now refused
+- security, PgBackend rules and grid interaction batteries
+- move the app into crates/strata-app, add strata-mcp stub
+
 ## [0.2.2](https://github.com/FrekiManagarm/strata/compare/v0.2.1...v0.2.2) - 2026-12-20
 
 ### Added
