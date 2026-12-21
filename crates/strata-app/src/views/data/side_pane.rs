@@ -123,7 +123,7 @@ impl SidePane {
         let followed = self.follow.as_ref().map(|f| f.column.as_str());
         div()
             .flex()
-            .h(px(32.))
+            .h(px(28.))
             .border_b_1()
             .border_color(c(ROWLINE))
             .font_family(mono())
@@ -208,7 +208,7 @@ impl Render for SidePane {
                 let header = div()
                     .flex()
                     .flex_none()
-                    .h(px(36.))
+                    .h(px(30.))
                     .bg(c(PANEL))
                     .border_b_1()
                     .border_color(c(BORDER))

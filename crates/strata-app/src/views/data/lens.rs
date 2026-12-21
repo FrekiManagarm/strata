@@ -276,7 +276,7 @@ impl DataView {
             .flex_none()
             .items_stretch()
             .gap(px(4.))
-            .h(px(38.))
+            .h(px(32.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .drag_over::<DraggedTab>(move |s, d, _, _| if d.from != side { s.bg(ca(ACCENT_WASH)) } else { s })
@@ -390,7 +390,7 @@ impl DataView {
             .child(
                 div()
                     .id(SharedString::from(format!("tab-name-{key}")))
-                    .h(px(26.))
+                    .h(px(24.))
                     .px(px(6.))
                     .flex()
                     .items_center()
@@ -460,11 +460,10 @@ impl DataView {
         div()
             .flex()
             .flex_none()
-            .items_end()
-            .gap(px(16.))
-            .px(px(18.))
-            .pt(px(16.))
-            .pb(px(14.))
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(7.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .child(
@@ -474,20 +473,17 @@ impl DataView {
             )
             // Clipped, not spilling over the row count, when the module is
             // narrow (split view).
-            .child(div().min_w_0().overflow_hidden().flex().flex_col().gap(px(4.)).child(path).child(title))
+            .child(div().min_w_0().overflow_hidden().flex().items_center().child(path).child(title))
             .child(
                 div()
                     .flex_none()
-                    .ml(px(8.))
-                    .flex()
-                    .flex_col()
-                    .items_end()
-                    .gap(px(2.))
-                    .child(lab(match &size {
-                        Some(size) => format!("Rows · {size}"),
-                        None => "Rows".into(),
-                    }))
-                    .child(div().font_family(mono()).text_size(px(22.)).font_weight(FontWeight::LIGHT).text_color(c(STRONG)).child(rows)),
+                    .font_family(mono())
+                    .text_size(px(11.))
+                    .text_color(c(SUBTLE))
+                    .child(match &size {
+                        Some(size) => format!("{rows} rows · {size}"),
+                        None => format!("{rows} rows"),
+                    }),
             )
             .children(self.read_only().map(|r| {
                 div()
@@ -497,10 +493,9 @@ impl DataView {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(28.))
-                    .px(px(10.))
-                    .mb(px(2.))
-                    .rounded(px(14.))
+                    .h(px(24.))
+                    .px(px(9.))
+                    .rounded(px(12.))
                     .bg(ca(0xE5352B14))
                     .font_family(mono())
                     .text_size(px(10.5))
@@ -522,10 +517,10 @@ impl DataView {
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .h(px(34.))
-                                .pl(px(12.))
-                                .pr(px(8.))
-                                .rounded(px(17.))
+                                .h(px(28.))
+                                .pl(px(10.))
+                                .pr(px(6.))
+                                .rounded(px(14.))
                                 .bg(c(ACCENT))
                                 .text_color(c(0xFFFFFF))
                                 .font_family(mono())
@@ -554,9 +549,9 @@ impl DataView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .h(px(34.))
+                            .h(px(28.))
                             .px(px(10.))
-                            .rounded(px(17.))
+                            .rounded(px(14.))
                             .bg(c(WELL))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(KEY_BG)))
@@ -579,7 +574,6 @@ impl DataView {
                     .child(
                         seg_group().child(
                             seg("split", "Split", self.tabs.split())
-                                .h(px(28.))
                                 .tooltip(tip(if self.tabs.split() { "Close split view  ⌘\\" } else { "Split right  ⌘\\" }))
                                 .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
                         ),
@@ -696,9 +690,13 @@ impl DataView {
         };
         let table = crumbs.pop().expect("the table crumb");
         let last = crumbs.len();
+        // The path gives way first when the header is narrow: the table
+        // name always shows.
         let path = div()
             .flex()
             .items_center()
+            .min_w_0()
+            .overflow_hidden()
             .ml(px(-5.))
             .children(crumbs.into_iter().enumerate().map(|(i, crumb)| {
                 div()
@@ -707,8 +705,9 @@ impl DataView {
                     .when(i > 0, |d| d.child(lab("/").px(px(1.))))
                     .child(self.render_crumb(i, crumb, false, cx))
             }))
+            .child(lab("/").px(px(1.)))
             .into_any_element();
-        let title = div().ml(px(-5.)).child(self.render_crumb(last, table, true, cx)).into_any_element();
+        let title = div().flex_none().child(self.render_crumb(last, table, true, cx)).into_any_element();
         (path, title)
     }
 
@@ -725,13 +724,13 @@ impl DataView {
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(if big { 30. } else { 20. }))
+                    .h(px(if big { 26. } else { 20. }))
                     .px(px(5.))
                     .rounded(px(6.))
                     .cursor_pointer()
                     .bg(if open { c(HOVER) } else { ca(0) })
                     .font_family(mono())
-                    .when(big, |d| d.text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
+                    .when(big, |d| d.text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
                     .when(!big, |d| d.text_size(px(10.5)).text_color(c(SUBTLE)))
                     .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
                     .when_some(crumb.dot.filter(|_| !big), |d, dot| d.child(div().size(px(6.)).rounded_full().bg(c(dot))))
@@ -997,12 +996,12 @@ impl DataView {
                 let first = first_table_of(&self.catalog, &name);
                 div()
                     .id(SharedString::from(format!("right-channel-{name}")))
-                    .h(px(26.))
-                    .px(px(10.))
+                    .h(px(24.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
                     .gap(px(6.))
-                    .rounded(px(13.))
+                    .rounded(px(12.))
                     .cursor_pointer()
                     .font_family(mono())
                     .text_size(px(10.5))
@@ -1020,37 +1019,23 @@ impl DataView {
         div()
             .flex()
             .flex_none()
-            .items_end()
-            .gap(px(14.))
-            .px(px(18.))
-            .pt(px(16.))
-            .pb(px(12.))
+            .items_center()
+            .gap(px(10.))
+            .px(px(14.))
+            .py(px(7.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(6.))
                     .min_w_0()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .min_w_0()
-                            .child(led(env, 7.))
-                            .child(lab(place).truncate())
-                            .when(read_only, |d| d.child(icon(IconName::Lock, 11., SUBTLE))),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_end()
-                            .gap(px(10.))
-                            .child(title_text(right.map(|t| t.name).unwrap_or_default()).px_0())
-                            .child(div().pb(px(4.)).child(mono_text(count, 11., SUBTLE))),
-                    ),
+                    .child(led(env, 7.))
+                    .child(lab(format!("{place} /")).min_w_0().flex_shrink(1.).truncate())
+                    .when(read_only, |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
+                    .child(title_text(right.map(|t| t.name).unwrap_or_default()).px_0().flex_none())
+                    .child(div().flex_none().child(mono_text(count, 11., SUBTLE))),
             )
             .child(div().ml_auto())
             .when(linkable, |d| {
@@ -1062,9 +1047,9 @@ impl DataView {
                         .flex_none()
                         .items_center()
                         .gap(px(6.))
-                        .h(px(32.))
+                        .h(px(28.))
                         .px(px(10.))
-                        .rounded(px(16.))
+                        .rounded(px(14.))
                         .cursor_pointer()
                         .bg(if on { ca(ACCENT_WASH) } else { c(WELL) })
                         .text_color(c(if on { ACCENT_SOFT } else { MUTED }))
@@ -1084,7 +1069,6 @@ impl DataView {
             .child(seg_group().children(channels))
             .child(
                 icon_btn("swap-panes", IconName::ArrowLeftRight)
-                    .size(px(32.))
                     .tooltip(tip("Swap panes"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.tabs.swap();
@@ -1093,7 +1077,6 @@ impl DataView {
             )
             .child(
                 icon_btn("close-pane", IconName::X)
-                    .size(px(32.))
                     .tooltip(tip("Close split  ⌘\\"))
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
             )
@@ -1113,8 +1096,8 @@ impl DataView {
             .flex_none()
             .items_center()
             .gap(px(4.))
-            .px(px(14.))
-            .py(px(8.))
+            .px(px(12.))
+            .py(px(5.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .overflow_x_scroll()
@@ -1124,11 +1107,11 @@ impl DataView {
                 div()
                     .id(SharedString::from(format!("right-table-{}", table.name)))
                     .flex_none()
-                    .h(px(26.))
-                    .px(px(10.))
+                    .h(px(24.))
+                    .px(px(9.))
                     .flex()
                     .items_center()
-                    .rounded(px(13.))
+                    .rounded(px(12.))
                     .font_family(mono())
                     .text_size(px(11.5))
                     .bg(if on { c(SEG_ON) } else { ca(0) })
@@ -1195,11 +1178,11 @@ fn tab_btn(id: SharedString, ic: IconName) -> Stateful<Div> {
         .child(Icon::new(ic).size(px(12.)))
 }
 
-/// A 30px outlined square button of the header.
+/// A 28px outlined square button of the header.
 fn chip_btn(id: &'static str) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(30.))
+        .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
@@ -1213,5 +1196,5 @@ fn chip_btn(id: &'static str) -> Stateful<Div> {
 
 /// The table name as the header's title, before the catalog is loaded.
 fn title_text(name: String) -> Div {
-    div().px(px(5.)).font_family(mono()).text_size(px(22.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name)
+    div().px(px(5.)).font_family(mono()).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name)
 }
