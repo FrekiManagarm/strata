@@ -43,7 +43,7 @@ const BIN_NAME: &str = "strata";
 /// The ed25519 key release archives are signed with (raw, 32 bytes). The
 /// signing key is the `STRATA_RELEASE_SIGNING_KEY` secret of the release
 /// workflow.
-const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/release.pub");
+pub(super) const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/release.pub");
 
 /// The version this binary was built as.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
