@@ -87,13 +87,22 @@ pub(super) fn swap_bundle(new_app: &Path, app: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Removes the staging folder however the install ends.
+/// Removes a staging or download folder however the install ends.
 struct Staging(PathBuf);
 
 impl Drop for Staging {
     fn drop(&mut self) {
         std::fs::remove_dir_all(&self.0).ok();
     }
+}
+
+/// `version` names folders that are later removed: keep it to one plain path component.
+fn check_version(version: &str) -> anyhow::Result<()> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-');
+    if version.is_empty() || !version.chars().all(plain) || version.chars().all(|c| c == '.') {
+        anyhow::bail!("{version:?} is not a valid version");
+    }
+    Ok(())
 }
 
 /// Installs `version` of the bundle at `app` from `archive`: checks the archive's signature
@@ -106,11 +115,7 @@ pub(super) fn install_from_archive(
     keys: &[self_update::VerifyingKey],
     requirement: &str,
 ) -> anyhow::Result<()> {
-    // `version` names a folder that is later removed: keep it to one plain path component.
-    let plain = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '+' | '-');
-    if version.is_empty() || !version.chars().all(plain) || version.chars().all(|c| c == '.') {
-        anyhow::bail!("{version:?} is not a valid version");
-    }
+    check_version(version)?;
     self_update::verify_signature(archive, keys).context("the update's signature doesn't match")?;
     let parent = app.parent().context("the app has no parent folder")?;
     let staging = Staging(parent.join(format!(".strata-update-{version}")));
@@ -132,6 +137,46 @@ pub(super) fn install_from_archive(
     swap_bundle(&new_app, app)
 }
 
+/// The asset of `release` called `name` (see [`asset_name`]).
+pub(super) fn pick_asset(release: &self_update::Release, name: &str) -> anyhow::Result<self_update::ReleaseAsset> {
+    if let Some(asset) = release.assets().iter().find(|a| a.name() == name) {
+        return Ok(asset.clone());
+    }
+    let arch = name.strip_suffix(".app.tar.gz").and_then(|s| s.rsplit('-').next()).unwrap_or(name);
+    anyhow::bail!("this release has no Strata.app archive for {arch}")
+}
+
+/// Downloads the `Strata.app` archive of exactly `version` (the one the user saw) next to
+/// `app`, then installs it with [`install_from_archive`].
+pub(super) fn install_bundle(version: &str, app: &Path) -> anyhow::Result<()> {
+    check_version(version)?;
+    let release = super::updater(None)?.get_release_version(&format!("v{version}"))?;
+    let asset = pick_asset(&release, &asset_name(version, std::env::consts::ARCH))?;
+    let parent = app.parent().context("the app has no parent folder")?;
+    let download = Staging(parent.join(format!(".strata-update-{version}.download")));
+    if download.0.exists() {
+        std::fs::remove_dir_all(&download.0).with_context(|| format!("couldn't clear {}", download.0.display()))?;
+    }
+    std::fs::create_dir(&download.0).with_context(|| format!("couldn't create {}", download.0.display()))?;
+    // The signature is bound to the file name: keep the asset's exact name.
+    let archive = download.0.join(asset.name());
+    let file = std::fs::File::create(&archive).with_context(|| format!("couldn't create {}", archive.display()))?;
+    self_update::Download::from_url(asset.download_url())
+        .request_header("Accept", "application/octet-stream")
+        .download_to(file)
+        .context("couldn't download the update")?;
+    install_from_archive(&archive, app, version, &[super::RELEASE_KEY], BUNDLE_REQUIREMENT)
+}
+
+/// Opens a new instance of the bundle at `app`; the caller then quits this one.
+pub(super) fn relaunch(app: &Path) -> std::io::Result<()> {
+    let status = Command::new("/usr/bin/open").arg("-n").arg(app).status()?;
+    if !status.success() {
+        return Err(std::io::Error::other(format!("open exited with {status}")));
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,6 +186,28 @@ mod tests {
         assert_eq!(asset_name("0.3.0", "aarch64"), "Strata-v0.3.0-arm64.app.tar.gz");
         assert_eq!(asset_name("0.3.0", "x86_64"), "Strata-v0.3.0-x86_64.app.tar.gz");
         assert!(!asset_name("0.3.0", "aarch64").contains("apple-darwin"));
+    }
+
+    fn release(assets: &[&str]) -> self_update::Release {
+        self_update::Release::builder()
+            .version("0.3.0")
+            .assets(assets.iter().map(|name| self_update::ReleaseAsset::new(*name, format!("https://example.invalid/{name}"))))
+            .build()
+            .unwrap()
+    }
+
+    #[test]
+    fn missing_bundle_asset_is_reported() {
+        let release = release(&["strata-v0.3.0-aarch64-apple-darwin.tar.gz"]);
+        let err = pick_asset(&release, &asset_name("0.3.0", "aarch64")).unwrap_err();
+        assert_eq!(err.to_string(), "this release has no Strata.app archive for arm64");
+    }
+
+    #[test]
+    fn picks_the_bundle_asset_for_this_arch() {
+        let release = release(&["strata-v0.3.0-aarch64-apple-darwin.tar.gz", "Strata-v0.3.0-arm64.app.tar.gz", "Strata-v0.3.0-x86_64.app.tar.gz"]);
+        let asset = pick_asset(&release, &asset_name("0.3.0", "x86_64")).unwrap();
+        assert_eq!(asset.name(), "Strata-v0.3.0-x86_64.app.tar.gz");
     }
 
     #[test]

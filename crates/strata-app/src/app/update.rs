@@ -4,9 +4,7 @@
 //! `strata-vX.Y.Z-<target>.tar.gz` per target plus a `SHA256SUMS` asset, built
 //! by `.github/workflows/release-plz.yml`. At startup [`UpdateNotice`] asks
 //! GitHub, off the UI thread, whether a newer version exists. If one does, a
-//! small notice offers to install it. Installing replaces the `strata`
-//! executable on disk, once the archive's signature and checksum check out.
-//! The running process keeps the old code until the user restarts.
+//! small notice offers to install it, then to restart into the new version.
 //!
 //! ## Signature
 //!
@@ -24,8 +22,23 @@
 //!
 //! Self-update is off in debug builds, when `STRATA_NO_UPDATE_CHECK` is set,
 //! and inside a `.app` that isn't laid out as `X.app/Contents/MacOS/<bin>`.
-//! A portable binary is replaced in place; a bundle is replaced as a whole
-//! (replacing only its executable would break the bundle's signature).
+//! There are two paths:
+//!
+//! - A portable binary is replaced in place from its
+//!   `strata-vX.Y.Z-<target>.tar.gz`, once the archive's signature and
+//!   checksum check out, and restarting re-executes it.
+//! - A `Strata.app` is replaced as a whole (replacing only its executable
+//!   would break the bundle's code signature) from
+//!   `Strata-vX.Y.Z-<arm64|x86_64>.app.tar.gz`. The archive must carry the
+//!   zipsign signature above, and the unpacked bundle must pass `codesign`
+//!   against `bundle::BUNDLE_REQUIREMENT` (Developer ID, Strata's
+//!   identifier, our team) and be exactly the version offered before it
+//!   takes the old one's place. Restarting opens the new bundle and quits.
+//!   When the folder holding the app can't be written to (a mounted DMG, an
+//!   `/Applications` the user can't write to), the notice only links to the
+//!   release page.
+//!
+//! The running process keeps the old code until the user restarts.
 
 use std::path::{Path, PathBuf};
 
@@ -117,6 +130,8 @@ fn install(version: &str) -> anyhow::Result<()> {
 enum State {
     Idle,
     Available(String),
+    /// A newer version exists, but the app's folder can't be written to: offer the release page.
+    Download(String),
     Installing(String),
     ReadyToRestart(String),
     Failed(String),
@@ -137,7 +152,12 @@ impl UpdateNotice {
                 let Some(result) = task.await else { return };
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(Some(version)) => this.state = State::Available(version),
+                        Ok(Some(version)) => {
+                            this.state = match &this.kind {
+                                Some(InstallKind::Bundle(app)) if !bundle::can_replace(app) => State::Download(version),
+                                _ => State::Available(version),
+                            }
+                        }
                         Ok(None) => {}
                         // A failed check (offline, rate limit…) is not worth bothering the user.
                         Err(e) => tracing::warn!("update check failed: {e:#}"),
@@ -158,7 +178,11 @@ impl UpdateNotice {
         self.state = State::Installing(version.clone());
         cx.notify();
         let v = version.clone();
-        let task = crate::backend::blocking(cx, move || install(&v));
+        let kind = self.kind.clone();
+        let task = crate::backend::blocking(cx, move || match kind {
+            Some(InstallKind::Bundle(app)) => bundle::install_bundle(&v, &app),
+            _ => install(&v),
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the update stopped unexpectedly")));
             this.update(cx, |this, cx| {
@@ -177,6 +201,16 @@ impl UpdateNotice {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(InstallKind::Bundle(app)) = &self.kind {
+            match bundle::relaunch(app) {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    self.state = State::Failed(format!("couldn't restart: {e}"));
+                    cx.notify();
+                }
+            }
+            return;
+        }
         // Replaces this process with the new executable; returns only on failure.
         let Err(e) = self_update::restart::restart();
         self.state = State::Failed(format!("couldn't restart: {e}"));
@@ -201,6 +235,17 @@ impl Render for UpdateNotice {
                         .into_any_element(),
                 ),
             ),
+            State::Download(v) => {
+                let url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/v{v}");
+                (
+                    format!("Strata {v} is available"),
+                    Some(
+                        btn_primary("update-download", "Download")
+                            .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url)))
+                            .into_any_element(),
+                    ),
+                )
+            }
             State::Installing(v) => (format!("Installing Strata {v}…"), None),
             State::ReadyToRestart(v) => (
                 format!("Strata {v} is installed"),
