@@ -61,11 +61,11 @@ pub fn screen_title(caption: impl AsRef<str>, title: impl Into<SharedString>) ->
         .child(lab(caption).truncate())
 }
 
-/// A white module: 16px radius and a thin ring, the design's main surface.
+/// A white module: 12px radius and a thin ring, the design's main surface.
 pub fn module() -> Div {
     div()
         .bg(c(PANEL))
-        .rounded(px(16.))
+        .rounded(px(12.))
         .border_1()
         .border_color(c(BORDER))
         .overflow_hidden()
@@ -134,6 +134,26 @@ pub fn btn_primary(id: impl Into<ElementId>, label: impl Into<SharedString>) -> 
         .font_weight(FontWeight::SEMIBOLD)
 }
 
+/// Black action, for what opens or plugs in something found.
+pub fn ink_btn(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_none()
+        .items_center()
+        .gap(px(8.))
+        .h(px(36.))
+        .px(px(14.))
+        .rounded(px(10.))
+        .bg(c(INK))
+        .cursor_pointer()
+        .hover(|s| s.bg(c(0x2A2A27)))
+        .font_family(mono())
+        .text_size(px(11.))
+        .text_color(c(0xFFFFFF))
+        .child(caps(label))
+}
+
 /// Filled destructive action (gpui-kit button).
 pub fn btn_danger(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {
     Button::new(id)
@@ -188,6 +208,11 @@ pub fn row_icon_btn(id: impl Into<ElementId>, name: IconName, danger: bool) -> S
 
 /// One option of a segmented control: mono uppercase, black when on.
 pub fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+    seg_box(id, on).child(caps(label))
+}
+
+/// A segment without its label, for one that starts with something else.
+pub fn seg_box(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
         .id(id)
         .h(px(26.))
@@ -203,7 +228,6 @@ pub fn seg(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -
         .bg(if on { c(SEG_ON) } else { ca(0) })
         .text_color(c(if on { 0xFFFFFF } else { MUTED }))
         .when(!on, |d| d.hover(|s| s.text_color(c(STRONG))))
-        .child(caps(label))
 }
 
 pub fn seg_group() -> Div {
@@ -299,8 +323,8 @@ pub fn kbd(keys: impl Into<SharedString>) -> Div {
         .flex_none()
         .items_center()
         .justify_center()
-        .min_w(px(22.))
-        .h(px(20.))
+        .min_w(px(20.))
+        .h(px(18.))
         .px(px(5.))
         .rounded(px(5.))
         .bg(c(KEY_BG))
@@ -310,6 +334,11 @@ pub fn kbd(keys: impl Into<SharedString>) -> Div {
         .text_size(px(10.5))
         .text_color(c(MUTED))
         .child(keys.into())
+}
+
+/// A key cap on a black button.
+pub fn dark_key(keys: impl Into<SharedString>) -> Div {
+    kbd(keys).bg(c(0x2A2A27)).border_b_0().text_color(c(KEY_EDGE))
 }
 
 #[cfg(test)]

@@ -126,15 +126,15 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
-  The connection dialog (`views/connection.rs`) shows and saves every
+  The connection screen (`views/connection.rs`) shows and saves every
   setting. A new connection can't take an existing name; editing (the gear
   on the active channel) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
   Renaming moves its keychain entry, agent access and agent sessions with it, and its open
-  tabs follow, drafts included. Deleting (from the same dialog, after a
+  tabs follow, drafts included. Deleting (from the same screen, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
-  read-only. Debug builds open the dialog at launch with
+  read-only. Debug builds open the screen at launch with
   `STRATA_DEV_OPEN=connection` or `STRATA_DEV_OPEN=edit:<name>`.
 - SSH tunnels (`strata-db/src/tunnel.rs`, russh): a connection with a
   `[connection.ssh]` table reaches Postgres through a `direct-tcpip`

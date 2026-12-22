@@ -733,7 +733,7 @@ impl DataView {
 
         div()
             .id("inspector")
-            .w(px(360.))
+            .w(px(320.))
             .flex_none()
             .h_full()
             .flex()
@@ -820,7 +820,7 @@ impl DataView {
                         .w_full()
                         .px(px(10.))
                         .py(px(8.))
-                        .text_color(c(if color == BRIGHT { CELL } else { color }))
+                        .text_color(c(if color == BRIGHT { CODE_TEXT } else { color }))
                         .child(self.pretty_json(v))
                         .into_any_element(),
                     _ => {
@@ -879,7 +879,7 @@ impl DataView {
             .font_family(mono())
             .child(
                 div()
-                    .w(px(112.))
+                    .w(px(96.))
                     .flex_none()
                     .pt(px(if editor.and_then(|e| e.field(i)).is_some() { 7. } else { 1. }))
                     .child(
