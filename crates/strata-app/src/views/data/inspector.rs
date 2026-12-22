@@ -820,7 +820,7 @@ impl DataView {
                         .w_full()
                         .px(px(10.))
                         .py(px(8.))
-                        .text_color(c(if color == BRIGHT { CELL } else { color }))
+                        .text_color(c(if color == BRIGHT { CODE_TEXT } else { color }))
                         .child(self.pretty_json(v))
                         .into_any_element(),
                     _ => {
