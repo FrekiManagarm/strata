@@ -169,16 +169,18 @@ impl DataView {
                     .when(!empty, |d| {
                         d.child(
                             div().id("grid-viewport").test_support().flex_1().min_h_0().vertical_scrollbar(&self.grid_scroll).child(
-                                uniform_list(
-                                    "grid-rows",
-                                    row_count,
-                                    cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                                        this.load_more_if_needed(range.end, cx);
-                                        range.map(|i| this.render_row(i, cx)).collect::<Vec<_>>()
-                                    }),
-                                )
-                                .size_full()
-                                .track_scroll(&self.grid_scroll),
+                                lock_to_own_axis(
+                                    uniform_list(
+                                        "grid-rows",
+                                        row_count,
+                                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                                            this.load_more_if_needed(range.end, cx);
+                                            range.map(|i| this.render_row(i, cx)).collect::<Vec<_>>()
+                                        }),
+                                    )
+                                    .size_full()
+                                    .track_scroll(&self.grid_scroll),
+                                ),
                             ),
                         )
                     }),
@@ -348,4 +350,12 @@ impl DataView {
             // Visible to UI tests (`gpui_kit::test`); inert in normal builds.
             .test_support()
     }
+}
+
+/// Keeps a vertical list from turning a sideways swipe into vertical
+/// scrolling: by default GPUI maps the X delta onto Y when an element only
+/// scrolls on Y, so scrolling the grid right also scrolled it down.
+pub(super) fn lock_to_own_axis(mut list: UniformList) -> UniformList {
+    list.style().restrict_scroll_to_axis = Some(true);
+    list
 }
