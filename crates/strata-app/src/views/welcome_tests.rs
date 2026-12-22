@@ -9,7 +9,7 @@ use crate::backend::{self, MockBackend};
 use strata_core::connection::Environment;
 
 fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WelcomeView>) {
-    let (window, view) = cx.update(|cx| {
+    let opened = cx.update(|cx| {
         gpui_kit::init(cx);
         crate::ui::theme::install(cx);
         backend::install(MockBackend::new(), cx);
@@ -19,8 +19,8 @@ fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<WelcomeView>) {
             cx,
             |window, cx| cx.new(|cx| WelcomeView::new(window, cx)),
         )
-        .expect("open test window")
     });
+    let (window, view) = cx.foreground_executor().block_test(opened).expect("open test window");
     cx.run_until_parked();
     (window, view)
 }

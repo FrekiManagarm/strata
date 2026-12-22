@@ -30,15 +30,15 @@ fn another(
     cx: &mut TestAppContext,
     make: impl FnOnce(&mut Window, &mut gpui_kit::Context<ConnectionView>) -> ConnectionView + 'static,
 ) -> (AnyWindowHandle, Entity<ConnectionView>) {
-    let (window, view) = cx.update(|cx| {
+    let opened = cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
         gpui_kit::open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             cx,
             |window, cx| cx.new(|cx| make(window, cx)),
         )
-        .expect("open test window")
     });
+    let (window, view) = cx.foreground_executor().block_test(opened).expect("open test window");
     cx.run_until_parked();
     (window, view)
 }
