@@ -10,6 +10,8 @@
 //! [`watch_sessions`]).
 
 pub mod tools;
+#[cfg(all(test, unix))]
+mod relay_tests;
 
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -212,7 +214,9 @@ impl ServerHandler for Server {
         if self.get_tool(&name).is_none() {
             return Err(ErrorData::invalid_params(format!("Strata has no tool named {name}."), None));
         }
-        let agent = context.peer.peer_info().map_or_else(|| AgentKind::from_client(""), |info| AgentKind::from_client(&info.client_info.name));
+        // From the handshake, or from each request's `_meta` for agents on
+        // the protocol without one.
+        let agent = AgentKind::from_client(context.client_info().map(|info| info.name).as_deref().unwrap_or_default());
         let args = request.arguments.unwrap_or_default();
         let outcome = match name.as_str() {
             "get_session" => self.get_session(agent, args, &context).await,

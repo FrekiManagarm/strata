@@ -11,8 +11,9 @@ crates/strata-app/src/    the `strata` binary (GPUI)
   views/    one GPUI entity per screen (data, console, agents, vectors…)
   ui/       design tokens, shared components, SQL highlighting
   backend/  the `Backend` trait the views call + `MockBackend`
+  mcp/      the MCP server agents reach on the local socket (rmcp)
      │
-crates/strata-mcp/        `strata mcp`: stdio ↔ local socket relay (stub for now)
+crates/strata-mcp/        `strata mcp`: stdio ↔ local socket relay, and the tool list
      │
 crates/strata-db/         Postgres driver: own tokio runtime, introspection,
      │                    reads in READ ONLY transactions, Apply in one transaction
@@ -26,7 +27,7 @@ crates/strata-core/       plain Rust: tables, drafts, SQL helpers, connections, 
 | `strata-core`   | no   | no    | Types and rules. Unit-tested (`cargo test`).           |
 | `strata-drafts` | no   | no    | Statement classification and Apply SQL. Unit-tested.   |
 | `strata-db`     | no   | yes   | Blocking API over a private tokio runtime.             |
-| `strata-mcp`    | no   | later | MCP relay to the running app. Stub until step 6.       |
+| `strata-mcp`    | no   | no    | Relay to the app's socket, plain threads. Unit-tested. |
 | `backend/`      | `spawn` only | no | Data access, run off the UI thread.          |
 | `ui/`           | yes  | no    | How things look. No state.                             |
 | `views/`        | yes  | no    | Screen state and rendering. Talk to the backend.       |
