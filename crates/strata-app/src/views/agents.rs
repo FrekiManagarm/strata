@@ -161,15 +161,7 @@ impl AgentsView {
     fn render_change(&self, change: &ProposedChange, pending: bool, applied: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let on = if pending { !self.excluded.contains(&change.id) } else { applied };
         let is_delete = change.kind == ChangeKind::Delete;
-        let widths: Vec<f32> = change
-            .columns
-            .iter()
-            .map(|n| match n.as_str() {
-                "id" => 100.,
-                "email" => 220.,
-                _ => 170.,
-            })
-            .collect();
+        let widths = column_widths(change);
         let id = change.id.clone();
         div()
             .flex_none()
@@ -235,22 +227,33 @@ impl AgentsView {
                                 .flex_none()
                                 .flex()
                                 .items_center()
-                                .px(px(14.))
+                                .px(px(CELL_PAD))
+                                .overflow_hidden()
                                 .text_color(c(SUBTLE))
-                                .child(name.clone())
+                                .child(div().min_w_0().truncate().child(name.clone()))
                         }),
                     ))
                     .children(change.rows.iter().map(|row| {
                         div().flex().h(px(30.)).border_b_1().border_color(c(ROWLINE)).children(row.iter().zip(&widths).map(
                             |(cell, w)| {
-                                let el = div().w(px(*w)).flex_none().flex().items_center().gap(px(6.)).px(px(14.));
+                                // Too long for the column: cut with an ellipsis.
+                                let el = div().w(px(*w)).flex_none().flex().items_center().gap(px(6.)).px(px(CELL_PAD)).overflow_hidden();
                                 match cell {
                                     Cell::Diff { from, to } => el
-                                        .child(div().text_color(c(DIFF_OLD)).line_through().child(display(from).to_string()))
-                                        .child(div().text_color(c(GONE)).child("→"))
-                                        .child(div().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(display(to).to_string())),
+                                        .child(div().min_w_0().truncate().text_color(c(DIFF_OLD)).line_through().child(display(from).to_string()))
+                                        .child(div().flex_none().text_color(c(GONE)).child("→"))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_color(c(DIFF_NEW))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(display(to).to_string()),
+                                        ),
                                     Cell::Plain(v) => el.child(
                                         div()
+                                            .min_w_0()
+                                            .truncate()
                                             .text_color(c(if is_delete { SUBTLE } else { TEXT }))
                                             .when(is_delete, |d| d.line_through())
                                             .child(display(v).to_string()),
@@ -724,4 +727,63 @@ fn agent_badge(session: &AgentSession, size: f32) -> impl IntoElement {
         .text_size(px(if size > 24. { 11. } else { 10. }))
         .font_weight(FontWeight::SEMIBOLD)
         .child(session.agent.initials())
+}
+
+/// Horizontal padding of a cell in a change's rows.
+const CELL_PAD: f32 = 14.;
+/// Advance of one character in the rows' monospace font (11.5 px).
+const CHAR_W: f32 = 7.;
+/// Narrowest and widest a column of a change gets.
+const COLUMN_MIN: f32 = 80.;
+const COLUMN_MAX: f32 = 360.;
+
+/// Width of each column of `change`, from its longest header or value
+/// (`old → new` for a change), so a UUID key fits and one long text doesn't
+/// push the others out. GPUI has no auto table layout: fixed widths keep the
+/// header aligned with the rows.
+fn column_widths(change: &ProposedChange) -> Vec<f32> {
+    let chars = |s: &str| s.chars().count();
+    change
+        .columns
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let longest = change
+                .rows
+                .iter()
+                .filter_map(|row| row.get(i))
+                .map(|cell| match cell {
+                    Cell::Plain(v) => chars(display(v)),
+                    Cell::Diff { from, to } => chars(display(from)) + chars(display(to)) + 3,
+                })
+                .fold(chars(name), usize::max);
+            (longest as f32 * CHAR_W + 2. * CELL_PAD).clamp(COLUMN_MIN, COLUMN_MAX)
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CELL_PAD, CHAR_W, COLUMN_MAX, COLUMN_MIN, column_widths};
+    use strata_core::agent::{Cell, ChangeKind, ProposedChange};
+
+    #[test]
+    fn columns_fit_their_longest_value_within_bounds() {
+        let uuid = "12a56562-0210-409f-9bd1-b421cbb9c668";
+        let change = ProposedChange {
+            id: "c".into(),
+            kind: ChangeKind::Update,
+            table: "public.pets".into(),
+            summary: String::new(),
+            columns: vec!["id".into(), "name".into(), "notes".into()],
+            rows: vec![vec![Cell::plain(uuid), Cell::diff("Nala", "Nala (test)"), Cell::plain("x".repeat(500))]],
+        };
+        let widths = column_widths(&change);
+        // The key fits whole, the change shows both values, the long text is capped.
+        assert!(widths[0] >= 36. * CHAR_W + 2. * CELL_PAD, "{widths:?}");
+        assert!(widths[1] >= (4. + 11. + 3.) * CHAR_W + 2. * CELL_PAD, "{widths:?}");
+        assert_eq!(widths[2], COLUMN_MAX);
+        let empty = ProposedChange { rows: vec![], ..change };
+        assert!(column_widths(&empty).iter().all(|w| *w == COLUMN_MIN));
+    }
 }
