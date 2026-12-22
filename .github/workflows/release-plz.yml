@@ -19,6 +19,13 @@ name: Release
 #   MACOS_CERTIFICATE_PASSWORD, APPLE_NOTARY_KEY, APPLE_NOTARY_KEY_ID,
 #   APPLE_NOTARY_ISSUER).
 #
+# Run by hand (Actions → Release → Run workflow, or
+# `gh workflow run Release -f tag=vX.Y.Z`), it only builds and attaches the
+# binaries of an existing release, e.g. when a macOS build was cancelled for
+# lack of runners. Re-running *all* jobs of a push run doesn't do that:
+# release-plz finds the tag already there and the builds are skipped. Re-run
+# only the failed jobs, or use this.
+#
 # Everything is in one workflow on purpose: a release created with the default
 # GITHUB_TOKEN does not trigger other workflows (`on: release`).
 #
@@ -28,6 +35,12 @@ name: Release
 on:
   push:
     branches: [dev, main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release to (re)build and attach binaries to, e.g. v0.3.3
+        required: true
+        type: string
 
 env:
   CARGO_TERM_COLOR: always
@@ -35,7 +48,7 @@ env:
 jobs:
   release:
     name: Tag and GitHub Release
-    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/main'
+    if: github.repository_owner == 'FrekiManagarm' && github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -64,15 +77,21 @@ jobs:
   build:
     name: Build ${{ matrix.target }}
     needs: release
-    if: needs.release.outputs.created == 'true' && needs.release.outputs.tag != ''
+    # `release` is skipped on a manual run, hence `!cancelled()`.
+    if: >-
+      !cancelled() && github.repository_owner == 'FrekiManagarm' && (
+        (github.event_name == 'workflow_dispatch' && inputs.tag != '') ||
+        (needs.release.outputs.created == 'true' && needs.release.outputs.tag != ''))
     runs-on: macos-latest
+    env:
+      TAG: ${{ inputs.tag || needs.release.outputs.tag }}
     strategy:
       matrix:
         target: [aarch64-apple-darwin, x86_64-apple-darwin]
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ needs.release.outputs.tag }}
+          ref: ${{ env.TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -85,7 +104,7 @@ jobs:
         # The binary sits at the archive root: self_update looks for `strata` there,
         # and picks the asset whose name contains the running build's target.
         run: |
-          name="strata-${{ needs.release.outputs.tag }}-${{ matrix.target }}.tar.gz"
+          name="strata-$TAG-${{ matrix.target }}.tar.gz"
           tar -czf "$name" -C "target/${{ matrix.target }}/release" strata
           echo "ARCHIVE=$name" >> "$GITHUB_ENV"
       - name: Install zipsign
@@ -155,8 +174,8 @@ jobs:
         # Developer ID and notarized when the step above found the secrets.
         run: |
           case "${{ matrix.target }}" in aarch64-*) arch=arm64 ;; *) arch=x86_64 ;; esac
-          dmg="Strata-${{ needs.release.outputs.tag }}-$arch.dmg"
-          scripts/bundle-macos.sh "target/${{ matrix.target }}/release/strata" "${{ needs.release.outputs.tag }}" "$RUNNER_TEMP/bundle" "$dmg"
+          dmg="Strata-$TAG-$arch.dmg"
+          scripts/bundle-macos.sh "target/${{ matrix.target }}/release/strata" "$TAG" "$RUNNER_TEMP/bundle" "$dmg"
           mv "$RUNNER_TEMP/bundle/$dmg" .
           echo "DMG=$dmg" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v4
@@ -169,6 +188,7 @@ jobs:
   publish:
     name: Attach binaries
     needs: [release, build]
+    if: ${{ !cancelled() && needs.build.result == 'success' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -181,7 +201,7 @@ jobs:
         working-directory: dist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release.outputs.tag }}
+          TAG: ${{ inputs.tag || needs.release.outputs.tag }}
         # Computed over the signed archives.
         run: |
           sha256sum *.tar.gz *.dmg > SHA256SUMS
@@ -190,7 +210,7 @@ jobs:
 
   release-pr:
     name: Release PR
-    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/dev'
+    if: github.repository_owner == 'FrekiManagarm' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -212,7 +232,7 @@ jobs:
 
   promote:
     name: Release PR to main
-    if: github.repository_owner == 'FrekiManagarm' && github.ref == 'refs/heads/dev'
+    if: github.repository_owner == 'FrekiManagarm' && github.event_name == 'push' && github.ref == 'refs/heads/dev'
     runs-on: ubuntu-latest
     permissions:
       contents: read
