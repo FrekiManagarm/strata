@@ -2,7 +2,7 @@
 
 # Strata
 
-**A native Postgres client where agents propose and you approve.**
+**A native database client where agents propose and you approve.**
 
 Built in Rust on [GPUI](https://gpui-kit.com). Every write, yours or an agent's, lands as a draft first.
 Nothing touches your database until you've seen the diff and pressed Apply.
