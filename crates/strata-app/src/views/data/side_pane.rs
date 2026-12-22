@@ -8,7 +8,7 @@ use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::grid::column_width;
+use super::grid::{column_width, lock_to_own_axis};
 use crate::backend;
 use crate::ui::*;
 use strata_core::query::{Filter, TableQuery};
@@ -260,15 +260,17 @@ impl Render for SidePane {
                             .child(header)
                             .child(
                                 div().id("side-viewport").flex_1().min_h_0().vertical_scrollbar(&self.scroll).child(
-                                    uniform_list(
-                                        "side-rows",
-                                        count,
-                                        cx.processor(|this, range: std::ops::Range<usize>, _, _| {
-                                            range.map(|i| this.render_row(i)).collect::<Vec<_>>()
-                                        }),
-                                    )
-                                    .size_full()
-                                    .track_scroll(&self.scroll),
+                                    lock_to_own_axis(
+                                        uniform_list(
+                                            "side-rows",
+                                            count,
+                                            cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+                                                range.map(|i| this.render_row(i)).collect::<Vec<_>>()
+                                            }),
+                                        )
+                                        .size_full()
+                                        .track_scroll(&self.scroll),
+                                    ),
                                 ),
                             ),
                     )

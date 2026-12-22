@@ -225,6 +225,16 @@ pub fn agent_tint(agent: &AgentKind) -> u32 {
     }
 }
 
+/// The agent's logo (asset path) and its color, when Strata has one.
+/// Codex and other agents show their initials instead.
+pub fn agent_logo(agent: &AgentKind) -> Option<(&'static str, u32)> {
+    match agent {
+        AgentKind::ClaudeCode => Some(("agents/claude.svg", 0xD97757)),
+        AgentKind::Cursor => Some(("agents/cursor.svg", 0x18181B)),
+        AgentKind::Codex | AgentKind::Other(_) => None,
+    }
+}
+
 /// Color of a document source in the vector projection.
 pub fn source_color(source: &str) -> u32 {
     match source {

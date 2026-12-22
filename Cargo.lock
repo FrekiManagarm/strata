@@ -8265,7 +8265,7 @@ checksum = "d08889ec5408683408db66ad89e0e1f93dff55c73a4ccc71c427d5b277ee47e6"
 
 [[package]]
 name = "strata-app"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "gpui-kit",
@@ -8286,7 +8286,7 @@ dependencies = [
 
 [[package]]
 name = "strata-core"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "insta",
  "proptest",
@@ -8295,7 +8295,7 @@ dependencies = [
 
 [[package]]
 name = "strata-db"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "futures-util",
  "russh",
@@ -8312,7 +8312,7 @@ dependencies = [
 
 [[package]]
 name = "strata-drafts"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "insta",
  "pg_query",
@@ -8322,7 +8322,7 @@ dependencies = [
 
 [[package]]
 name = "strata-mcp"
-version = "0.3.2"
+version = "0.3.3"
 dependencies = [
  "anyhow",
  "directories",

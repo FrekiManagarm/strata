@@ -49,7 +49,7 @@ fn main() {
     };
 
     gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
+        .with_assets(ui::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
             ui::theme::install(cx);
