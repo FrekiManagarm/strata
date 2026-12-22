@@ -31,7 +31,8 @@ struct BigTable {
 
 /// Tables Postgres allows but the grid can't edit: `pair` (composite key,
 /// same first column), `nokey` (duplicate rows), `nocols` (no columns),
-/// `locked` (a read-only connection).
+/// `locked` (a read-only connection). And `orders`, whose `user_id` points
+/// at `big`.
 fn awkward(table: &TableRef) -> Option<TableData> {
     let int = |n: &str| Column::new(n, "int4", ColumnKind::Number).editable();
     let rows = |rs: &[&[&str]]| rs.iter().map(|r| Row { values: r.iter().map(|v| Some(v.to_string())).collect() }).collect();
@@ -40,6 +41,13 @@ fn awkward(table: &TableRef) -> Option<TableData> {
         "nokey" => (vec![int("a"), int("b")], rows(&[&["1", "1"], &["1", "1"]]), false),
         "nocols" => (vec![], rows(&[&[], &[]]), false),
         "locked" => (vec![int("id").primary_key(), int("n")], rows(&[&["1", "10"], &["2", "20"]]), true),
+        "orders" => {
+            let text = |n: &str| Column::new(n, "text", ColumnKind::Text).editable();
+            let columns = vec![Column::new("id", "int4", ColumnKind::Number).primary_key(), int("user_id").references("public", "big", "id"), text("status"), text("note")];
+            let mut rows: Vec<Row> = rows(&[&["1", "42", "paid", ""], &["2", "43", "sent", ""]]);
+            rows.iter_mut().for_each(|r| r.values[3] = None);
+            (columns, rows, false)
+        }
         _ => return None,
     };
     Some(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more: false, read_only })
@@ -545,7 +553,7 @@ fn tables_the_grid_cant_edit_are_read_only_and_rows_stay_distinct(cx: &mut TestA
             window.render_frame(cx);
             assert!(window.try_find(format!("del-{second}")).is_none(), "{name}: no delete button");
             assert!(window.try_find(format!("edit-{second}")).is_none(), "{name}: no edit button");
-            assert!(window.try_find("insp-edit").is_none() && window.try_find("insp-del").is_none(), "{name}");
+            assert!(window.try_find("insp-del").is_none(), "{name}: no delete in the inspector");
             assert!(window.find("read-only-badge").visible(), "{name}: says why");
         })
         .unwrap();
@@ -574,13 +582,6 @@ fn a_failed_reference_lookup_is_shown_not_hidden(cx: &mut TestAppContext) {
         assert_eq!(Some(key), v.selected.clone());
         assert!(error.contains("permission denied"), "{error}");
     });
-    // It lives in the Related tab of the row details.
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("itab-related", cx);
-    })
-    .unwrap();
-    cx.run_until_parked();
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
         assert!(window.find("references-error").visible());
@@ -590,6 +591,90 @@ fn a_failed_reference_lookup_is_shown_not_hidden(cx: &mut TestAppContext) {
     // A table where it works clears it.
     open_table(handle, &view, "big", cx);
     view.read_with(cx, |v, _| assert!(v.references_error.is_none()));
+}
+
+/// Type `value` in the inspector's text field of `column`.
+fn type_in(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, column: usize, value: &str, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let input = view.read(cx).editor.as_ref().expect("the fields are live").text_input(column);
+        input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.replace_all(value.to_string(), window, cx);
+        });
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn typing_in_the_inspector_drafts_only_that_field(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    open_table(handle, &view, "orders", cx);
+    type_in(handle, &view, 2, "refunded", cx);
+    view.read_with(cx, |v, _| {
+        let request = v.apply_request().expect("a draft");
+        let changes = request.changes.changes(&request.columns);
+        assert_eq!(changes.len(), 1);
+        let strata_core::changeset::RowChange::Update { key, cells, .. } = &changes[0] else { panic!("{changes:?}") };
+        assert_eq!((key.as_str(), cells.as_slice()), ("1", &[("status".to_string(), Some("refunded".to_string()))][..]), "the NULL note is left alone");
+    });
+
+    // A value the column can't hold leaves the draft, and blocks the review.
+    type_in(handle, &view, 1, "42x", cx);
+    view.update(cx, |v, cx| {
+        assert_eq!(v.changes.changes(&v.data.as_ref().unwrap().columns).len(), 1);
+        v.review(cx);
+        assert!(matches!(&v.toast, Some(super::Toast::Error(e)) if e.contains("user_id must be a number")));
+    });
+    type_in(handle, &view, 1, "42", cx);
+
+    // The struck-through value puts it back: nothing is pending any more.
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("was-status", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.changes.is_empty() && v.originals.is_empty()));
+}
+
+#[gpui_kit::test]
+fn a_foreign_key_leads_to_the_row_it_points_at(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    open_table(handle, &view, "orders", cx);
+    type_in(handle, &view, 2, "refunded", cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click("follow-user_id", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.table, TableRef::new("public", "big"));
+        assert_eq!(v.custom_where, "id = '42'");
+        assert!(v.selected.is_some() && v.load_error.is_none());
+        assert!(v.has_drafts(&TableRef::new("public", "orders")), "its draft waits in its tab");
+    });
+}
+
+#[gpui_kit::test]
+fn a_row_marked_for_deletion_locks_its_fields_until_restored(cx: &mut TestAppContext) {
+    let (handle, view) = open(cx);
+    open_table(handle, &view, "orders", cx);
+    for (button, deleted) in [("insp-del", true), ("insp-restore", false)] {
+        cx.update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(button, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle, |_, window, cx| window.render_frame(cx)).unwrap();
+        view.read_with(cx, |v, _| {
+            assert_eq!(v.changes.is_deleted("1"), deleted);
+            assert_eq!(v.editor.is_none(), deleted, "{button}");
+        });
+    }
 }
 
 #[gpui_kit::test]

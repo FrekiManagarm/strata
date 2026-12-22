@@ -18,7 +18,7 @@ pub enum Command {
     Dismiss,
     /// `⌘S`: apply pending changes (data viewer).
     Apply,
-    /// `⌘↵`: the active view's main action (run query, save draft, search).
+    /// `⌘↵`: the active view's main action (run query, review drafts, search).
     Submit,
     /// `⌘B`: show or hide the navigator.
     ToggleNavigator,

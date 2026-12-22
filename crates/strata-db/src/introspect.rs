@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use strata_core::catalog::{Badge, CatalogNode, NodeKind};
 use strata_core::graph::{self, CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, Parent, RowGraph};
 use strata_core::sql::{ident, quote};
-use strata_core::table::{Column, ColumnKind, Reference, RowKey, TableRef};
+use strata_core::table::{Column, ColumnKind, ForeignKey, Reference, RowKey, TableRef};
 use tokio_postgres::Client;
 
 use crate::{Error, Result};
@@ -46,12 +46,22 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
                 EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)),
                 EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'u' AND k.conkey = ARRAY[a.attnum]::int2[]),
                 a.attgenerated <> '' OR a.attidentity = 'a',
-                c.relkind IN ('r', 'p')
+                c.relkind IN ('r', 'p'),
+                fk.target
          FROM pg_attribute a
          JOIN pg_class c ON c.oid = a.attrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
          JOIN pg_type t ON t.oid = a.atttypid
          LEFT JOIN pg_type et ON et.oid = t.typelem
+         LEFT JOIN LATERAL (
+             SELECT ARRAY[fn.nspname::text, fc.relname::text, fa.attname::text] AS target
+             FROM pg_constraint k
+             JOIN pg_class fc ON fc.oid = k.confrelid
+             JOIN pg_namespace fn ON fn.oid = fc.relnamespace
+             JOIN pg_attribute fa ON fa.attrelid = k.confrelid AND fa.attnum = k.confkey[1]
+             WHERE k.conrelid = c.oid AND k.contype = 'f' AND k.conkey = ARRAY[a.attnum]::int2[]
+             ORDER BY k.conname LIMIT 1
+         ) fk ON true
          WHERE a.attnum > 0 AND NOT a.attisdropped
            AND c.relkind IN ('r', 'p', 'v', 'm', 'f')
            AND {USER_SCHEMAS}
@@ -80,6 +90,13 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
             column.unique = r.get(9);
             let generated: bool = r.get(10);
             let real_table: bool = r.get(11);
+            if let Some([schema, table, target]) = r.get::<_, Option<Vec<String>>>(12).as_deref() {
+                column.foreign_key = Some(ForeignKey {
+                    schema: schema.clone(),
+                    table: table.clone(),
+                    column: target.clone(),
+                });
+            }
             // Provisional: tables without a primary key are fixed up below.
             column.editable = real_table && !column.primary_key && !generated;
             CatalogColumn {
