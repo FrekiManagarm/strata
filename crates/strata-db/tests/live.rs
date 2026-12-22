@@ -121,6 +121,13 @@ fn live_round_trip() {
     let odd = TableRef::new("strata_live", "Order Items").on("live");
     assert_eq!(db.fetch_table(&p, &odd, &TableQuery::default()).unwrap().rows.len(), 1);
 
+    // ---- foreign keys lead to the row they point at
+    let orders = db.fetch_table(&p, &TableRef::new("strata_live", "orders").on("live"), &TableQuery::default()).unwrap();
+    let target = |name: &str| orders.columns.iter().find(|c| c.name == name).unwrap().foreign_key.clone();
+    let fk = target("user_id").expect("user_id references users");
+    assert_eq!((fk.schema.as_str(), fk.table.as_str(), fk.column.as_str()), ("strata_live", "users", "id"));
+    assert_eq!(target("id"), None);
+
     // ---- grid filters can't smuggle a second statement
     let sneaky = TableQuery {
         filters: vec![Filter::new("x", "true; DELETE FROM strata_live.users")],
