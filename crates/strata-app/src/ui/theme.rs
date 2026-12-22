@@ -48,6 +48,8 @@ pub const TEXT: u32 = 0x2B2B28;
 pub const STRONG: u32 = 0x111111;
 pub const MUTED: u32 = 0x55554F;
 pub const SUBTLE: u32 = 0x7A7A73;
+/// Small captions on the header band or beside form fields (4.5:1).
+pub const CAPTION: u32 = 0x5F5F59;
 pub const DIM: u32 = 0x8A8A83;
 pub const FAINT: u32 = 0x9A9A94;
 pub const CELL: u32 = 0x2B2B28;
@@ -91,7 +93,6 @@ pub const DIFF_NEW: u32 = 0x146C3B;
 pub const RED_WASH: u32 = 0xE5352B14;
 pub const RED_EDGE: u32 = 0xE5352B59;
 pub const GREEN_WASH: u32 = 0x2E9E5B14;
-pub const GREEN_EDGE: u32 = 0x2E9E5B59;
 pub const YELLOW_WASH: u32 = 0xD9822B1F;
 
 /// `0xRRGGBB` to a color.
@@ -144,7 +145,8 @@ pub fn install(cx: &mut App) {
         k.border = c(CONTROL);
         k.input = c(LINE);
         k.ring = c(ACCENT);
-        k.caret = c(STRONG);
+        // Seen on white fields and on the black URL fields alike.
+        k.caret = c(ACCENT);
         k.selection = ca(0xFF4F0033);
         k.muted = c(WELL);
         k.muted_foreground = c(SUBTLE);

@@ -387,7 +387,7 @@ impl VectorsView {
 
         div()
             .id("neighbors")
-            .w(px(330.))
+            .w(px(320.))
             .flex_none()
             .h_full()
             .px(px(12.))

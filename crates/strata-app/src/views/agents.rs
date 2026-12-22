@@ -683,7 +683,7 @@ impl Render for AgentsView {
         div()
             .size_full()
             .flex()
-            .gap(px(10.))
+            .gap(px(6.))
             .child(
                 div()
                     .w(px(300.))
@@ -691,7 +691,7 @@ impl Render for AgentsView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(6.))
                     .child(self.render_queue(cx))
                     .child(self.render_access(cx)),
             )

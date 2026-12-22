@@ -15,12 +15,34 @@ use strata_core::catalog::{self, ConnectionEntry};
 const BAND: u32 = 0xDCDCD7;
 /// Room left of the wordmark for the window's traffic lights.
 const TRAFFIC_LIGHTS: f32 = 80.;
+/// Channels with a shortcut, `⌃1–9`.
+pub const CHANNELS: usize = 9;
+
+/// A free channel; `next` is the one the database being added will take.
+fn socket(i: usize, next: bool) -> Div {
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .w(px(32.))
+        .h(px(30.))
+        .rounded(px(8.))
+        .border(px(1.5))
+        .border_dashed()
+        .border_color(c(if next { ACCENT } else { 0xA8A8A1 }))
+        .when(next, |d| d.bg(c(0xFFF4EE)))
+        .font_family(mono())
+        .text_size(px(10.5))
+        .text_color(c(if next { ACCENT2 } else { CAPTION }))
+        .child(format!("⌃{}", i + 1))
+}
 
 impl Workspace {
     /// The connection the navigator (and so the screens) is on, unless the
-    /// welcome screen is up.
+    /// welcome screen is up or a connection is being added.
     fn active_connection(&self, cx: &App) -> Option<String> {
-        if self.show_welcome {
+        if self.show_welcome || self.adding_connection(cx) {
             return None;
         }
         self.navigator.read(cx).context().map(|c| c.connection)
@@ -35,13 +57,18 @@ impl Workspace {
             .enumerate()
             .map(|(i, conn)| self.render_channel(i, conn, active.as_deref() == Some(conn.name()), cx))
             .collect();
+        // While a database is being plugged in, the free channels show as
+        // empty sockets and the next one is lit.
+        let plugging = self.show_welcome || self.adding_connection(cx);
+        let taken = connections.len();
+        let sockets = (taken..CHANNELS).filter(|_| plugging).map(|i| socket(i, i == taken));
 
         div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(6.))
-            .h(px(38.))
+            .gap(px(4.))
+            .h(px(40.))
             .pl(px(TRAFFIC_LIGHTS))
             .pr(px(5.))
             .rounded(px(12.))
@@ -52,16 +79,15 @@ impl Workspace {
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(7.))
-                    .pl(px(4.))
+                    .gap(px(6.))
+                    .pl(px(6.))
                     .pr(px(10.))
-                    .font_family(mono())
-                    .text_size(px(12.))
+                    .text_size(px(13.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(c(STRONG))
                     .cursor_pointer()
-                    .child("STRATA")
-                    .child(div().size(px(6.)).rounded_full().bg(c(ACCENT)))
+                    .child(logo(18.))
+                    .child("Strata")
                     .tooltip(tip("Command palette  ⌘K"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
             )
@@ -75,22 +101,23 @@ impl Workspace {
                     .gap(px(4.))
                     .overflow_x_scroll()
                     .children(channels)
-                    .child(
+                    .children(sockets)
+                    .when(!plugging, |d| d.child(
                         div()
                             .id("new-connection")
                             .flex_none()
-                            .size(px(28.))
+                            .size(px(30.))
                             .flex()
                             .items_center()
                             .justify_center()
                             .rounded(px(8.))
-                            .text_color(c(if self.show_welcome { ACCENT } else { MUTED }))
+                            .text_color(c(MUTED))
                             .cursor_pointer()
                             .hover(|s| s.bg(ca(0xFFFFFF99)).text_color(c(STRONG)))
                             .child(Icon::new(IconName::Plus).size(px(14.)))
-                            .tooltip(tip("New connection"))
+                            .tooltip(tip("New connection  ⌘N"))
                             .on_click(cx.listener(|this, _, window, cx| this.open_connection(window, cx))),
-                    ),
+                    )),
             )
             .child(self.render_screens(cx))
             .child(
@@ -100,7 +127,7 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(px(6.))
-                    .h(px(28.))
+                    .h(px(30.))
                     .px(px(10.))
                     .rounded(px(8.))
                     .cursor_pointer()
@@ -123,15 +150,15 @@ impl Workspace {
                     .flex_none()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(28.))
-                    .pl(px(12.))
-                    .pr(px(5.))
+                    .h(px(30.))
+                    .pl(px(10.))
+                    .pr(px(6.))
                     .rounded(px(8.))
                     .bg(c(INK))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(0x2A2A27)))
                     .child(div().font_family(mono()).text_size(px(10.5)).text_color(c(0xFFFFFF)).child("SWITCHBOARD"))
-                    .child(kbd("⌘O").bg(c(0x2A2A27)).border_b_0().text_color(c(KEY_EDGE)))
+                    .child(dark_key("⌘O"))
                     .tooltip(tip("Every connection, by environment"))
                     .on_click(cx.listener(|this, _, window, cx| this.open_switchboard(window, cx))),
             )
@@ -164,8 +191,8 @@ impl Workspace {
             .gap(px(8.))
             .h(px(30.))
             .pl(px(10.))
-            .pr(px(if on { 4. } else { 8. }))
-            .rounded(px(9.))
+            .pr(px(if on { 4. } else { 6. }))
+            .rounded(px(8.))
             .cursor_pointer()
             .when(on, |d| d.bg(c(PANEL)).border_1().border_color(c(BORDER)))
             .when(!on, |d| d.hover(|s| s.bg(ca(0xFFFFFF99))))
@@ -184,8 +211,11 @@ impl Workspace {
             })
             .child(led(env, 7.))
             .child(div().min_w_0().max_w(px(180.)).truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name.clone()))
+            .when(!sub.is_empty(), |d| {
+                d.child(div().min_w_0().max_w(px(180.)).truncate().font_family(mono()).text_size(px(10.5)).text_color(c(CAPTION)).child(sub.clone()))
+            })
             .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
-            .when(i < 9, |d| d.child(kbd(format!("⌃{}", i + 1))))
+            .when(i < CHANNELS, |d| d.child(kbd(format!("⌃{}", i + 1))))
             .when(on, |d| {
                 d.child(
                     row_icon_btn("edit-connection", IconName::Settings2, false)
@@ -231,9 +261,9 @@ impl Workspace {
                 })
                 .when(self.show_welcome, |d| d.opacity(0.4).cursor_not_allowed().tooltip(tip("Connect a database first")))
                 .when(!self.show_welcome, |d| {
-                    d.on_click(cx.listener(move |this, _, _, cx| {
+                    d.on_click(cx.listener(move |this, _, window, cx| {
                         // DATA from the console goes back to the data viewer.
-                        this.navigate(route, cx);
+                        this.pick_screen(route, window, cx);
                     }))
                 })
         }))

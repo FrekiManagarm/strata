@@ -202,7 +202,7 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
     };
     items.extend([
         action("New SQL query", "Console".into(), "›", "", PaletteAction::Navigate(Route::Console)),
-        action("New connection", "Connections".into(), "+", "", PaletteAction::NewConnection),
+        action("New connection", "Connections".into(), "+", "⌘N", PaletteAction::NewConnection),
         action(
             "Agent review",
             format!("{pending_agents} pending"),

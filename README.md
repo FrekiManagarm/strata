@@ -99,7 +99,8 @@ STRATA_BACKEND=mock cargo run
 ```
 
 Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
-Paste a `postgres://` URL into the New connection dialog to fill it in.
+Paste a `postgres://` URL on the welcome screen or in New connection (<kbd>⌘N</kbd>). Strata finds the servers running on this
+machine from Docker and open local ports only; it never reads `.env` files.
 
 ### Connecting an agent
 
@@ -123,6 +124,7 @@ so an agent can't go around you. If Strata isn't open, the relay just says so.
 | <kbd>⌘S</kbd> | Apply pending changes |
 | <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any channel |
 | <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
+| <kbd>⌘N</kbd> | Plug in another database |
 | <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
 | <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
 | <kbd>⌘B</kbd> | Show or hide the navigator |
