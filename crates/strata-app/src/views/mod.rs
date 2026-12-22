@@ -8,9 +8,11 @@
 //! | SQL console             | [`console`]    |
 //! | Agent review (MCP)      | [`agents`]     |
 //! | Vector explorer         | [`vectors`]    |
-//! | New connection dialog   | [`connection`] |
+//! | Add or edit a connection | [`connection`] |
 //! | Command palette (⌘K)    | [`palette`]    |
 //! | Welcome (no connection) | [`welcome`]    |
+//!
+//! [`plug`] holds what the welcome and connection screens share.
 
 pub mod agents;
 pub mod connection;
@@ -18,6 +20,7 @@ pub mod console;
 pub mod data;
 pub mod graph;
 pub mod palette;
+pub mod plug;
 pub mod recent;
 pub mod switchboard;
 pub mod vectors;
