@@ -4,7 +4,7 @@ default-members = ["crates/strata-app"]
 resolver = "3"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2024"
 
 [workspace.dependencies]
@@ -18,7 +18,7 @@ directories = "6"
 keyring = { version = "3", features = ["apple-native", "windows-native", "linux-native"] }
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
-gpui-kit = { version = "0.12.0", features = ["gpui-fast"] }
+gpui-kit = { version = "1.0.0", features = ["gpui-fast"] }
 futures-util = "0.3"
 insta = "1"
 proptest = "1"
