@@ -12,7 +12,7 @@ Nothing touches your database until you've seen the diff and pressed Apply.
 ![Postgres](https://img.shields.io/badge/postgres-native-336791?logo=postgresql&logoColor=white)
 ![Status](https://img.shields.io/badge/status-early_preview-yellow)
 
-<img src="docs/screenshots/data.png" alt="Strata data viewer: schema explorer, filter chips, the generated SQL and a row inspector" width="100%">
+<img src="docs/screenshots/data.png" alt="Strata data viewer: database navigator, WHERE and ORDER BY bar, the grid and a row inspector" width="100%">
 
 </div>
 
