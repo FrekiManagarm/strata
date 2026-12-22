@@ -4,14 +4,16 @@
 //!
 //! The app is the MCP server: it owns connections, drafts and the review
 //! queue, so an agent's writes can never bypass human review. It listens on
-//! a local socket ([`socket_path`]). The relay will be a thin pipe: MCP on
-//! stdio from the agent, forwarded to that socket. When the app isn't
-//! running, the relay still lists the [`tools`] and answers each call with
-//! [`APP_NOT_RUNNING`].
-//!
-//! The relay itself isn't implemented yet: for now `strata mcp` only says so.
+//! a local socket ([`socket_path`]). The relay is a thin pipe: MCP on
+//! stdio from the agent, forwarded to that socket line by line. When the app
+//! isn't running, the relay still lists the [`tools`] and answers each call
+//! with [`APP_NOT_RUNNING`] (see [`relay`]).
+
+mod relay;
 
 use std::path::{Path, PathBuf};
+
+pub use relay::{PROTOCOL_VERSIONS, offline, relay};
 
 use serde_json::{Value, json};
 
@@ -168,9 +170,11 @@ pub fn tools() -> Vec<Value> {
     ]
 }
 
-/// Run the relay until stdin closes.
+/// Run the relay on stdin and stdout until the agent closes stdin.
 pub fn run() -> anyhow::Result<()> {
-    anyhow::bail!("the Strata MCP relay isn't available yet. {APP_NOT_RUNNING}")
+    let socket = config_dir().map(|dir| socket_path(&dir));
+    relay(std::io::stdin().lock(), std::io::stdout(), socket)?;
+    Ok(())
 }
 
 #[cfg(test)]
