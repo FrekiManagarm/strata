@@ -2,7 +2,7 @@
 
 # Strata
 
-**A native Postgres client where agents propose and you approve.**
+**A native database client where agents propose and you approve.**
 
 Built in Rust on [GPUI](https://gpui-kit.com). Every write, yours or an agent's, lands as a draft first.
 Nothing touches your database until you've seen the diff and pressed Apply.
@@ -65,9 +65,9 @@ Strata is an early preview. Here's where each part stands:
 | Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
-| Agent review and per-connection access | Done: sessions and access are saved; agents reach it once the relay lands |
+| Agent review and per-connection access | Works: sessions and access are saved |
 | Vector explorer | UI done, served by the mock backend |
-| `strata mcp`, the relay agents connect to | Stub, coming next |
+| `strata mcp`, the relay agents connect to | Works on macOS and Linux; Windows later |
 | MySQL, SQLite | Not planned yet |
 
 Developed and tested on macOS. CI also runs the core crates on Linux.
@@ -104,14 +104,18 @@ machine from Docker and open local ports only; it never reads `.env` files.
 
 ### Connecting an agent
 
-Once the MCP relay lands, adding Strata to an agent will look like this:
+Add Strata to your agent as an MCP server that runs `strata mcp`. With Claude Code:
 
 ```sh
-claude mcp add strata -- strata mcp
+claude mcp add strata -- /Applications/Strata.app/Contents/MacOS/strata mcp
 ```
 
-The relay forwards to the running app over a local socket. The app owns connections, drafts and the review queue,
-so an agent can't go around you. If Strata isn't open, the relay just says so.
+Use `strata mcp` instead if the bare `strata` binary is on your `PATH`.
+
+The relay forwards to the running app over a local socket, readable by you only. The app owns connections, drafts
+and the review queue, so an agent can't go around you. Agents see no connection until you give it READ or DRAFT
+access on the Agents screen. If Strata isn't open, the agent still sees the tools, and each call answers that
+Strata isn't running; it works as soon as you open Strata, without restarting the agent.
 
 ## Keyboard
 

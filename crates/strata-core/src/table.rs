@@ -76,6 +76,16 @@ pub struct Column {
     pub unique: bool,
     /// Whether the inspector lets the user change it.
     pub editable: bool,
+    /// What it points at, when it is a foreign key of its own (one column).
+    pub foreign_key: Option<ForeignKey>,
+}
+
+/// The column a foreign key points at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ForeignKey {
+    pub schema: String,
+    pub table: String,
+    pub column: String,
 }
 
 impl Column {
@@ -89,6 +99,7 @@ impl Column {
             primary_key: false,
             unique: false,
             editable: false,
+            foreign_key: None,
         }
     }
 
@@ -104,6 +115,15 @@ impl Column {
 
     pub fn editable(mut self) -> Self {
         self.editable = true;
+        self
+    }
+
+    pub fn references(mut self, schema: impl Into<String>, table: impl Into<String>, column: impl Into<String>) -> Self {
+        self.foreign_key = Some(ForeignKey {
+            schema: schema.into(),
+            table: table.into(),
+            column: column.into(),
+        });
         self
     }
 

@@ -468,6 +468,7 @@ impl DataView {
             .border_color(c(DIVIDER))
             .child(
                 icon_btn("toggle-navigator", IconName::PanelLeft)
+                    .flex_none()
                     .tooltip(tip("Navigator  ⌘B"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ToggleNavigator))),
             )
@@ -858,8 +859,8 @@ impl DataView {
             })
     }
 
-    /// The grid area of the left module: the grid, the drop zone that
-    /// splits the view while a tab is dragged, and the row inspector.
+    /// The grid area of the left module: the grid, and the drop zone that
+    /// splits the view while a tab is dragged.
     pub(super) fn render_panes(&self, left: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let split = self.is_split();
         let drop_zone = self.dragging_tab && cx.has_active_drag() && !split && self.tabs.left.len() > 1;
@@ -892,7 +893,6 @@ impl DataView {
                         .on_drop(cx.listener(|this, d: &DraggedTab, window, cx| this.drop_tab(d, Side::Right, window, cx))),
                 )
             })
-            .when(self.inspector_open && self.data.is_some(), |d| d.child(self.render_inspector(cx)))
             .into_any_element()
     }
 

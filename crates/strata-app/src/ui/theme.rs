@@ -65,6 +65,8 @@ pub const ACCENT2: u32 = 0xB83A00;
 pub const ACCENT_SOFT: u32 = 0xC2410C;
 /// Accent fill behind drafted cells and drop targets (alpha).
 pub const ACCENT_WASH: u32 = 0xFF4F0014;
+/// Fill of a drafted field.
+pub const DRAFT_BG: u32 = 0xFFF4EE;
 /// Accent outline of drafted fields and focused targets (alpha).
 pub const ACCENT_EDGE: u32 = 0xFF4F0080;
 
@@ -93,7 +95,6 @@ pub const DIFF_NEW: u32 = 0x146C3B;
 pub const RED_WASH: u32 = 0xE5352B14;
 pub const RED_EDGE: u32 = 0xE5352B59;
 pub const GREEN_WASH: u32 = 0x2E9E5B14;
-pub const YELLOW_WASH: u32 = 0xD9822B1F;
 
 /// `0xRRGGBB` to a color.
 pub fn c(hex: u32) -> Hsla {

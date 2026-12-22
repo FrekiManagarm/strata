@@ -69,9 +69,23 @@ stage=$(mktemp -d)
 trap 'rm -rf "$stage"' EXIT
 ditto "$app" "$stage/Strata.app"
 ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname Strata -srcfolder "$stage" -format UDZO "$out/$dmg"
+# No -quiet: it closes stderr too, which hides why hdiutil failed. On CI
+# runners `hdiutil create` sometimes fails with "Resource busy" while another
+# process still holds the staged files, so it gets a few more tries.
+for attempt in 1 2 3 4 5; do
+  if hdiutil create -volname Strata -srcfolder "$stage" -format UDZO "$out/$dmg" >/dev/null; then
+    break
+  fi
+  if [[ $attempt -eq 5 ]]; then
+    echo "hdiutil create failed $attempt times" >&2
+    exit 1
+  fi
+  echo "hdiutil create failed (attempt $attempt), retrying" >&2
+  rm -f "$out/$dmg"
+  sleep $((attempt * 5))
+done
 codesign --force ${identity:+--timestamp} --sign "${identity:--}" "$out/$dmg"
-hdiutil verify -quiet "$out/$dmg"
+hdiutil verify "$out/$dmg" >/dev/null
 
 if [[ -n $identity && -n ${STRATA_NOTARY_KEY:-} ]]; then
   xcrun notarytool submit "$out/$dmg" --wait \

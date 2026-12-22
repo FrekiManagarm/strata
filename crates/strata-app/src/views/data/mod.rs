@@ -2,13 +2,13 @@
 //!
 //! Flow: the view builds a [`TableQuery`] from the column filters, the
 //! typed `WHERE` condition and the sort, the backend returns a page ([`TableData`]), and the grid shows
-//! it with the [`ChangeSet`] overlaid. Edits made in the inspector and row
+//! it with the [`ChangeSet`] overlaid. What is typed in the inspector and row
 //! deletions only go into the changeset; Apply (⌘S) opens the confirmation
 //! dialog, and confirming sends everything in one transaction.
 //!
 //! - [`grid`]: the table itself
 //! - [`column_filter`]: the filter popover of a column header
-//! - [`inspector`]: the row panel and its editor
+//! - [`inspector`]: the row panel and its live fields
 //! - [`apply_dialog`]: the confirmation overlay
 //! - [`tabs`]: which tables are open in which pane
 //! - [`lens`]: tab bars, breadcrumb, actions menu and the split layout
@@ -41,7 +41,7 @@ use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
 use column_filter::FilterPopover;
-use inspector::{InspectorTab, RowEditor};
+use inspector::RowEditor;
 use lens::Popup;
 use side_pane::SidePane;
 use strata_core::catalog::CatalogNode;
@@ -176,9 +176,8 @@ pub struct DataView {
     references: Option<(RowKey, Vec<Reference>)>,
     /// Why they couldn't be loaded, for that row.
     references_error: Option<(RowKey, String)>,
-    /// Set while the inspector is in edit mode.
+    /// The fields of the row in the inspector, when it can be edited.
     editor: Option<RowEditor>,
-    inspector_tab: InspectorTab,
     /// Column whose value titles the inspector (picked by the user).
     title_column: Option<String>,
 
@@ -246,7 +245,6 @@ impl DataView {
             references: None,
             references_error: None,
             editor: None,
-            inspector_tab: InspectorTab::Fields,
             title_column: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
@@ -481,6 +479,8 @@ impl DataView {
                         }
                         this.next_page = next_query(&query, &data, data.rows.len());
                         this.data = Some(data);
+                        // Its fields may hold older values.
+                        this.editor = None;
                         this.load_references(cx);
                         this.sync_side(cx);
                     }
@@ -654,47 +654,6 @@ impl DataView {
         }
         self.remember_original(key);
         self.changes.toggle_delete(key);
-        self.editor = None;
-        self.toast = None;
-        cx.notify();
-    }
-
-    fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
-            return;
-        }
-        let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
-            return;
-        };
-        let Some(mut row) = self.stored_row(&key).cloned() else {
-            return;
-        };
-        self.changes.apply_to(&key, &mut row, &data.columns);
-        let columns = data.columns.clone();
-        self.editor = Some(RowEditor::new(key, &row, &columns, window, cx));
-        self.inspector_open = true;
-        cx.notify();
-    }
-
-    /// Move the inspector's edits into the changeset. Does nothing while a
-    /// field is invalid (the inspector shows why).
-    fn save_draft(&mut self, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
-            return;
-        }
-        let (Some(editor), Some(data)) = (self.editor.as_ref(), self.data.as_ref()) else {
-            return;
-        };
-        let Ok(draft) = editor.draft(&data.columns, cx) else {
-            return;
-        };
-        let key = editor.key.clone();
-        let columns = data.columns.clone();
-        self.remember_original(&key);
-        let Some(stored) = self.stored_row(&key).cloned() else {
-            return;
-        };
-        self.changes.stage_row(&key, draft, &stored, &columns);
         self.editor = None;
         self.toast = None;
         cx.notify();
@@ -922,7 +881,7 @@ impl DataView {
                         .primary()
                         .xsmall()
                         .label("Apply ⌘S")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ConfirmApply))),
+                        .on_click(cx.listener(|this, _, _, cx| this.review(cx))),
                 )
                 .child(div().w(px(1.)).h(px(14.)).bg(c(LINE)))
             })
@@ -954,12 +913,7 @@ impl CommandTarget for DataView {
                 cx.notify();
             }
             Command::ToggleSplit => self.toggle_split(window, cx),
-            Command::Apply if !self.changes.is_empty() => cx.emit(DataEvent::ConfirmApply),
-            Command::Submit if self.editor.is_some() => self.save_draft(cx),
-            Command::Dismiss if self.editor.is_some() => {
-                self.editor = None;
-                cx.notify();
-            }
+            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(cx),
             Command::Dismiss if self.inspector_open => {
                 self.inspector_open = false;
                 cx.notify();
@@ -971,7 +925,7 @@ impl CommandTarget for DataView {
 }
 
 impl Render for DataView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blank {
             let empty = div()
                 .id("data-empty")
@@ -987,6 +941,7 @@ impl Render for DataView {
                 .into_any_element();
             return module().size_full().child(empty).into_any_element();
         }
+        self.sync_editor(window, cx);
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
                 .flex_1()
@@ -1016,7 +971,15 @@ impl Render for DataView {
             }))
             .child(self.render_footer(cx))
             .into_any_element();
-        self.render_split(screen, cx)
+        let panes = self.render_split(screen, cx);
+        let inspector = (self.inspector_open && self.data.is_some()).then(|| self.render_inspector(cx));
+        div()
+            .size_full()
+            .flex()
+            .gap(px(6.))
+            .child(div().flex_1().min_w_0().h_full().child(panes))
+            .children(inspector)
+            .into_any_element()
     }
 }
 
