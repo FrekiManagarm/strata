@@ -713,20 +713,25 @@ fn status_style(status: &SessionStatus) -> (&'static str, u32) {
     (status.label(), color)
 }
 
-/// The agent's initials on its tint.
+/// The agent's logo on its tint, or its initials when Strata has no logo.
 fn agent_badge(session: &AgentSession, size: f32) -> impl IntoElement {
-    div()
+    let badge = div()
         .size(px(size))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
         .rounded(px(size / 4.))
-        .bg(c(agent_tint(&session.agent)))
-        .text_color(c(STRONG))
-        .text_size(px(if size > 24. { 11. } else { 10. }))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(session.agent.initials())
+        .bg(c(agent_tint(&session.agent)));
+    match agent_logo(&session.agent) {
+        Some((path, color)) => badge.child(svg().path(path).size(px((size * 0.66).round())).text_color(c(color))).into_any_element(),
+        None => badge
+            .text_color(c(STRONG))
+            .text_size(px(if size > 24. { 11. } else { 10. }))
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(session.agent.initials())
+            .into_any_element(),
+    }
 }
 
 /// Horizontal padding of a cell in a change's rows.
