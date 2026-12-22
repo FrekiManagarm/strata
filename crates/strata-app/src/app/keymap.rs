@@ -26,6 +26,8 @@ pub enum Command {
     Channel(usize),
     /// `⌘O`: the switchboard, every connection by environment.
     Switchboard,
+    /// `⌘N`: plug in another database (the new connection screen).
+    NewConnection,
     /// `⌃Tab` (`⌃⇧Tab` backwards): step through the recent contexts.
     Recent { back: bool },
     /// `⌘P`: jump to a table (the navigator's filter).
@@ -49,6 +51,7 @@ pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
         "enter" if cmd => Some(Command::Submit),
         "b" if cmd => Some(Command::ToggleNavigator),
         "o" if cmd => Some(Command::Switchboard),
+        "n" if cmd => Some(Command::NewConnection),
         "p" if cmd => Some(Command::JumpToTable),
         "e" if cmd => Some(Command::OpenConsole),
         "\\" if cmd => Some(Command::ToggleSplit),
@@ -78,5 +81,6 @@ mod tests {
         assert_eq!(key("ctrl-tab"), Some(Command::Recent { back: false }));
         assert_eq!(key("ctrl-shift-tab"), Some(Command::Recent { back: true }));
         assert_eq!(key("tab"), None);
+        assert_eq!(key("cmd-n"), Some(Command::NewConnection));
     }
 }
