@@ -162,15 +162,15 @@ fn launch(backend: BigTable, cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHan
         crate::ui::theme::install(cx);
         backend::install(backend, cx);
     });
-    let (window, view) = cx.update(|cx| {
+    let opened = cx.update(|cx| {
         let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1280.), px(800.)) };
         gpui_kit::open_window(
             WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
             cx,
             |window, cx| cx.new(|cx| DataView::new(window, cx)),
         )
-        .expect("open test window")
     });
+    let (window, view) = cx.foreground_executor().block_test(opened).expect("open test window");
     let handle: gpui_kit::AnyWindowHandle = window;
     cx.run_until_parked();
     (handle, view)

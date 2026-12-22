@@ -77,10 +77,13 @@ fn main() {
                 window_min_size: Some(size(px(1100.), px(640.))),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            let opened = gpui_kit::open_window(options, cx, |window, cx| {
                 cx.new(|cx| Workspace::new(window, cx))
+            });
+            cx.spawn(async move |_| {
+                opened.await.expect("failed to open the Strata window");
             })
-            .expect("failed to open the Strata window");
+            .detach();
             cx.activate(true);
         });
 }
