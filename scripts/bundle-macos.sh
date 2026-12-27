@@ -64,14 +64,37 @@ else
 fi
 codesign --verify --deep --strict "$app"
 
-# The DMG holds the app and an Applications link to drag it onto.
-stage=$(mktemp -d)
-trap 'rm -rf "$stage"' EXIT
-ditto "$app" "$stage/Strata.app"
-ln -s /Applications "$stage/Applications"
-hdiutil create -quiet -volname Strata -srcfolder "$stage" -format UDZO "$out/$dmg"
+# The DMG holds the app and an Applications link to drag it onto, in a
+# window laid out by scripts/dmg-settings.py over
+# assets/brand/macos/dmg/background.tiff. dmgbuild writes that layout
+# without Finder, so it works on headless CI runners. Without it on PATH
+# (or in $DMGBUILD), a pinned copy is installed in a throwaway venv.
+DMGBUILD_VERSION=1.6.5
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+dmgbuild=${DMGBUILD:-$(command -v dmgbuild || true)}
+if [[ -z $dmgbuild ]]; then
+  python3 -m venv "$tmp/venv"
+  "$tmp/venv/bin/pip" install --quiet "dmgbuild==$DMGBUILD_VERSION"
+  dmgbuild="$tmp/venv/bin/dmgbuild"
+fi
+# On CI runners `hdiutil create` (which dmgbuild runs) sometimes fails with
+# "Resource busy" while another process still holds the files, so it gets a
+# few more tries.
+for attempt in 1 2 3 4 5; do
+  if "$dmgbuild" -s scripts/dmg-settings.py -D app="$app" Strata "$out/$dmg" >/dev/null; then
+    break
+  fi
+  if [[ $attempt -eq 5 ]]; then
+    echo "dmgbuild failed $attempt times" >&2
+    exit 1
+  fi
+  echo "dmgbuild failed (attempt $attempt), retrying" >&2
+  rm -f "$out/$dmg"
+  sleep $((attempt * 5))
+done
 codesign --force ${identity:+--timestamp} --sign "${identity:--}" "$out/$dmg"
-hdiutil verify -quiet "$out/$dmg"
+hdiutil verify "$out/$dmg" >/dev/null
 
 if [[ -n $identity && -n ${STRATA_NOTARY_KEY:-} ]]; then
   xcrun notarytool submit "$out/$dmg" --wait \

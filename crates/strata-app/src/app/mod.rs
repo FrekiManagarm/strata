@@ -1,10 +1,10 @@
 //! The application window.
 //!
 //! [`Workspace`] is the root view. It owns one entity per screen and the
-//! navigator, draws the shell around them (the header band with one channel
-//! per connection, see [`shell`]), hosts the
-//! overlays (palette, switchboard, recent contexts, connection dialog, apply
-//! confirmation) and routes keyboard [`Command`]s.
+//! navigator, draws the shell around them (the sidebar with the connections
+//! and tables, and the toolbar, see [`shell`]), hosts the
+//! overlays (palette, switchboard, recent contexts, apply confirmation) and
+//! the connection screen, and routes keyboard [`Command`]s.
 //!
 //! Screens never reach into each other: they emit events, and the workspace
 //! reacts (navigate, open a dialog, refresh the navigator…). That keeps every
@@ -13,6 +13,7 @@
 pub mod keymap;
 pub mod navigator;
 mod shell;
+pub use shell::CHANNELS;
 pub mod update;
 
 use gpui_kit::prelude::*;
@@ -21,7 +22,7 @@ use gpui_kit::*;
 use crate::ui::*;
 use crate::views::CommandTarget;
 use crate::views::agents::{AgentsEvent, AgentsView};
-use crate::views::connection::{ConnectionDialog, ConnectionEvent};
+use crate::views::connection::{ConnectionEvent, ConnectionView};
 use crate::views::console::{ConsoleEvent, ConsoleView};
 use crate::views::data::apply_dialog::{ApplyDialog, ApplyDialogEvent};
 use crate::views::data::{DataEvent, DataView};
@@ -53,7 +54,8 @@ enum Overlay {
     Palette(Entity<CommandPalette>),
     Switchboard(Entity<Switchboard>),
     Recent(Entity<RecentContexts>),
-    Connection(Entity<ConnectionDialog>),
+    /// Drawn as a screen, in place of the active one.
+    Connection(Entity<ConnectionView>),
     Apply(Entity<ApplyDialog>),
 }
 
@@ -61,9 +63,9 @@ pub struct Workspace {
     focus: FocusHandle,
     route: Route,
     navigator: Entity<Navigator>,
-    /// The navigator is shown on the data screen (`⌘B` hides it).
+    /// The sidebar is shown (`⌘B` hides it).
     navigator_open: bool,
-    /// Pending agent sessions, the badge on the AGENT segment.
+    /// Pending agent sessions, the badge on the Agents segment.
     pending_agents: usize,
     data: Entity<DataView>,
     console: Entity<ConsoleView>,
@@ -148,7 +150,7 @@ impl Workspace {
     }
 
     /// Debug builds: `STRATA_DEV_OPEN=connection` opens the new-connection
-    /// dialog at launch, `STRATA_DEV_OPEN=edit:<name>` the edit dialog (to
+    /// screen at launch, `STRATA_DEV_OPEN=edit:<name>` the edit one (to
     /// capture screenshots without driving the UI).
     #[cfg(debug_assertions)]
     fn dev_open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -186,6 +188,15 @@ impl Workspace {
             return;
         }
         self.route = route;
+        // The sidebar marks the table the screen is on.
+        let table = match route {
+            Route::Vectors => Some(self.vectors.read(cx).table().clone()),
+            Route::Data => self.data.read(cx).current_table().cloned(),
+            _ => None,
+        };
+        if let Some(table) = table {
+            self.navigator.update(cx, |s, cx| s.set_current_table(&table, cx));
+        }
         cx.notify();
     }
 
@@ -299,18 +310,40 @@ impl Workspace {
     }
 
     fn open_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let dialog = cx.new(|cx| ConnectionDialog::new(window, cx));
-        cx.subscribe_in(&dialog, window, Self::on_connection).detach();
-        self.overlay = Some(Overlay::Connection(dialog));
+        let view = cx.new(|cx| ConnectionView::new(window, cx));
+        self.show_connection(view, window, cx);
+    }
+
+    fn show_connection(&mut self, view: Entity<ConnectionView>, window: &mut Window, cx: &mut Context<Self>) {
+        cx.subscribe_in(&view, window, Self::on_connection).detach();
+        let channels = self.channel_names(cx);
+        view.update(cx, |v, cx| v.set_channels(channels, cx));
+        self.overlay = Some(Overlay::Connection(view));
         cx.notify();
+    }
+
+    /// The saved connections, in channel order.
+    fn channel_names(&self, cx: &App) -> Vec<String> {
+        catalog::connections(self.navigator.read(cx).catalog()).iter().map(|c| c.name().to_string()).collect()
+    }
+
+    /// Whether the screen adding a connection is up.
+    fn adding_connection(&self, cx: &App) -> bool {
+        matches!(&self.overlay, Some(Overlay::Connection(v)) if v.read(cx).is_new())
+    }
+
+    /// A screen picked in the toolbar.
+    fn pick_screen(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay.is_some() {
+            self.close_overlay(window, cx);
+        }
+        self.navigate(route, cx);
     }
 
     fn edit_connection(&mut self, name: String, window: &mut Window, cx: &mut Context<Self>) {
         let drafts_pending = self.data.read(cx).has_drafts_on(&name);
-        let dialog = cx.new(|cx| ConnectionDialog::edit(name, drafts_pending, window, cx));
-        cx.subscribe_in(&dialog, window, Self::on_connection).detach();
-        self.overlay = Some(Overlay::Connection(dialog));
-        cx.notify();
+        let view = cx.new(|cx| ConnectionView::edit(name, drafts_pending, window, cx));
+        self.show_connection(view, window, cx);
     }
 
     fn open_apply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -375,16 +408,23 @@ impl Workspace {
                 self.close_overlay(window, cx);
                 true
             }
+            Command::NewConnection if !matches!(self.overlay, Some(Overlay::Apply(_))) => {
+                if !self.adding_connection(cx) {
+                    self.open_connection(window, cx);
+                }
+                true
+            }
             // Other commands go to the active screen, never under an overlay.
-            _ if self.overlay.is_some() => false,
-            // The welcome screen has no shortcuts of its own; keys go to its field.
-            Command::Channel(i) => {
+            // The channels stay reachable from the connection screen.
+            Command::Channel(i) if matches!(self.overlay, None | Some(Overlay::Connection(_))) => {
                 let name = catalog::connections(self.navigator.read(cx).catalog()).get(i).map(|c| c.name().to_string());
                 if let Some(name) = name {
                     self.pick_channel(&name, window, cx);
                 }
                 true
             }
+            _ if self.overlay.is_some() => false,
+            // The welcome screen has no shortcuts of its own; keys go to its field.
             _ if self.show_welcome => false,
             Command::ToggleNavigator => {
                 self.toggle_navigator(cx);
@@ -429,7 +469,13 @@ impl Workspace {
 
     fn on_navigator(&mut self, _: &Entity<Navigator>, event: &NavigatorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            NavigatorEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
+            NavigatorEvent::OpenTable { table, vector } => {
+                // The sidebar stays beside the connection screen.
+                if self.overlay.is_some() {
+                    self.close_overlay(window, cx);
+                }
+                self.open_table(table.clone(), *vector, window, cx);
+            }
             NavigatorEvent::CatalogChanged => {
                 let catalog = self.navigator.read(cx).catalog().clone();
                 let empty = catalog::connections(&catalog).is_empty();
@@ -441,14 +487,19 @@ impl Workspace {
                 }
                 // The console starts on the navigator's connection.
                 if self.console.read(cx).connection().is_empty()
-                    && let Some(ctx) = self.navigator.read(cx).context()
+                    && let Some(connection) = self.navigator.read(cx).connection()
                 {
                     self.console.update(cx, |v, cx| {
-                        v.set_connection(ctx.connection);
+                        v.set_connection(connection);
                         cx.notify();
                     });
                 }
                 self.remember_place(cx);
+                let channels = self.channel_names(cx);
+                self.welcome.update(cx, |w, cx| w.set_channels(channels.clone(), cx));
+                if let Some(Overlay::Connection(view)) = &self.overlay {
+                    view.update(cx, |v, cx| v.set_channels(channels, cx));
+                }
                 if let Some(Overlay::Switchboard(sb)) = &self.overlay {
                     let (catalog, here) = (catalog.clone(), self.navigator.read(cx).place());
                     sb.update(cx, |s, cx| s.set_catalog(catalog, here, cx));
@@ -467,8 +518,10 @@ impl Workspace {
                 }
                 if empty {
                     self.set_welcome(true, cx);
-                    self.welcome.update(cx, |w, cx| w.focus(window, cx));
-                } else if self.show_welcome && (pending.is_some() || !self.welcome.read(cx).is_done()) {
+                    if self.overlay.is_none() {
+                        self.welcome.update(cx, |w, cx| w.focus(window, cx));
+                    }
+                } else if self.show_welcome && !dev_welcome() && (pending.is_some() || !self.welcome.read(cx).is_done()) {
                     // Saved from the connection form, or "Open <db>" was
                     // clicked: leave the welcome screen on its first table.
                     self.set_welcome(false, cx);
@@ -595,7 +648,6 @@ impl Workspace {
             }
             DataEvent::OpenPalette => self.open_palette(window, cx),
             DataEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
-            DataEvent::ToggleNavigator => self.toggle_navigator(cx),
             DataEvent::OpenGraph { table, key } => {
                 let (table, key) = (table.clone(), key.clone());
                 self.graph.update(cx, |g, cx| g.open(table, key, window, cx));
@@ -671,7 +723,7 @@ impl Workspace {
         }
     }
 
-    fn on_connection(&mut self, _: &Entity<ConnectionDialog>, event: &ConnectionEvent, window: &mut Window, cx: &mut Context<Self>) {
+    fn on_connection(&mut self, _: &Entity<ConnectionView>, event: &ConnectionEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ConnectionEvent::Saved { name, renamed_from } => {
                 if let Some(old) = renamed_from {
@@ -752,59 +804,70 @@ fn first_table(
 
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let screen: AnyView = match self.route {
+        let connecting: Option<AnyView> = match &self.overlay {
+            Some(Overlay::Connection(view)) => Some(view.clone().into()),
+            _ => None,
+        };
+        let screen: AnyView = connecting.unwrap_or_else(|| match self.route {
             _ if self.show_welcome => self.welcome.clone().into(),
             Route::Data => self.data.clone().into(),
             Route::Console => self.console.clone().into(),
             Route::Agents => self.agents.clone().into(),
             Route::Vectors => self.vectors.clone().into(),
             Route::Graph => self.graph.clone().into(),
-        };
-        let overlay: Option<AnyView> = self.overlay.as_ref().map(|o| match o {
-            Overlay::Palette(e) => e.clone().into(),
-            Overlay::Switchboard(e) => e.clone().into(),
-            Overlay::Recent(e) => e.clone().into(),
-            Overlay::Connection(e) => e.clone().into(),
-            Overlay::Apply(e) => e.clone().into(),
         });
-        // The data viewer, the graph and the agent review draw their own
-        // modules (the data viewer two when split: the navigator makes room).
-        let own_modules = matches!(self.route, Route::Data | Route::Graph | Route::Agents) && !self.show_welcome;
-        let split = own_modules && self.data.read(cx).is_split();
-        let show_navigator = self.navigator_open && self.route == Route::Data && !self.show_welcome && !split;
-
+        let shown = match (&self.overlay, self.show_welcome) {
+            (Some(Overlay::Connection(_)), _) => "screen-connection".into(),
+            (_, true) => "screen-welcome".into(),
+            _ => SharedString::from(format!("screen-{:?}", self.route)),
+        };
+        let overlay: Option<AnyView> = self.overlay.as_ref().and_then(|o| match o {
+            Overlay::Palette(e) => Some(e.clone().into()),
+            Overlay::Switchboard(e) => Some(e.clone().into()),
+            Overlay::Recent(e) => Some(e.clone().into()),
+            Overlay::Connection(_) => None,
+            Overlay::Apply(e) => Some(e.clone().into()),
+        });
         div()
             .id("workspace")
             .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .p(px(8.))
             .bg(c(BG))
             .text_color(c(TEXT))
             .font_family(sans())
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
-            .child(self.render_band(cx))
+            .when(self.sidebar_shown(), |d| d.child(self.render_sidebar(cx)))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .gap(px(8.))
-                    .when(show_navigator, |d| d.child(self.navigator.clone()))
-                    .child(if own_modules {
-                        div().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
-                    } else {
-                        module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
-                    }),
+                    .flex_col()
+                    .child(self.render_toolbar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .pr(px(GAP))
+                            .pb(px(GAP))
+                            .when(!self.sidebar_shown(), |d| d.pl(px(GAP)))
+                            .child(appear(div().size_full().child(screen), shown)),
+                    ),
             )
             .child(self.update.clone())
             .children(overlay)
     }
+}
+
+/// `STRATA_DEV_OPEN=welcome` keeps the welcome screen up even though there
+/// are connections (debug builds, for screenshots).
+fn dev_welcome() -> bool {
+    cfg!(debug_assertions) && std::env::var("STRATA_DEV_OPEN").is_ok_and(|v| v == "welcome")
 }
 
 #[cfg(test)]

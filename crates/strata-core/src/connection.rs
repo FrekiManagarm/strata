@@ -331,25 +331,6 @@ pub fn guess_environment(host: &str, database: &str) -> Option<Environment> {
     }
 }
 
-/// The value of `DATABASE_URL` in the text of a `.env` file, if set.
-/// Accepts `export`, spaces around `=`, quotes and trailing comments.
-pub fn database_url_from_env(text: &str) -> Option<String> {
-    text.lines().find_map(|line| {
-        let line = line.trim();
-        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-        let (key, value) = line.split_once('=')?;
-        if key.trim() != "DATABASE_URL" {
-            return None;
-        }
-        let value = value.trim();
-        let value = match value.chars().next() {
-            Some(q @ ('"' | '\'')) => value[1..].split(q).next().unwrap_or_default(),
-            _ => value.split(" #").next().unwrap_or_default().trim(),
-        };
-        (!value.is_empty()).then(|| value.to_string())
-    })
-}
-
 /// A PostgreSQL server found running on this machine.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LocalServer {
@@ -458,18 +439,6 @@ mod tests {
         assert_eq!(guess_environment("db.staging.acme.io", "app"), Some(Environment::Staging));
         assert_eq!(guess_environment("pg-prod-eu.acme.io", "app"), Some(Environment::Prod));
         assert_eq!(guess_environment("db.acme.io", "app"), None);
-    }
-
-    #[test]
-    fn reads_database_url_from_env_files() {
-        let env = "# comment\nPORT=3000\nexport DATABASE_URL=\"postgres://a:b@h:5432/db\" # main\n";
-        assert_eq!(database_url_from_env(env).as_deref(), Some("postgres://a:b@h:5432/db"));
-        assert_eq!(
-            database_url_from_env("DATABASE_URL = postgres://a@h/db # x").as_deref(),
-            Some("postgres://a@h/db")
-        );
-        assert_eq!(database_url_from_env("DATABASE_URL=\nOTHER=1"), None);
-        assert_eq!(database_url_from_env("SHADOW_DATABASE_URL=postgres://a@h/db"), None);
     }
 
     #[test]

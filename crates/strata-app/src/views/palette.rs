@@ -57,9 +57,7 @@ struct Item {
     group: Group,
     label: String,
     hint: String,
-    /// One-character glyph in front of the label.
-    glyph: &'static str,
-    glyph_color: u32,
+    icon: IconName,
     /// Label in the mono font (table and column names).
     mono: bool,
     shortcut: &'static str,
@@ -78,7 +76,7 @@ impl EventEmitter<PaletteEvent> for CommandPalette {}
 
 impl CommandPalette {
     pub fn new(catalog: &[CatalogNode], pending_agents: usize, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Table, column, action…"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search tables, columns and commands"));
         let subscriptions = vec![cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             match event {
                 InputEvent::Change => this.index = 0,
@@ -97,8 +95,7 @@ impl CommandPalette {
                     group: Group::Recent,
                     label: h.title,
                     hint: h.detail.split(" · ").next().unwrap_or_default().to_string(),
-                    glyph: "⌁",
-                    glyph_color: SUBTLE,
+                    icon: IconName::Clock,
                     mono: false,
                     shortcut: "",
                     action: PaletteAction::RunQuery(h.sql),
@@ -163,10 +160,9 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
             hint: if t.node.meta.is_empty() {
                 t.table.schema.clone()
             } else {
-                format!("{} rows · {}", t.node.meta, t.table.schema)
+                format!("{}, {} rows", t.table.schema, t.node.meta)
             },
-            glyph: "T",
-            glyph_color: if t.vector { PURPLE } else { MUTED },
+            icon: if t.vector { IconName::ChartScatter } else { IconName::Table2 },
             mono: true,
             shortcut: "",
             action: PaletteAction::OpenTable {
@@ -180,8 +176,7 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
             group: Group::Columns,
             label: format!("{}.{}", col.table.name, col.node.label),
             hint: col.node.meta.clone(),
-            glyph: "C",
-            glyph_color: ACCENT2,
+            icon: IconName::Columns3,
             mono: true,
             shortcut: "",
             action: PaletteAction::OpenTable {
@@ -190,29 +185,22 @@ fn static_items(catalog_nodes: &[CatalogNode], pending_agents: usize) -> Vec<Ite
             },
         });
     }
-    let action = |label: &str, hint: String, glyph, shortcut, action| Item {
+    let action = |label: &str, hint: String, icon, shortcut, action| Item {
         group: Group::Actions,
         label: label.into(),
         hint,
-        glyph,
-        glyph_color: SUBTLE,
+        icon,
         mono: false,
         shortcut,
         action,
     };
     items.extend([
-        action("New SQL query", "Console".into(), "›", "", PaletteAction::Navigate(Route::Console)),
-        action("New connection", "Connections".into(), "+", "", PaletteAction::NewConnection),
-        action(
-            "Agent review",
-            format!("{pending_agents} pending"),
-            "›",
-            "",
-            PaletteAction::Navigate(Route::Agents),
-        ),
-        action("Switchboard", "Every connection".into(), "›", "⌘O", PaletteAction::Switchboard),
-        action("Recent contexts", "Where you were".into(), "›", "⌃Tab", PaletteAction::RecentContexts),
-        action("Refresh schema", "Explorer".into(), "↻", "", PaletteAction::RefreshSchema),
+        action("Open the SQL console", String::new(), IconName::SquareTerminal, "⌘E", PaletteAction::Navigate(Route::Console)),
+        action("New connection", String::new(), IconName::Plus, "⌘N", PaletteAction::NewConnection),
+        action("Review agent changes", format!("{pending_agents} to review"), IconName::Bot, "", PaletteAction::Navigate(Route::Agents)),
+        action("All connections", String::new(), IconName::LayoutGrid, "⌘O", PaletteAction::Switchboard),
+        action("Recent places", String::new(), IconName::Clock, "⌃Tab", PaletteAction::RecentContexts),
+        action("Reload the schema", String::new(), IconName::RefreshCw, "", PaletteAction::RefreshSchema),
     ]);
     items
 }
@@ -248,30 +236,23 @@ impl Render for CommandPalette {
                         .items_center()
                         .gap(px(10.))
                         .w_full()
-                        .h(px(36.))
+                        .h(px(32.))
                         .px(px(10.))
-                        .rounded(px(6.))
+                        .rounded(px(8.))
                         .cursor_pointer()
                         .bg(if on { c(ITEM_SEL) } else { ca(0) })
                         .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
+                        .child(icon(item.icon.clone(), 14., if on { TEXT } else { SUBTLE }))
                         .child(
                             div()
-                                .w(px(18.))
-                                .flex()
-                                .justify_center()
-                                .text_size(px(11.))
-                                .text_color(c(item.glyph_color))
-                                .child(item.glyph),
-                        )
-                        .child(
-                            div()
-                                .when(item.mono, |d| d.font_family(mono()))
-                                .text_size(px(12.5))
+                                .flex_none()
+                                .when(item.mono, |d| d.font_family(mono()).text_size(px(12.5)))
+                                .when(!item.mono, |d| d.text_size(px(13.)))
                                 .text_color(c(STRONG))
                                 .child(item.label.clone()),
                         )
-                        .child(div().min_w_0().truncate().text_size(px(12.)).text_color(c(SUBTLE)).child(item.hint.clone()))
-                        .child(div().ml_auto().child(mono_text(item.shortcut, 11., DIM)))
+                        .child(text(item.hint.clone(), 12., SUBTLE).min_w_0().truncate())
+                        .child(kbd(item.shortcut).ml_auto())
                         .on_click(cx.listener(move |_, _, _, cx| cx.emit(PaletteEvent::Run(action.clone()))))
                         .into_any_element(),
                 );
@@ -292,9 +273,9 @@ impl Render for CommandPalette {
                     .id("palette")
                     .w_full()
                     .max_w(px(620.))
-                    .rounded(px(12.))
+                    .rounded(px(16.))
                     .border_1()
-                    .border_color(c(LINE))
+                    .border_color(ca(0x17171A1F))
                     .bg(c(MODAL))
                     .shadow_2xl()
                     .overflow_hidden()
@@ -307,12 +288,12 @@ impl Render for CommandPalette {
                             .items_center()
                             .gap(px(10.))
                             .px(px(16.))
-                            .h(px(52.))
+                            .h(px(48.))
                             .border_b_1()
                             .border_color(c(BORDER))
                             .child(icon(IconName::Search, 15., SUBTLE))
                             .child(div().flex_1().child(Input::new(&self.query).appearance(false).text_size(px(15.))))
-                            .child(text("Esc", 11., SUBTLE)),
+                            ,
                     )
                     .child(
                         div()
@@ -329,7 +310,7 @@ impl Render for CommandPalette {
                                         .flex()
                                         .justify_center()
                                         .text_color(c(SUBTLE))
-                                        .child(format!("Nothing for “{query}”. Try a table or column name.")),
+                                        .child(format!("Nothing matches “{query}”.")),
                                 )
                             }),
                     )
@@ -340,14 +321,15 @@ impl Render for CommandPalette {
                             .items_center()
                             .gap(px(14.))
                             .px(px(16.))
-                            .py(px(9.))
+                            .py(px(8.))
                             .border_t_1()
-                            .border_color(c(BORDER))
+                            .border_color(c(DIVIDER))
+                            .bg(c(SHEET))
                             .text_size(px(11.5))
                             .text_color(c(SUBTLE))
-                            .child("↑ ↓ navigate")
-                            .child("↵ open")
-                            .child("esc close"),
+                            .child("↑↓ to move")
+                            .child("↵ to open")
+                            .child("Esc to close"),
                     ),
             )
     }

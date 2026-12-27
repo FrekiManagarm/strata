@@ -1,23 +1,22 @@
-//! The navigator: one connection's databases and schemas (a tree in the
-//! first column) and the picked schema's tables (the second), on the data
-//! screen.
+//! The navigator: one connection's database and schema (a picker each) above
+//! the picked schema's tables, in the sidebar.
 //!
 //! The navigator owns the catalog (loaded from the backend) and which
-//! connection, database and schema it shows. Picking a database unfolds its
-//! schemas, picking a schema fills the table column, and picking a table
-//! opens it. The table column has a
-//! filter (`⌘P`, Enter opens the first match) and the schema's views folded
-//! underneath.
+//! connection, database and schema it shows. Picking a database shows its
+//! schemas, picking a schema fills the table list, and picking a table opens
+//! it. The list has a filter (`⌘P`, Enter opens the first match) and the
+//! schema's views folded underneath.
 //!
 //! It never changes the app itself: it emits [`NavigatorEvent`]s and the
 //! workspace decides what happens.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
-use gpui_kit::component::scroll::{Scrollable, ScrollableElement};
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
+use super::shell::sidebar_row;
 use crate::backend;
 use crate::ui::*;
 use strata_core::catalog::{self, CatalogNode, ConnectionEntry};
@@ -43,20 +42,18 @@ pub struct Navigator {
     /// The table open in the data viewer's focused pane.
     current: Option<TableRef>,
     views_open: bool,
+    picker: Option<Picker>,
     search: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
 impl EventEmitter<NavigatorEvent> for Navigator {}
 
-const SCOPE_W: f32 = 164.;
-const TABLE_W: f32 = 204.;
-
-/// The connection, database and schema the navigator shows, by name.
-pub struct Context3 {
-    pub connection: String,
-    pub database: Option<String>,
-    pub schema: Option<String>,
+/// The picker open under the scope line.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Picker {
+    Database,
+    Schema,
 }
 
 /// Where the navigator is, by node id: what the switchboard and the recent
@@ -83,6 +80,7 @@ impl Navigator {
             schema: None,
             current: None,
             views_open: false,
+            picker: None,
             search,
             _subscriptions: subscriptions,
         };
@@ -115,14 +113,9 @@ impl Navigator {
         &self.catalog
     }
 
-    /// Where the navigator is, by name, for the header channels.
-    pub fn context(&self) -> Option<Context3> {
-        let scope = self.scope()?;
-        Some(Context3 {
-            connection: scope.connection.name().to_string(),
-            database: scope.database.map(|d| d.label.clone()),
-            schema: scope.schema.map(|s| s.label.clone()),
-        })
+    /// The name of the connection it shows.
+    pub fn connection(&self) -> Option<String> {
+        self.scope().map(|s| s.connection.name().to_string())
     }
 
     /// Where the navigator is, by node id.
@@ -188,14 +181,16 @@ impl Navigator {
     }
 
     fn pick_database(&mut self, id: String, cx: &mut Context<Self>) {
+        self.picker = None;
         if self.database.as_deref() != Some(&id) {
             self.database = Some(id);
             self.schema = None;
-            cx.notify();
         }
+        cx.notify();
     }
 
     fn pick_schema(&mut self, id: String, cx: &mut Context<Self>) {
+        self.picker = None;
         self.schema = Some(id);
         cx.notify();
     }
@@ -248,75 +243,126 @@ impl Navigator {
         })
     }
 
-    // ------------------------------------------------------------ columns
+    // ------------------------------------------------------------ rendering
 
-    /// Databases, with the picked one unfolded into its schemas.
+    /// The database and the schema, each a picker.
     fn render_scope(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
-        let body: Vec<AnyElement> = match scope.connection.error() {
-            Some(err) => vec![
+        let line = div().flex().flex_none().gap(px(6.)).px(px(8.)).pt(px(12.)).pb(px(8.));
+        if let Some(err) = scope.connection.error() {
+            return line
+                .flex_col()
+                .gap(px(4.))
+                .px(px(16.))
+                .child(text(err.label.clone(), 12.5, RED_SOFT))
+                .child(text(err.meta.clone(), 12., SUBTLE));
+        }
+        let databases = scope
+            .connection
+            .databases()
+            .into_iter()
+            .map(|db| {
+                let on = scope.database.is_some_and(|d| d.id == db.id);
+                let id = db.id.clone();
+                picker_row(format!("nav-db-{}", db.id), on, db.label.clone(), plural(catalog::schemas(db).len(), "schema"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_database(id.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let schemas = scope
+            .database
+            .map(catalog::schemas)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|s| {
+                let on = scope.schema.is_some_and(|x| x.id == s.id);
+                let id = s.id.clone();
+                picker_row(format!("nav-s-{}", s.id), on, s.label.clone(), plural(catalog::schema_tables(s).len(), "table"))
+                    .on_click(cx.listener(move |this, _, _, cx| this.pick_schema(id.clone(), cx)))
+                    .into_any_element()
+            })
+            .collect();
+        let named = |node: Option<&CatalogNode>| node.map_or_else(|| "none".to_string(), |n| n.label.clone());
+        line.child(self.render_picker(Picker::Database, "Database", IconName::Database, named(scope.database), databases, cx))
+            .child(self.render_picker(Picker::Schema, "Schema", IconName::Layers, named(scope.schema), schemas, cx))
+    }
+
+    fn render_picker(
+        &self,
+        picker: Picker,
+        kind: &'static str,
+        ic: IconName,
+        label: String,
+        options: Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let open = self.picker == Some(picker);
+        div()
+            .relative()
+            .flex_1()
+            .min_w_0()
+            .child(
                 div()
-                    .px(px(6.))
+                    .id(kind)
                     .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(text(err.label.clone(), 12., RED_SOFT))
-                    .child(text(err.meta.clone(), 11.5, SUBTLE))
-                    .into_any_element(),
-            ],
-            None => {
-                let mut out = vec![];
-                for db in scope.connection.databases() {
-                    let open = scope.database.is_some_and(|d| d.id == db.id);
-                    let schemas = catalog::schemas(db);
-                    let id = db.id.clone();
-                    out.push(
-                        miller_row_with(
-                            SharedString::from(format!("nav-db-{}", db.id)),
-                            false,
-                            Some(div().flex_none().child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 10., DIM))),
-                            db.label.clone(),
-                            format!("{} sch", schemas.len()),
-                        )
-                        .pl(px(4.))
-                        .when(open, |d| d.font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
-                            .on_click(cx.listener(move |this, _, _, cx| this.pick_database(id.clone(), cx)))
-                            .into_any_element(),
-                    );
-                    if open {
-                        for s in schemas {
-                            let on = scope.schema.is_some_and(|x| x.id == s.id);
-                            let n = catalog::schema_tables(s).len();
-                            let id = s.id.clone();
-                            out.push(
-                                miller_row(SharedString::from(format!("nav-s-{}", s.id)), on, s.label.clone(), format!("{n} tbl"))
-                                    .pl(px(22.))
-                                    .on_click(cx.listener(move |this, _, _, cx| this.pick_schema(id.clone(), cx)))
-                                    .into_any_element(),
-                            );
+                    .items_center()
+                    .gap(px(6.))
+                    .w_full()
+                    .h(px(28.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .bg(c(if open { LINE } else { CHIP_HOVER }))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(c(LINE)))
+                    .text_size(px(12.5))
+                    .child(icon(ic, 13., SUBTLE))
+                    .child(div().flex_1().min_w_0().truncate().child(label))
+                    .child(icon(IconName::ChevronsUpDown, 12., DIM))
+                    .tooltip(tip(kind))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.picker = if this.picker == Some(picker) { None } else { Some(picker) };
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| {
+                let panel = popover()
+                    .w(px(228.))
+                    .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
+                        if this.picker == Some(picker) {
+                            this.picker = None;
+                            cx.notify();
                         }
-                    }
-                }
-                out
-            }
-        };
-        miller_column("Databases", SCOPE_W).child(miller_list("nav-scope-list").children(body))
+                    }))
+                    .child(lab(kind).px(px(8.)).pt(px(5.)).pb(px(4.)))
+                    // A server with many databases scrolls inside the panel.
+                    .child(div().id("picker-options").max_h(px(300.)).overflow_y_scrollbar().children(options));
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(32.))
+                        .left_0()
+                        .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(appear(panel, "picker"))).with_priority(1)),
+                )
+            })
     }
 
     fn render_tables(&self, scope: &Scope, cx: &mut Context<Self>) -> Div {
         let mut out: Vec<AnyElement> = vec![];
         let query = self.search.read(cx).value().trim().to_lowercase();
+        let note = |s: &'static str| div().px(px(8.)).py(px(6.)).child(text(s, 12.5, SUBTLE)).into_any_element();
         match scope.schema {
-            None => out.push(div().px(px(6.)).child(text("No schema to show.", 12., SUBTLE)).into_any_element()),
+            None => out.push(note("No schema to show.")),
             Some(schema) => {
                 let tables: Vec<_> = catalog::schema_tables(schema)
                     .into_iter()
                     .filter(|e| query.is_empty() || e.table.name.to_lowercase().contains(&query))
                     .collect();
                 for e in &tables {
-                    out.push(self.table_row(e.table, e.vector, &e.node.meta, cx));
+                    let ic = if e.vector { IconName::ChartScatter } else { IconName::Table2 };
+                    out.push(self.table_row(e.table, e.vector, ic, &e.node.meta, cx));
                 }
                 if tables.is_empty() {
-                    out.push(div().px(px(6.)).py(px(6.)).child(text("No table matches.", 12., SUBTLE)).into_any_element());
+                    out.push(note(if query.is_empty() { "No table in this schema." } else { "No table matches." }));
                 }
                 // Views open like tables; the label folds them out.
                 let views: Vec<_> = catalog::schema_extras(schema)
@@ -330,13 +376,14 @@ impl Navigator {
                             .id("nav-views")
                             .flex()
                             .items_center()
-                            .gap(px(6.))
-                            .px(px(6.))
+                            .gap(px(4.))
+                            .px(px(8.))
                             .pt(px(12.))
                             .pb(px(4.))
                             .cursor_pointer()
-                            .child(lab(format!("Views {}", views.len())))
-                            .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 10., DIM))
+                            .child(lab("Views"))
+                            .child(text(views.len().to_string(), 11.5, DIM))
+                            .child(icon(if open { IconName::ChevronDown } else { IconName::ChevronRight }, 12., DIM))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.views_open = !this.views_open;
                                 cx.notify();
@@ -345,64 +392,53 @@ impl Navigator {
                     );
                     if open {
                         for e in views {
-                            out.push(self.table_row(e.table, e.vector, &e.node.meta, cx));
+                            out.push(self.table_row(e.table, e.vector, IconName::Eye, &e.node.meta, cx));
                         }
                     }
                 }
             }
         }
-        let filter = div().px(px(6.)).pb(px(4.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .h(px(26.))
-                .px(px(8.))
-                .rounded(px(8.))
-                .bg(c(WELL))
-                .child(icon(IconName::Search, 12., SUBTLE))
-                .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).text_size(px(12.))))
-                .child(kbd("⌘P")),
-        );
-        miller_column("Tables", TABLE_W)
-            .border_r_0()
+        let filter = div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(28.))
+            .mx(px(8.))
+            .mb(px(8.))
+            .px(px(8.))
+            .rounded(px(8.))
+            .bg(c(CHIP_HOVER))
+            .child(icon(IconName::Search, 13., SUBTLE))
+            .child(div().flex_1().min_w_0().child(Input::new(&self.search).appearance(false).px_0().text_size(px(12.5))))
+            .child(kbd("⌘P"));
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
             .child(filter)
-            .child(miller_list("nav-tables-list").children(out))
+            .child(div().id("nav-tables-list").flex_1().min_h_0().px(px(8.)).pb(px(8.)).overflow_y_scrollbar().children(out))
     }
 
-    fn table_row(&self, table: &TableRef, vector: bool, count: &str, cx: &mut Context<Self>) -> AnyElement {
+    /// A table or view, with its row count.
+    fn table_row(&self, table: &TableRef, vector: bool, ic: IconName, count: &str, cx: &mut Context<Self>) -> AnyElement {
         let on = self.current.as_ref() == Some(table);
         let opened = table.clone();
-        miller_row(
-            SharedString::from(format!("lt-{}.{}.{}", table.connection, table.schema, table.name)),
-            on,
-            table.name.clone(),
-            count.to_string(),
-        )
-        .when(vector, |d| {
-            d.child(
-                div()
-                    .flex_none()
-                    .px(px(4.))
-                    .rounded(px(3.))
-                    .bg(if on { ca(0xFFFFFF26) } else { ca(0x7C3AED1A) })
-                    .text_color(c(if on { 0xFFFFFF } else { PURPLE }))
-                    .text_size(px(9.5))
-                    .child("vec"),
-            )
-        })
-        .on_click(cx.listener(move |this, _, _, cx| this.open_table(opened.clone(), vector, cx)))
-        .into_any_element()
+        sidebar_row(SharedString::from(format!("lt-{}.{}.{}", table.connection, table.schema, table.name)), on)
+            .child(icon(ic, 14., if on { MUTED } else { DIM }))
+            .child(div().min_w_0().truncate().child(table.name.clone()))
+            .child(div().ml_auto().flex_none().text_size(px(11.5)).font_weight(FontWeight::NORMAL).text_color(c(DIM)).child(count.to_string()))
+            .on_click(cx.listener(move |this, _, _, cx| this.open_table(opened.clone(), vector, cx)))
+            .into_any_element()
     }
 }
 
 impl Render for Navigator {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let nav = module().flex_none().h_full().flex();
+        let nav = div().flex_1().min_h_0().w_full().flex().flex_col();
         let Some(scope) = self.scope() else {
-            return nav.w(px(SCOPE_W + TABLE_W)).child(
-                div().p(px(16.)).flex().flex_col().gap(px(10.)).child(lab("Databases")).child(text("No connection yet.", 13., MUTED)),
-            );
+            return nav.child(div().px(px(16.)).py(px(12.)).child(text("No connection yet.", 12.5, SUBTLE)));
         };
         nav.child(self.render_scope(&scope, cx)).child(self.render_tables(&scope, cx))
     }
@@ -415,47 +451,9 @@ struct Scope<'a> {
     schema: Option<&'a CatalogNode>,
 }
 
-/// One column of the navigator, with its caption.
-fn miller_column(label: &'static str, width: f32) -> Div {
-    div()
-        .w(px(width))
-        .flex_none()
-        .h_full()
-        .flex()
-        .flex_col()
-        .border_r_1()
-        .border_color(c(DIVIDER))
-        .child(lab(label).px(px(12.)).pt(px(12.)).pb(px(6.)))
-}
-
-/// The scrolling list of a column.
-fn miller_list(id: &'static str) -> Scrollable<Stateful<Div>> {
-    div().id(id).flex_1().min_h_0().px(px(6.)).pb(px(8.)).overflow_y_scrollbar()
-}
-
-/// A row of a column: mono label, meta on the right; black when picked.
-fn miller_row(id: SharedString, on: bool, label: String, meta: String) -> Stateful<Div> {
-    miller_row_with(id, on, None, label, meta)
-}
-
-/// A row with something before its label (a database's fold chevron).
-fn miller_row_with(id: SharedString, on: bool, lead: Option<Div>, label: String, meta: String) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(6.))
-        .w_full()
-        .h(px(26.))
-        .px(px(8.))
-        .rounded(px(7.))
-        .cursor_pointer()
-        .bg(if on { c(INK) } else { ca(0) })
-        .when(!on, |d| d.hover(|s| s.bg(c(HOVER))))
-        .font_family(mono())
-        .text_size(px(12.))
-        .text_color(c(if on { 0xFFFFFF } else { TEXT }))
-        .children(lead)
-        .child(div().min_w_0().truncate().child(label))
-        .child(div().ml_auto().flex_none().text_size(px(10.5)).text_color(c(if on { FAINT } else { DIM })).child(meta))
+/// A database or a schema in its picker.
+fn picker_row(id: String, on: bool, label: String, meta: String) -> Stateful<Div> {
+    menu_row(SharedString::from(id), on)
+        .child(div().flex_1().min_w_0().truncate().child(label))
+        .child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).child(meta))
 }

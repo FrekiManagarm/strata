@@ -8,6 +8,11 @@ version.workspace = true
 name = "strata"
 path = "src/main.rs"
 
+[features]
+# `strata gallery <scenes file>`: pictures of every screen, drawn offscreen
+# (src/gallery.rs). For development, never in released builds.
+gallery = ["gpui-kit/driver"]
+
 [dependencies]
 strata-core.workspace = true
 strata-db.workspace = true

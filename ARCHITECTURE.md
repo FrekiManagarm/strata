@@ -7,12 +7,13 @@ Everything depends inwards:
 
 ```text
 crates/strata-app/src/    the `strata` binary (GPUI)
-  app/      the window: routing, overlays, keyboard shortcuts, channels, navigator
+  app/      the window: routing, overlays, keyboard shortcuts, sidebar, toolbar
   views/    one GPUI entity per screen (data, console, agents, vectors…)
   ui/       design tokens, shared components, SQL highlighting
   backend/  the `Backend` trait the views call + `MockBackend`
+  mcp/      the MCP server agents reach on the local socket (rmcp)
      │
-crates/strata-mcp/        `strata mcp`: stdio ↔ local socket relay (stub for now)
+crates/strata-mcp/        `strata mcp`: stdio ↔ local socket relay, and the tool list
      │
 crates/strata-db/         Postgres driver: own tokio runtime, introspection,
      │                    reads in READ ONLY transactions, Apply in one transaction
@@ -26,7 +27,7 @@ crates/strata-core/       plain Rust: tables, drafts, SQL helpers, connections, 
 | `strata-core`   | no   | no    | Types and rules. Unit-tested (`cargo test`).           |
 | `strata-drafts` | no   | no    | Statement classification and Apply SQL. Unit-tested.   |
 | `strata-db`     | no   | yes   | Blocking API over a private tokio runtime.             |
-| `strata-mcp`    | no   | later | MCP relay to the running app. Stub until step 6.       |
+| `strata-mcp`    | no   | no    | Relay to the app's socket, plain threads. Unit-tested. |
 | `backend/`      | `spawn` only | no | Data access, run off the UI thread.          |
 | `ui/`           | yes  | no    | How things look. No state.                             |
 | `views/`        | yes  | no    | Screen state and rendering. Talk to the backend.       |
@@ -75,9 +76,25 @@ bundle, and with `STRATA_NO_UPDATE_CHECK=1`.
 (inputs would otherwise swallow `Esc` and `⌘↵`). The workspace handles
 `⌘K`, `⌘O`, `⌃Tab` and `Esc` on overlays itself and forwards the rest to
 the active screen through the `views::CommandTarget` trait. The recent
-contexts HUD (`⌃Tab`) works like Alt-Tab: the workspace keeps the last six
+places list (`⌃Tab`) works like Alt-Tab: the workspace keeps the last six
 navigator places (`navigator::Place`, by node id) and picks the highlighted
 one when `⌃` is released (`on_modifiers_changed` on the root view).
+
+## Look of the app
+
+Every color, and the fonts, are in `ui/theme.rs`; screens never write a hex
+value. `ui/components.rs` holds the shared parts (buttons, segmented
+controls, headers, status bars, popovers, dialogs). A screen is one or more
+`pane()`s, white rounded sheets resting on the window's grey ground, `GAP`
+apart; inside them, fields and lists use soft fills rather than lines. Interface text is
+in the system font; Geist Mono (`assets/fonts`, OFL) is for data, SQL and
+identifiers only. The accent marks the main action and drafts, nothing else.
+
+`cargo run -p strata-app --features gallery -- gallery scenes.txt` draws
+screens offscreen, on the mock backend, and saves them as PNG (macOS). Each
+line of the file is a picture: its path, the window size, the
+`STRATA_DEV_OPEN` value, then clicks and keystrokes (`src/gallery.rs`). The
+README's pictures are made this way.
 
 ## Relations graph
 
@@ -126,15 +143,15 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
-  The connection dialog (`views/connection.rs`) shows and saves every
-  setting. A new connection can't take an existing name; editing (the gear
-  on the active channel) replaces the connection in place, and an
+  The connection screen (`views/connection.rs`) shows and saves every
+  setting. A new connection can't take an existing name; editing (the button
+  on its row in the sidebar) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
   Renaming moves its keychain entry, agent access and agent sessions with it, and its open
-  tabs follow, drafts included. Deleting (from the same dialog, after a
+  tabs follow, drafts included. Deleting (from the same screen, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
-  read-only. Debug builds open the dialog at launch with
+  read-only. Debug builds open the screen at launch with
   `STRATA_DEV_OPEN=connection` or `STRATA_DEV_OPEN=edit:<name>`.
 - SSH tunnels (`strata-db/src/tunnel.rs`, russh): a connection with a
   `[connection.ssh]` table reaches Postgres through a `direct-tcpip`

@@ -1,4 +1,4 @@
-//! ⌘O switchboard: every saved connection, grouped by environment (local,
+//! ⌘O all connections: every saved one, grouped by environment (local,
 //! staging, prod), with its databases. Typing filters on the connection,
 //! database and schema names; ↑ ↓ and ↵ pick a database, Esc closes.
 //! Picking emits a [`Place`] for the workspace to switch to.
@@ -35,7 +35,7 @@ type Card<'a> = (ConnectionEntry<'a>, Vec<Hit>);
 pub struct Switchboard {
     query: Entity<InputState>,
     catalog: Arc<[CatalogNode]>,
-    /// Where the navigator is: its database is marked HERE.
+    /// Where the navigator is: its database is ticked.
     here: Option<Place>,
     /// Highlighted row among the matching databases.
     index: usize,
@@ -46,7 +46,7 @@ impl EventEmitter<SwitchboardEvent> for Switchboard {}
 
 impl Switchboard {
     pub fn new(catalog: Arc<[CatalogNode]>, here: Option<Place>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Type a connection, database or schema…"));
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search connections, databases and schemas"));
         let subscriptions = vec![cx.subscribe(&query, |this, _, event: &InputEvent, cx| {
             match event {
                 InputEvent::Change => this.index = 0,
@@ -101,7 +101,7 @@ impl Switchboard {
             .into_iter()
             .filter_map(|db| {
                 let schemas: Vec<&str> = catalog::schemas(db).into_iter().map(|s| s.label.as_str()).collect();
-                let meta = schemas.join(" · ");
+                let meta = schemas.join(", ");
                 let haystack = format!("{name} {} {meta}", db.label).to_lowercase();
                 if !q.is_empty() && !haystack.contains(q) {
                     return None;
@@ -197,15 +197,6 @@ impl Render for Switchboard {
         for (env, conns) in &groups {
             let mut cards: Vec<AnyElement> = vec![];
             for (conn, hits) in conns {
-                let databases = conn.databases().len();
-                let mut meta = match databases {
-                    0 => "no database".to_string(),
-                    1 => "1 database".to_string(),
-                    n => format!("{n} databases"),
-                };
-                if conn.read_only() {
-                    meta.push_str(" · read-only");
-                }
                 let mut rows: Vec<AnyElement> = vec![];
                 for hit in hits {
                     let on = n == highlighted;
@@ -215,51 +206,39 @@ impl Render for Switchboard {
                             .id(SharedString::from(format!("sb-{n}")))
                             .flex()
                             .items_center()
-                            .gap(px(10.))
+                            .gap(px(8.))
                             .w_full()
-                            .min_h(px(36.))
-                            .px(px(10.))
-                            .py(px(6.))
-                            .rounded(px(9.))
+                            .h(px(30.))
+                            .px(px(8.))
+                            .rounded(px(7.))
                             .cursor_pointer()
-                            .when(on, |d| d.bg(c(HAIR)))
-                            .hover(|s| s.bg(c(HAIR)))
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .min_w_0()
-                                    .gap(px(1.))
-                                    .font_family(mono())
-                                    .child(div().truncate().text_size(px(12.5)).text_color(c(STRONG)).child(hit.label.clone()))
-                                    .when(!hit.meta.is_empty(), |d| {
-                                        d.child(div().truncate().text_size(px(10.5)).text_color(c(DIM)).child(hit.meta.clone()))
-                                    }),
-                            )
-                            .when(hit.here, |d| d.child(lab("Here").ml_auto().text_color(c(ACCENT2))))
+                            .when(on, |d| d.bg(c(ITEM_SEL)))
+                            .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
+                            .child(icon(IconName::Database, 13., DIM))
+                            .child(text(hit.label.clone(), 13., STRONG).flex_none().max_w(px(170.)).truncate())
+                            .child(text(hit.meta.clone(), 12., SUBTLE).flex_1().min_w_0().truncate())
+                            .when(hit.here, |d| d.child(icon(IconName::Check, 13., STRONG)))
                             .on_click(cx.listener(move |_, _, _, cx| cx.emit(SwitchboardEvent::Pick(place.clone()))))
                             .into_any_element(),
                     );
                     n += 1;
                 }
                 cards.push(
-                    module()
-                        .flex_none()
-                        .p(px(12.))
+                    div()
                         .flex()
+                        .flex_none()
                         .flex_col()
-                        .gap(px(6.))
                         .child(
                             div()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.))
-                                .px(px(4.))
-                                .child(div().truncate().font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(conn.name().to_string()))
-                                .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
+                                .gap(px(6.))
+                                .px(px(8.))
+                                .pb(px(3.))
+                                .child(text(conn.name().to_string(), 13., STRONG).min_w_0().truncate().font_weight(FontWeight::SEMIBOLD))
+                                .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 12., DIM)))
                                 .when_some(conn.color, |d, color| d.child(div().ml_auto().size(px(8.)).rounded(px(2.)).bg(c(connection_color(color))))),
                         )
-                        .child(div().px(px(4.)).pb(px(4.)).child(mono_text(meta, 10.5, SUBTLE)))
                         .children(rows)
                         .into_any_element(),
                 );
@@ -271,17 +250,19 @@ impl Render for Switchboard {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(10.))
+                    .gap(px(16.))
                     .when(!cards.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex()
                                 .items_center()
                                 .gap(px(8.))
-                                .px(px(6.))
-                                .py(px(4.))
-                                .child(led(env_color(*env), 7.))
-                                .child(lab(env_label(*env)).text_color(c(STRONG))),
+                                .px(px(8.))
+                                .pb(px(8.))
+                                .border_b_1()
+                                .border_color(c(DIVIDER))
+                                .child(led(env_color(*env), 8.))
+                                .child(text(env_label(*env), 12.5, MUTED).font_weight(FontWeight::MEDIUM)),
                         )
                     })
                     .children(cards)
@@ -299,14 +280,14 @@ impl Render for Switchboard {
                 div()
                     .id("switchboard")
                     .w_full()
-                    .max_w(px(1080.))
+                    .max_w(px(960.))
                     .max_h_full()
                     .flex()
                     .flex_col()
-                    .rounded(px(22.))
+                    .rounded(px(16.))
                     .border_1()
-                    .border_color(c(KEY_EDGE))
-                    .bg(c(BG))
+                    .border_color(ca(0x17171A1F))
+                    .bg(c(MODAL))
                     .shadow_2xl()
                     .overflow_hidden()
                     .capture_key_down(cx.listener(Self::on_key))
@@ -317,32 +298,13 @@ impl Render for Switchboard {
                             .flex()
                             .flex_none()
                             .items_center()
-                            .gap(px(14.))
-                            .px(px(20.))
-                            .py(px(18.))
-                            .child(
-                                div()
-                                    .font_family(mono())
-                                    .text_size(px(12.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(STRONG))
-                                    .child("SWITCHBOARD"),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .h(px(40.))
-                                    .px(px(14.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(12.))
-                                    .bg(c(PANEL))
-                                    .border_1()
-                                    .border_color(c(BORDER))
-                                    .child(Input::new(&self.query).appearance(false).text_size(px(14.))),
-                            )
-                            .child(lab("↑↓ ↵ · esc"))
+                            .gap(px(10.))
+                            .h(px(48.))
+                            .px(px(16.))
+                            .border_b_1()
+                            .border_color(c(BORDER))
+                            .child(icon(IconName::Search, 15., SUBTLE))
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.query).appearance(false).px_0().text_size(px(15.))))
                             .child(
                                 row_icon_btn("switchboard-close", IconName::Close, false)
                                     .tooltip(tip("Close  Esc"))
@@ -355,9 +317,8 @@ impl Render for Switchboard {
                             .flex_1()
                             .min_h_0()
                             .overflow_y_scrollbar()
-                            .px(px(20.))
-                            .pb(px(20.))
-                            .when(count > 0, |d| d.child(div().flex().items_start().gap(px(10.)).children(columns)))
+                            .p(px(16.))
+                            .when(count > 0, |d| d.child(div().flex().items_start().gap(px(16.)).children(columns)))
                             .when(count == 0, |d| {
                                 d.child(div().p(px(40.)).flex().justify_center().text_color(c(SUBTLE)).child("Nothing matches."))
                             }),

@@ -2,7 +2,7 @@
 
 # Strata
 
-**A native Postgres client where agents propose and you approve.**
+**A native database client where agents propose and you approve.**
 
 Built in Rust on [GPUI](https://gpui-kit.com). Every write, yours or an agent's, lands as a draft first.
 Nothing touches your database until you've seen the diff and pressed Apply.
@@ -12,7 +12,7 @@ Nothing touches your database until you've seen the diff and pressed Apply.
 ![Postgres](https://img.shields.io/badge/postgres-native-336791?logo=postgresql&logoColor=white)
 ![Status](https://img.shields.io/badge/status-early_preview-yellow)
 
-<img src="docs/screenshots/data.png" alt="Strata data viewer: schema explorer, filter chips, the generated SQL and a row inspector" width="100%">
+<img src="docs/screenshots/data.png" alt="Strata data viewer: connections and tables in the sidebar, the filter field, the grid and the selected row's details" width="100%">
 
 </div>
 
@@ -65,9 +65,9 @@ Strata is an early preview. Here's where each part stands:
 | Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
-| Agent review and per-connection access | Done: sessions and access are saved; agents reach it once the relay lands |
+| Agent review and per-connection access | Works: sessions and access are saved |
 | Vector explorer | UI done, served by the mock backend |
-| `strata mcp`, the relay agents connect to | Stub, coming next |
+| `strata mcp`, the relay agents connect to | Works on macOS and Linux; Windows later |
 | MySQL, SQLite | Not planned yet |
 
 Developed and tested on macOS. CI also runs the core crates on Linux.
@@ -99,33 +99,39 @@ STRATA_BACKEND=mock cargo run
 ```
 
 Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
-Paste a `postgres://` URL into the New connection dialog to fill it in.
+Paste a `postgres://` URL on the welcome screen or in New connection (<kbd>⌘N</kbd>). Strata finds the servers running on this
+machine from Docker and open local ports only; it never reads `.env` files.
 
 ### Connecting an agent
 
-Once the MCP relay lands, adding Strata to an agent will look like this:
+Add Strata to your agent as an MCP server that runs `strata mcp`. With Claude Code:
 
 ```sh
-claude mcp add strata -- strata mcp
+claude mcp add strata -- /Applications/Strata.app/Contents/MacOS/strata mcp
 ```
 
-The relay forwards to the running app over a local socket. The app owns connections, drafts and the review queue,
-so an agent can't go around you. If Strata isn't open, the relay just says so.
+Use `strata mcp` instead if the bare `strata` binary is on your `PATH`.
+
+The relay forwards to the running app over a local socket, readable by you only. The app owns connections, drafts
+and the review queue, so an agent can't go around you. Agents see no connection until you give it READ or DRAFT
+access on the Agents screen. If Strata isn't open, the agent still sees the tools, and each call answers that
+Strata isn't running; it works as soon as you open Strata, without restarting the agent.
 
 ## Keyboard
 
 | Keys | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Command palette |
-| <kbd>⌘P</kbd> | Filter the navigator's tables |
+| <kbd>⌘P</kbd> | Filter the sidebar's tables |
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
-| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any channel |
-| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
-| <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
-| <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
-| <kbd>⌘B</kbd> | Show or hide the navigator |
+| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any connection |
+| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection |
+| <kbd>⌘N</kbd> | New connection |
+| <kbd>⌘O</kbd> | All connections, by environment: type to filter |
+| <kbd>⌃Tab</kbd> | Recent places: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
+| <kbd>⌘B</kbd> | Show or hide the sidebar |
 | <kbd>Esc</kbd> | Close the overlay, cancel the edit |
 
 ## How it's built

@@ -4,11 +4,12 @@
 //! to the left pane's table, "Follow selection" narrows it to the rows that
 //! point at the row selected on the left (`orders.user_id = 100226`).
 
+use gpui_kit::assets::IconName;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::grid::column_width;
+use super::grid::{CELL_X, GUTTER_W, HEADER_H, ROW_H, column_width, lock_to_own_axis};
 use crate::backend;
 use crate::ui::*;
 use strata_core::query::{Filter, TableQuery};
@@ -123,22 +124,20 @@ impl SidePane {
         let followed = self.follow.as_ref().map(|f| f.column.as_str());
         div()
             .flex()
-            .h(px(28.))
+            .h(px(ROW_H))
             .border_b_1()
             .border_color(c(ROWLINE))
             .font_family(mono())
             .text_size(px(12.))
-            .hover(|s| s.bg(c(ROWLINE)))
+            .hover(|s| s.bg(c(SHEET)))
             .child(
                 div()
-                    .w(px(44.))
+                    .w(px(GUTTER_W))
                     .flex_none()
                     .flex()
                     .items_center()
                     .justify_end()
                     .px(px(10.))
-                    .border_r_1()
-                    .border_color(c(DIVIDER))
                     .text_size(px(11.))
                     .text_color(c(FAINT))
                     .child((i + 1).to_string()),
@@ -151,16 +150,14 @@ impl SidePane {
                     .flex()
                     .items_center()
                     .when(col.is_number(), |d| d.justify_end())
-                    .px(px(14.))
+                    .px(px(CELL_X))
                     .overflow_hidden()
-                    .border_r_1()
-                    .border_color(c(ROWLINE))
                     .child(match v {
                         Some(v) => div()
                             .truncate()
                             .text_color(c(if followed { ACCENT_SOFT } else if col.primary_key { BRIGHT } else { CELL }))
-                            .child(v.clone()),
-                        None => div().italic().text_color(c(DIM)).child("NULL"),
+                            .child(cell_preview(v)),
+                        None => div().italic().text_color(c(FAINT)).child("NULL"),
                     })
             }))
             .into_any_element()
@@ -175,24 +172,21 @@ impl Render for SidePane {
                 .flex_none()
                 .items_center()
                 .gap(px(8.))
-                .h(px(30.))
-                .px(px(14.))
+                .h(px(32.))
+                .px(px(PAD))
                 .border_b_1()
                 .border_color(c(DIVIDER))
-                .font_family(mono())
-                .text_size(px(11.5))
-                .text_color(c(MUTED))
-                .child(div().text_color(c(ACCENT2)).child("WHERE"))
-                .child(f.sql())
-                .child(div().ml_auto().font_family(sans()).text_size(px(11.)).text_color(c(DIM)).child(format!("follows {}", f.source)))
+                .child(icon(IconName::Funnel, 12., ACCENT2))
+                .child(mono_text(f.sql(), 12., ACCENT_SOFT).min_w_0().truncate())
+                .child(text(format!("follows {}", f.source), 12., SUBTLE).ml_auto().flex_none())
         });
 
         let body: AnyElement = match (&self.data, &self.error) {
             (_, Some(err)) => div()
-                .p(px(20.))
+                .p(px(PAD))
                 .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 12.5, RED_SOFT)))
                 .into_any_element(),
-            (None, None) => div().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element(),
+            (None, None) => div().p(px(PAD)).child(text("Loading…", 13., SUBTLE)).into_any_element(),
             (Some(data), None) if data.rows.is_empty() => {
                 let msg = match &self.follow {
                     Some(f) => format!(
@@ -201,20 +195,18 @@ impl Render for SidePane {
                     ),
                     None => "This table is empty.".to_string(),
                 };
-                div().px(px(20.)).py(px(36.)).child(text(msg, 13., MUTED)).into_any_element()
+                div().p(px(PAD)).child(text(msg, 13., SUBTLE).line_height(rems(1.5))).into_any_element()
             }
             (Some(data), None) => {
-                let total_w = 44. + data.columns.iter().map(column_width).sum::<f32>();
+                let total_w = GUTTER_W + data.columns.iter().map(column_width).sum::<f32>();
                 let header = div()
                     .flex()
                     .flex_none()
-                    .h(px(30.))
-                    .bg(c(PANEL))
+                    .h(px(HEADER_H))
                     .border_b_1()
-                    .border_color(c(BORDER))
-                    .font_family(mono())
+                    .border_color(c(DIVIDER))
                     .text_size(px(12.))
-                    .child(div().w(px(44.)).flex_none().border_r_1().border_color(c(DIVIDER)))
+                    .child(div().w(px(GUTTER_W)).flex_none())
                     .children(data.columns.iter().map(|col| {
                         let fk = self.follow.as_ref().is_some_and(|f| f.column == col.name);
                         div()
@@ -224,26 +216,11 @@ impl Render for SidePane {
                             .items_center()
                             .when(col.is_number(), |d| d.justify_end())
                             .gap(px(6.))
-                            .px(px(14.))
-                            .border_r_1()
-                            .border_color(c(DIVIDER))
+                            .px(px(CELL_X))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(c(CELL))
-                            .child(col.name.clone())
-                            .child(div().font_weight(FontWeight::NORMAL).text_size(px(10.5)).text_color(c(FAINT)).child(col.ty.clone()))
-                            .when(fk, |d| {
-                                d.child(
-                                    div()
-                                        .px(px(4.))
-                                        .rounded(px(3.))
-                                        .bg(ca(ACCENT_WASH))
-                                        .text_color(c(ACCENT2))
-                                        .font_family(sans())
-                                        .text_size(px(9.))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .child("FK"),
-                                )
-                            })
+                            .text_color(c(if fk { ACCENT_SOFT } else { TEXT }))
+                            .child(div().flex_none().child(col.name.clone()))
+                            .child(div().min_w_0().truncate().font_weight(FontWeight::NORMAL).text_size(px(11.)).text_color(c(DIM)).child(col.ty.clone()))
                     }));
                 let count = data.rows.len();
                 div()
@@ -260,15 +237,17 @@ impl Render for SidePane {
                             .child(header)
                             .child(
                                 div().id("side-viewport").flex_1().min_h_0().vertical_scrollbar(&self.scroll).child(
-                                    uniform_list(
-                                        "side-rows",
-                                        count,
-                                        cx.processor(|this, range: std::ops::Range<usize>, _, _| {
-                                            range.map(|i| this.render_row(i)).collect::<Vec<_>>()
-                                        }),
-                                    )
-                                    .size_full()
-                                    .track_scroll(&self.scroll),
+                                    lock_to_own_axis(
+                                        uniform_list(
+                                            "side-rows",
+                                            count,
+                                            cx.processor(|this, range: std::ops::Range<usize>, _, _| {
+                                                range.map(|i| this.render_row(i)).collect::<Vec<_>>()
+                                            }),
+                                        )
+                                        .size_full()
+                                        .track_scroll(&self.scroll),
+                                    ),
                                 ),
                             ),
                     )
@@ -284,17 +263,7 @@ impl Render for SidePane {
             .children(linked)
             .child(body)
             .when(self.data.as_ref().is_some_and(|d| d.has_more), |d| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(14.))
-                        .py(px(6.))
-                        .border_t_1()
-                        .border_color(c(DIVIDER))
-                        .text_size(px(11.5))
-                        .text_color(c(SUBTLE))
-                        .child("First page only. Open the table on the left to scroll through it."),
-                )
+                d.child(status_bar().child("First page only. Open the table on the left to scroll through it."))
             })
     }
 }
