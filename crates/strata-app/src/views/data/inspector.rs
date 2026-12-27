@@ -1,4 +1,4 @@
-//! Row details, in a module of their own beside the grid. The panel is built
+//! Row details, in a pane beside the grid. The panel is built
 //! from the table's schema: keys first, then the other columns, timestamps
 //! and JSON, and the tables whose foreign keys point at the row.
 //!
@@ -7,6 +7,7 @@
 //! draft. Nothing is sent before the review.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Editor, EditorState, Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
@@ -117,7 +118,7 @@ impl RowEditor {
             let editor = match &col.kind {
                 ColumnKind::Enum(options) => FieldEditor::Choice { options: options.clone(), value: text },
                 ColumnKind::Json => {
-                    let editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(false).default_value(text));
+                    let editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(false).indent_guides(false).default_value(text));
                     subscriptions.push(cx.subscribe(&editor, move |this, _, e: &InputEvent, cx| on_change(this, e, cx)));
                     FieldEditor::Json(editor)
                 }
@@ -435,9 +436,9 @@ impl DataView {
     }
 
     pub(super) fn render_inspector(&self, cx: &mut Context<Self>) -> AnyElement {
-        let panel = module().id("inspector").test_support().w(px(320.)).flex_none().h_full().flex().flex_col();
+        let panel = pane().id("inspector").test_support().w(px(320.)).flex_none().h_full();
         let (Some(data), Some(key)) = (self.data.as_ref(), self.shown_key()) else {
-            return panel.p(px(14.)).child(text("No row to show.", 12.5, SUBTLE)).into_any_element();
+            return panel.p(px(PAD)).child(text("No row to show.", 12.5, SUBTLE)).into_any_element();
         };
         let columns = &data.columns;
         let stored = self.stored_row(&key).unwrap();
@@ -461,7 +462,7 @@ impl DataView {
                     .flex()
                     .flex_col()
                     .gap(px(10.))
-                    .child(lab(group.label()))
+                    .child(text(group.label(), 12.5, STRONG).font_weight(FontWeight::SEMIBOLD))
                     .children(fields.into_iter().map(|i| self.render_field(i, &shown, cx)))
                     .into_any_element()
             })
@@ -471,7 +472,7 @@ impl DataView {
             .child(self.render_row_header(&shown, cx))
             .child(
                 div().id("insp-body").flex_1().min_h_0().overflow_y_scrollbar().child(
-                    div().flex().flex_col().gap(px(14.)).px(px(14.)).py(px(10.)).children(sections).children(related),
+                    div().flex().flex_col().gap(px(20.)).px(px(PAD)).py(px(14.)).children(sections).children(related),
                 ),
             )
             .child(self.render_row_footer(&shown, data.read_only_reason(), cx))
@@ -502,29 +503,24 @@ impl DataView {
             .flex_none()
             .flex_col()
             .gap(px(2.))
-            .pl(px(14.))
+            .pl(px(PAD))
             .pr(px(10.))
-            .py(px(10.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
+            .pt(px(10.))
+            .pb(px(4.))
             .child(
                 div()
                     .flex()
-                    .items_start()
-                    .gap(px(4.))
+                    .items_center()
+                    .gap(px(2.))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(lab(format!("Row · {}", self.table.name)).truncate())
                             .child(
                                 div()
                                     .id("insp-title")
                                     .truncate()
-                                    .text_size(px(15.))
+                                    .text_size(px(14.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(c(if shown.deleted { GONE } else { STRONG }))
                                     .when(shown.deleted, |d| d.line_through())
@@ -558,7 +554,7 @@ impl DataView {
                     .flex()
                     .items_center()
                     .gap(px(2.))
-                    .child(mono_text(place, 11., SUBTLE).min_w_0().truncate())
+                    .child(mono_text(place, 11.5, SUBTLE).min_w_0().truncate())
                     .when(data.single_key().is_some(), |d| {
                         d.child(
                             row_icon_btn("insp-copy-key", IconName::Copy, false)
@@ -598,38 +594,36 @@ impl DataView {
         let edge = if error.is_some() {
             c(RED)
         } else if changed {
-            c(ACCENT)
+            ca(ACCENT_EDGE)
         } else {
-            c(CONTROL)
+            ca(0)
         };
-        let fill = c(if changed { DRAFT_BG } else { PANEL });
+        let fill = c(if changed { DRAFT_BG } else { WELL });
         let input: AnyElement = match field.map(|f| &f.editor) {
             Some(FieldEditor::Choice { options, value }) => seg_group()
                 .flex_1()
                 .min_w_0()
                 .flex_wrap()
                 .border_1()
-                .border_color(if changed { c(ACCENT) } else { ca(0) })
+                .border_color(if changed { ca(ACCENT_EDGE) } else { ca(0) })
                 .children(options.iter().map(|opt| {
                     let o = opt.clone();
-                    // Labels as stored: `seg` would show them in capitals.
                     seg_box(SharedString::from(format!("choice-{i}-{opt}")), value == opt)
                         .child(opt.clone())
                         .test_support()
                         .on_click(cx.listener(move |this, _, _, cx| this.pick_choice(i, o.clone(), cx)))
                 }))
                 .into_any_element(),
-            Some(FieldEditor::Text(input)) => Input::new(input)
+            Some(FieldEditor::Text(input)) => input_h(Input::new(input), 30.)
                 .id(SharedString::from(format!("field-{}", col.name)))
-                .h(px(28.))
-                .rounded(px(9.))
+                .rounded(px(8.))
                 .bg(fill)
                 .border_color(edge)
                 .font_family(mono())
                 .text_size(px(12.5))
                 .into_any_element(),
             Some(FieldEditor::Long(input)) => Textarea::new(input)
-                .rounded(px(9.))
+                .rounded(px(8.))
                 .bg(fill)
                 .border_color(edge)
                 .font_family(mono())
@@ -641,7 +635,7 @@ impl DataView {
                     .w_full()
                     .h(px((lines as f32 * 19.5 + 18.).clamp(56., 300.)))
                     .py(px(8.))
-                    .rounded(px(9.))
+                    .rounded(px(8.))
                     .bg(fill)
                     .border_1()
                     .border_color(edge)
@@ -666,17 +660,19 @@ impl DataView {
                 .flex_none()
                 .max_w(px(130.))
                 .h(px(28.))
-                .px(px(10.))
+                .px(px(9.))
                 .flex()
                 .items_center()
-                .rounded(px(9.))
-                .bg(c(INK))
+                .gap(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(LINE))
                 .cursor_pointer()
-                .hover(|s| s.bg(c(0x2A2A27)))
-                .font_family(mono())
-                .text_size(px(10.5))
-                .text_color(c(0xFFFFFF))
-                .child(div().truncate().child(format!("→ {}", target.name)))
+                .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                .text_size(px(12.))
+                .text_color(c(TEXT))
+                .child(div().min_w_0().truncate().child(target.name.clone()))
+                .child(icon(IconName::ArrowRight, 12., SUBTLE))
                 .tooltip(tip(format!("Go to the row where {}.{} = {}", target.name, fk.column, cell_preview(&v))))
                 .on_click(cx.listener(move |this, _, window, cx| this.open_filtered(target.clone(), &fk.column, &v, window, cx)))
         });
@@ -689,11 +685,10 @@ impl DataView {
                     .flex()
                     .items_baseline()
                     .gap(px(8.))
-                    .font_family(mono())
-                    .text_size(px(10.5))
+                    .text_size(px(11.5))
                     .text_color(c(DIM))
-                    .child(div().min_w_0().truncate().text_size(px(11.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(TEXT)).child(col.name.clone()))
-                    .child(div().flex_none().max_w(px(150.)).truncate().child(about))
+                    .child(div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(col.name.clone()))
+                    .child(div().flex_none().max_w(px(150.)).truncate().when(was.is_none(), |d| d.ml_auto()).child(about))
                     .children(was.map(|w| {
                         div()
                             .id(SharedString::from(format!("was-{}", col.name)))
@@ -731,8 +726,8 @@ impl DataView {
             .min_h(px(28.))
             .px(px(10.))
             .py(px(5.))
-            .rounded(px(9.))
-            .bg(c(WELL))
+            .rounded(px(8.))
+            .bg(c(SHEET))
             .font_family(mono())
             .text_size(px(12.5))
             .line_height(px(18.))
@@ -740,7 +735,7 @@ impl DataView {
             .when(deleted, |d| d.line_through())
             .child(content)
             .child(
-                div().absolute().top(px(3.)).right(px(3.)).rounded(px(5.)).bg(c(WELL)).invisible().group_hover(group, |s| s.visible()).child(
+                div().absolute().top(px(3.)).right(px(3.)).rounded(px(7.)).bg(c(SHEET)).invisible().group_hover(group, |s| s.visible()).child(
                     row_icon_btn(SharedString::from(format!("copy-{}", col.name)), IconName::Copy, false)
                         .size(px(22.))
                         .tooltip(tip("Copy"))
@@ -767,17 +762,24 @@ impl DataView {
             .flex_col()
             .gap(px(6.))
             .child(
-                div().flex().items_center().child(lab("Referenced by")).child(
+                div().flex().items_center().child(text("Referenced by", 12.5, STRONG).font_weight(FontWeight::SEMIBOLD)).child(
                     div()
                         .id("insp-graph")
                         .test_support()
                         .ml_auto()
                         .cursor_pointer()
-                        .font_family(mono())
-                        .text_size(px(10.5))
-                        .text_color(c(STRONG))
-                        .hover(|s| s.text_color(c(ACCENT2)))
-                        .child("GRAPH →")
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .h(px(24.))
+                        .px(px(7.))
+                        .mr(px(-7.))
+                        .rounded(px(7.))
+                        .text_size(px(12.))
+                        .text_color(c(MUTED))
+                        .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                        .child(Icon::new(IconName::Workflow).size(px(13.)))
+                        .child("Graph")
                         .tooltip(tip("This row's parents and children, through foreign keys"))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             cx.emit(DataEvent::OpenGraph {
@@ -797,12 +799,13 @@ impl DataView {
                     .test_support()
                     .flex()
                     .items_center()
-                    .min_h(px(30.))
-                    .pl(px(8.))
-                    .pr(px(4.))
-                    .rounded(px(7.))
+                    .gap(px(4.))
+                    .min_h(px(32.))
+                    .pl(px(10.))
+                    .pr(px(6.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(c(DIVIDER))
+                    .border_color(c(BORDER))
                     .cursor_pointer()
                     .hover(|s| s.bg(c(HOVER)))
                     .child(
@@ -811,7 +814,7 @@ impl DataView {
                             .flex_1()
                             .min_w_0()
                             .items_baseline()
-                            .child(mono_text(table, 12., STRONG).font_weight(FontWeight::SEMIBOLD))
+                            .child(mono_text(table, 12., STRONG).font_weight(FontWeight::MEDIUM))
                             .child(mono_text(column, 11., SUBTLE).min_w_0().truncate()),
                     )
                     .child(
@@ -823,7 +826,8 @@ impl DataView {
                                 this.open_related(&beside.0, &beside.1, true, window, cx)
                             })),
                     )
-                    .child(lab(format!("{} row{} →", super::thousands(r.count), if r.count == 1 { "" } else { "s" })).pl(px(4.)).pr(px(4.)))
+                    .child(text(format!("{} row{}", super::thousands(r.count), if r.count == 1 { "" } else { "s" }), 12., SUBTLE).flex_none())
+                    .child(icon(IconName::ChevronRight, 13., DIM))
                     .on_click(cx.listener(move |this, _, window, cx| this.open_related(&here.0, &here.1, false, window, cx)))
             }))
     }
@@ -832,23 +836,6 @@ impl DataView {
     /// can't be edited.
     fn render_row_footer(&self, shown: &Shown, read_only: Option<ReadOnly>, cx: &mut Context<Self>) -> impl IntoElement {
         let key = shown.key.clone();
-        let small = |id: &'static str, label: &'static str, bg: u32, fg: u32| {
-            div()
-                .id(id)
-                .test_support()
-                .flex_none()
-                .h(px(28.))
-                .px(px(12.))
-                .flex()
-                .items_center()
-                .rounded(px(10.))
-                .bg(c(bg))
-                .cursor_pointer()
-                .font_family(mono())
-                .text_size(px(11.))
-                .text_color(c(fg))
-                .child(label)
-        };
         let pending = if shown.deleted {
             Some((RED, "Marked for deletion".to_string()))
         } else {
@@ -863,17 +850,8 @@ impl DataView {
             Some(ReadOnly::Connection) => format!("{} is read-only. Fields are locked.", self.table.connection),
             Some(reason) => format!("{}. Fields are locked.", reason.label()),
         };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
+        action_bar()
             .min_h(px(44.))
-            .px(px(14.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(c(DIVIDER))
-            .bg(c(SHEET))
             .map(|d| match pending {
                 None => d.child(text(note, 12., SUBTLE)),
                 Some((color, label)) => d
@@ -881,14 +859,14 @@ impl DataView {
                     .child(div().flex_1().min_w_0().truncate().text_size(px(12.5)).child(label))
                     .when(shown.deleted, |d| {
                         d.child(
-                            small("insp-restore", "RESTORE", KEY_BG, TEXT)
-                                .hover(|s| s.bg(c(KEY_EDGE)))
+                            small_btn("insp-restore", "Restore", false)
+                                .test_support()
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&key, cx))),
                         )
                     })
                     .child(
-                        small("insp-review", "REVIEW", ACCENT, 0xFFFFFF)
-                            .hover(|s| s.bg(c(ACCENT_HOVER)))
+                        small_btn("insp-review", "Review…", true)
+                            .test_support()
                             .tooltip(tip("Check every pending change of this table, then apply  ⌘S"))
                             .on_click(cx.listener(|this, _, _, cx| this.review(cx))),
                     ),

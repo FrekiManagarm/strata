@@ -1,13 +1,18 @@
-//! Strata design tokens, taken from the "Instrument" screens of the design
-//! canvas: a light body, white modules, black selected segments and a single
-//! orange accent.
+//! Strata design tokens: white rounded panes resting on a warm light
+//! ground, soft fills instead of lines inside them, and one orange accent
+//! kept for the main action, drafts and focus.
+//!
+//! Text is set in the system font; the monospace one is for data, SQL and
+//! identifiers inside them.
 //!
 //! Colors are `0xRRGGBB` constants turned into GPUI colors with [`c`] (or
 //! [`ca`] for `0xRRGGBBAA`). Semantic helpers at the bottom map domain values
 //! (environments, agents, sources) to colors so that mapping lives in one place.
 
-use std::sync::OnceLock;
+use std::borrow::Cow;
+use std::sync::Arc;
 
+use gpui_kit::component::highlighter::{HighlightTheme, SyntaxColors};
 use gpui_kit::component::{Theme, ThemeMode};
 use gpui_kit::*;
 
@@ -15,86 +20,87 @@ use strata_core::agent::AgentKind;
 use strata_core::connection::{ConnectionColor, Environment};
 
 // Surfaces
-/// Window body, behind the modules.
-pub const BG: u32 = 0xE7E7E3;
-/// White modules (panes, cards, dialogs).
+/// The window's ground: the sidebar, the toolbar, the gaps between panes.
+pub const BG: u32 = 0xEFEFED;
+/// Panes, cards, dialogs.
 pub const PANEL: u32 = 0xFFFFFF;
 pub const MODAL: u32 = 0xFFFFFF;
-/// Soft fill of buttons, fields and segmented groups inside a module.
-pub const WELL: u32 = 0xF4F4F0;
-/// Row hover and module footers.
-pub const SHEET: u32 = 0xFAFAF7;
-/// Selected segments and primary dark blocks.
-pub const INK: u32 = 0x111111;
-/// Dark SQL panels and their text.
-pub const CODE_BG: u32 = 0x161615;
-pub const CODE_TEXT: u32 = 0xE8E8E3;
+/// Soft fill of fields and segmented groups inside a pane.
+pub const WELL: u32 = 0xF5F5F3;
+/// The faintest fill: read-only values, code, plots.
+pub const SHEET: u32 = 0xFAFAF9;
 
 // Lines
-/// The 1px ring around modules.
-pub const BORDER: u32 = 0xDADAD5;
-pub const DIVIDER: u32 = 0xEFEFEB;
-pub const ROWLINE: u32 = 0xEFEFEB;
-pub const LINE: u32 = 0xE2E2DD;
-pub const CONTROL: u32 = 0xD2D2CC;
-pub const HAIR: u32 = 0xF2F2EE;
-
-// Key caps
-pub const KEY_BG: u32 = 0xEDEDE9;
-pub const KEY_EDGE: u32 = 0xCFCFC9;
+/// Between panes and around cards.
+pub const BORDER: u32 = 0xE2E2DF;
+pub const DIVIDER: u32 = 0xEDEDEA;
+pub const ROWLINE: u32 = 0xF3F3F1;
+pub const LINE: u32 = 0xDDDDD9;
+/// Outline of fields and buttons.
+pub const CONTROL: u32 = 0xD1D1CC;
 
 // Text
-pub const TEXT: u32 = 0x2B2B28;
-pub const STRONG: u32 = 0x111111;
-pub const MUTED: u32 = 0x55554F;
-pub const SUBTLE: u32 = 0x7A7A73;
-/// Small captions on the header band or beside form fields (4.5:1).
-pub const CAPTION: u32 = 0x5F5F59;
-pub const DIM: u32 = 0x8A8A83;
-pub const FAINT: u32 = 0x9A9A94;
-pub const CELL: u32 = 0x2B2B28;
-pub const BRIGHT: u32 = 0x111111;
-pub const GONE: u32 = 0xB5B5AF;
+pub const TEXT: u32 = 0x2C2B28;
+pub const STRONG: u32 = 0x1A1917;
+pub const MUTED: u32 = 0x54544F;
+pub const SUBTLE: u32 = 0x6A6A64;
+pub const DIM: u32 = 0x7F7F79;
+pub const FAINT: u32 = 0x9C9C96;
+pub const CELL: u32 = 0x2C2B28;
+pub const BRIGHT: u32 = 0x1A1917;
+pub const GONE: u32 = 0xAEAEA8;
 
 // Accent
-pub const ACCENT: u32 = 0xFF4F00;
-pub const ACCENT_HOVER: u32 = 0xE84800;
-/// Accent as text on white (links, keywords, counts).
+/// The mark's orange. Too light under white text: fills use [`ACCENT`].
+pub const BRAND: u32 = 0xFF4F00;
+pub const ACCENT: u32 = 0xD64100;
+pub const ACCENT_HOVER: u32 = 0xBF3A00;
+/// Outline of the focused field.
+pub const FOCUS: u32 = 0xE8703A;
+/// Accent as text on white (links, counts).
 pub const ACCENT2: u32 = 0xB83A00;
 /// Text of drafted values.
-pub const ACCENT_SOFT: u32 = 0xC2410C;
+pub const ACCENT_SOFT: u32 = 0xB83A00;
 /// Accent fill behind drafted cells and drop targets (alpha).
 pub const ACCENT_WASH: u32 = 0xFF4F0014;
-/// Fill of a drafted field.
-pub const DRAFT_BG: u32 = 0xFFF4EE;
+/// Fill of a drafted field, and of the bar that announces drafts.
+pub const DRAFT_BG: u32 = 0xFFF6F1;
 /// Accent outline of drafted fields and focused targets (alpha).
-pub const ACCENT_EDGE: u32 = 0xFF4F0080;
+pub const ACCENT_EDGE: u32 = 0xFF4F0066;
 
 // States
-pub const SEL: u32 = 0xF2F2EE;
-pub const NAV_ACTIVE: u32 = 0xEDEDE9;
-pub const HOVER: u32 = 0xF2F2EE;
-pub const CHIP_HOVER: u32 = 0xEDEDE9;
-pub const ITEM_SEL: u32 = 0xEDEDE9;
-pub const ITEM_HOVER: u32 = 0xF4F4F0;
-/// Background of the selected option of a segmented control (text is white).
-pub const SEG_ON: u32 = INK;
+/// The selected row of a grid.
+pub const SEL: u32 = 0xF2F2F0;
+/// The selected line of the sidebar: raised off the [`BG`].
+pub const NAV_ACTIVE: u32 = 0xFFFFFF;
+pub const NAV_HOVER: u32 = 0xE6E6E3;
+pub const HOVER: u32 = 0xF4F4F2;
+pub const CHIP_HOVER: u32 = 0xE8E8E5;
+pub const ITEM_SEL: u32 = 0xF1F1EE;
+pub const ITEM_HOVER: u32 = 0xF7F7F5;
 
 // Signals
 pub const GREEN: u32 = 0x2E9E5B;
 pub const GREEN_SOFT: u32 = 0x1F7A45;
 pub const ORANGE: u32 = 0xD9822B;
-pub const RED: u32 = 0xE5352B;
-pub const RED_SOFT: u32 = 0xC52A20;
-pub const YELLOW: u32 = 0xA3530A;
-pub const PURPLE: u32 = 0x7C3AED;
+pub const RED: u32 = 0xD9352B;
+pub const RED_SOFT: u32 = 0xB9281F;
+pub const YELLOW: u32 = 0x96520A;
+pub const PURPLE: u32 = 0x6D4BC3;
 /// Diff text: value removed, value added.
 pub const DIFF_OLD: u32 = 0x9A2417;
 pub const DIFF_NEW: u32 = 0x146C3B;
 /// Error and success boxes (alpha fills and outlines).
-pub const RED_WASH: u32 = 0xE5352B14;
-pub const RED_EDGE: u32 = 0xE5352B59;
+pub const RED_WASH: u32 = 0xD9352B0F;
+pub const RED_EDGE: u32 = 0xD9352B40;
 pub const GREEN_WASH: u32 = 0x2E9E5B14;
+pub const GREEN_EDGE: u32 = 0x2E9E5B40;
+
+// SQL
+pub const SQL_KEYWORD: u32 = 0x9B2393;
+pub const SQL_STRING: u32 = 0x1F7A45;
+pub const SQL_NUMBER: u32 = 0x1C4FC4;
+pub const SQL_COMMENT: u32 = 0x7A7A84;
 
 /// `0xRRGGBB` to a color.
 pub fn c(hex: u32) -> Hsla {
@@ -106,47 +112,64 @@ pub fn ca(hex: u32) -> Hsla {
     rgba(hex).into()
 }
 
-static SANS: OnceLock<SharedString> = OnceLock::new();
-static MONO: OnceLock<SharedString> = OnceLock::new();
+/// Geist Mono (OFL, `assets/fonts/OFL.txt`), without its ligatures: SQL and
+/// data read exactly as stored.
+const FONTS: [&[u8]; 3] = [
+    include_bytes!("../../assets/fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-Medium.ttf"),
+    include_bytes!("../../assets/fonts/GeistMono-SemiBold.ttf"),
+];
 
 pub fn sans() -> SharedString {
-    SANS.get().cloned().unwrap_or_else(|| ".SystemUIFont".into())
+    ".SystemUIFont".into()
 }
 
 pub fn mono() -> SharedString {
-    MONO.get().cloned().unwrap_or_else(|| "Menlo".into())
+    "Geist Mono".into()
 }
 
-/// Pick the fonts the design asks for (system sans, SF Mono), then dress the
-/// gpui-kit theme in Strata's colors so kit components match the screens.
-pub fn install(cx: &mut App) {
-    let names = cx.text_system().all_font_names();
-    let has = |n: &str| names.iter().any(|x| x == n);
-    let sans = ".SystemUIFont";
-    let mono = ["SF Mono", "JetBrains Mono", "Menlo"]
-        .into_iter()
-        .find(|n| has(n))
-        .unwrap_or("Menlo");
-    let _ = SANS.set(sans.into());
-    let _ = MONO.set(mono.into());
+/// Colors of the SQL editor, the same as [`super::sql_text`].
+fn syntax() -> SyntaxColors {
+    let color = |hex: u32| serde_json::json!({ "color": format!("#{hex:06X}") });
+    let colors = serde_json::json!({
+        "keyword": color(SQL_KEYWORD),
+        "string": color(SQL_STRING),
+        "number": color(SQL_NUMBER),
+        "boolean": color(SQL_NUMBER),
+        "comment": color(SQL_COMMENT),
+    });
+    serde_json::from_value(colors).unwrap_or_default()
+}
 
+/// Load the fonts, then dress the gpui-kit theme in Strata's colors so kit
+/// components match the screens.
+pub fn install(cx: &mut App) {
+    if let Err(e) = cx.text_system().add_fonts(FONTS.map(Cow::Borrowed).to_vec()) {
+        eprintln!("strata: could not load its fonts: {e:#}");
+    }
     Theme::change(ThemeMode::Light, None, cx);
     Theme::update(cx, |t| {
-        t.font_family = sans.into();
-        t.mono_font_family = mono.into();
+        t.font_family = sans();
+        t.mono_font_family = mono();
         t.font_size = px(13.);
         t.mono_font_size = px(12.);
-        t.radius = px(9.);
-        t.radius_lg = px(16.);
+        t.radius = px(8.);
+        t.radius_lg = px(14.);
         t.shadow = false;
+
+        let mut highlight = HighlightTheme::clone(&t.highlight_theme);
+        highlight.style.syntax = syntax();
+        highlight.style.editor_line_number = Some(c(FAINT));
+        highlight.style.editor_active_line_number = Some(c(MUTED));
+        highlight.style.editor_active_line = Some(c(SHEET));
+        t.highlight_theme = Arc::new(highlight);
 
         let k = &mut t.colors;
         k.background = c(PANEL);
         k.foreground = c(STRONG);
-        k.border = c(CONTROL);
+        k.border = c(LINE);
         k.input = c(LINE);
-        k.ring = c(ACCENT);
-        // Seen on white fields and on the black URL fields alike.
+        k.ring = c(FOCUS);
         k.caret = c(ACCENT);
         k.selection = ca(0xFF4F0033);
         k.muted = c(WELL);
@@ -155,9 +178,9 @@ pub fn install(cx: &mut App) {
         k.popover_foreground = c(STRONG);
         k.accent = c(HOVER);
         k.accent_foreground = c(STRONG);
-        k.overlay = ca(0x28282447);
-        k.list_active = c(INK);
-        k.list_active_border = c(INK);
+        k.overlay = ca(0x17171A3D);
+        k.list_active = c(ITEM_SEL);
+        k.list_active_border = c(ITEM_SEL);
         k.list_hover = c(HOVER);
 
         k.primary = c(ACCENT);
@@ -170,11 +193,11 @@ pub fn install(cx: &mut App) {
         k.button_primary_foreground = c(0xFFFFFF);
 
         k.secondary = c(PANEL);
-        k.secondary_hover = c(WELL);
+        k.secondary_hover = c(HOVER);
         k.secondary_active = c(WELL);
         k.secondary_foreground = c(STRONG);
         k.button = c(PANEL);
-        k.button_hover = c(WELL);
+        k.button_hover = c(HOVER);
         k.button_active = c(WELL);
         k.button_foreground = c(STRONG);
 
@@ -186,6 +209,11 @@ pub fn install(cx: &mut App) {
         k.link = c(ACCENT2);
         k.link_hover = c(ACCENT);
         k.danger = c(RED);
+        k.danger_foreground = c(0xFFFFFF);
+        k.button_danger = c(RED);
+        k.button_danger_hover = c(RED_SOFT);
+        k.button_danger_active = c(RED_SOFT);
+        k.button_danger_foreground = c(0xFFFFFF);
         k.success = c(GREEN);
         k.warning = c(ORANGE);
     });

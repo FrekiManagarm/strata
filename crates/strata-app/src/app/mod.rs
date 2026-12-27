@@ -1,8 +1,8 @@
 //! The application window.
 //!
 //! [`Workspace`] is the root view. It owns one entity per screen and the
-//! navigator, draws the shell around them (the header band with one channel
-//! per connection, see [`shell`]), hosts the
+//! navigator, draws the shell around them (the sidebar with the connections
+//! and tables, and the toolbar, see [`shell`]), hosts the
 //! overlays (palette, switchboard, recent contexts, apply confirmation) and
 //! the connection screen, and routes keyboard [`Command`]s.
 //!
@@ -63,9 +63,9 @@ pub struct Workspace {
     focus: FocusHandle,
     route: Route,
     navigator: Entity<Navigator>,
-    /// The navigator is shown on the data screen (`⌘B` hides it).
+    /// The sidebar is shown (`⌘B` hides it).
     navigator_open: bool,
-    /// Pending agent sessions, the badge on the AGENT segment.
+    /// Pending agent sessions, the badge on the Agents segment.
     pending_agents: usize,
     data: Entity<DataView>,
     console: Entity<ConsoleView>,
@@ -188,6 +188,15 @@ impl Workspace {
             return;
         }
         self.route = route;
+        // The sidebar marks the table the screen is on.
+        let table = match route {
+            Route::Vectors => Some(self.vectors.read(cx).table().clone()),
+            Route::Data => self.data.read(cx).current_table().cloned(),
+            _ => None,
+        };
+        if let Some(table) = table {
+            self.navigator.update(cx, |s, cx| s.set_current_table(&table, cx));
+        }
         cx.notify();
     }
 
@@ -323,7 +332,7 @@ impl Workspace {
         matches!(&self.overlay, Some(Overlay::Connection(v)) if v.read(cx).is_new())
     }
 
-    /// DATA, AGENT or VECTORS picked in the header.
+    /// A screen picked in the toolbar.
     fn pick_screen(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         if self.overlay.is_some() {
             self.close_overlay(window, cx);
@@ -460,7 +469,13 @@ impl Workspace {
 
     fn on_navigator(&mut self, _: &Entity<Navigator>, event: &NavigatorEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            NavigatorEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
+            NavigatorEvent::OpenTable { table, vector } => {
+                // The sidebar stays beside the connection screen.
+                if self.overlay.is_some() {
+                    self.close_overlay(window, cx);
+                }
+                self.open_table(table.clone(), *vector, window, cx);
+            }
             NavigatorEvent::CatalogChanged => {
                 let catalog = self.navigator.read(cx).catalog().clone();
                 let empty = catalog::connections(&catalog).is_empty();
@@ -472,10 +487,10 @@ impl Workspace {
                 }
                 // The console starts on the navigator's connection.
                 if self.console.read(cx).connection().is_empty()
-                    && let Some(ctx) = self.navigator.read(cx).context()
+                    && let Some(connection) = self.navigator.read(cx).connection()
                 {
                     self.console.update(cx, |v, cx| {
-                        v.set_connection(ctx.connection);
+                        v.set_connection(connection);
                         cx.notify();
                     });
                 }
@@ -506,7 +521,7 @@ impl Workspace {
                     if self.overlay.is_none() {
                         self.welcome.update(cx, |w, cx| w.focus(window, cx));
                     }
-                } else if self.show_welcome && (pending.is_some() || !self.welcome.read(cx).is_done()) {
+                } else if self.show_welcome && !dev_welcome() && (pending.is_some() || !self.welcome.read(cx).is_done()) {
                     // Saved from the connection form, or "Open <db>" was
                     // clicked: leave the welcome screen on its first table.
                     self.set_welcome(false, cx);
@@ -633,7 +648,6 @@ impl Workspace {
             }
             DataEvent::OpenPalette => self.open_palette(window, cx),
             DataEvent::OpenTable { table, vector } => self.open_table(table.clone(), *vector, window, cx),
-            DataEvent::ToggleNavigator => self.toggle_navigator(cx),
             DataEvent::OpenGraph { table, key } => {
                 let (table, key) = (table.clone(), key.clone());
                 self.graph.update(cx, |g, cx| g.open(table, key, window, cx));
@@ -794,7 +808,6 @@ impl Render for Workspace {
             Some(Overlay::Connection(view)) => Some(view.clone().into()),
             _ => None,
         };
-        let full_screen = self.show_welcome || connecting.is_some();
         let screen: AnyView = connecting.unwrap_or_else(|| match self.route {
             _ if self.show_welcome => self.welcome.clone().into(),
             Route::Data => self.data.clone().into(),
@@ -803,6 +816,11 @@ impl Render for Workspace {
             Route::Vectors => self.vectors.clone().into(),
             Route::Graph => self.graph.clone().into(),
         });
+        let shown = match (&self.overlay, self.show_welcome) {
+            (Some(Overlay::Connection(_)), _) => "screen-connection".into(),
+            (_, true) => "screen-welcome".into(),
+            _ => SharedString::from(format!("screen-{:?}", self.route)),
+        };
         let overlay: Option<AnyView> = self.overlay.as_ref().and_then(|o| match o {
             Overlay::Palette(e) => Some(e.clone().into()),
             Overlay::Switchboard(e) => Some(e.clone().into()),
@@ -810,45 +828,46 @@ impl Render for Workspace {
             Overlay::Connection(_) => None,
             Overlay::Apply(e) => Some(e.clone().into()),
         });
-        // The data viewer, the graph, the agent review and the welcome and
-        // connection screens draw their own modules (the data viewer two when
-        // split: the navigator makes room).
-        let own_modules = full_screen || matches!(self.route, Route::Data | Route::Graph | Route::Agents);
-        let split = self.data.read(cx).is_split();
-        let show_navigator = self.navigator_open && self.route == Route::Data && !full_screen && !split;
-
         div()
             .id("workspace")
             .track_focus(&self.focus)
             .relative()
             .size_full()
             .flex()
-            .flex_col()
-            .gap(px(6.))
-            .p(px(6.))
             .bg(c(BG))
             .text_color(c(TEXT))
             .font_family(sans())
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
-            .child(self.render_band(cx))
+            .when(self.sidebar_shown(), |d| d.child(self.render_sidebar(cx)))
             .child(
                 div()
                     .flex_1()
-                    .min_h_0()
+                    .min_w_0()
+                    .h_full()
                     .flex()
-                    .gap(px(6.))
-                    .when(show_navigator, |d| d.child(self.navigator.clone()))
-                    .child(if own_modules {
-                        div().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
-                    } else {
-                        module().flex_1().min_w_0().h_full().flex().flex_col().child(screen)
-                    }),
+                    .flex_col()
+                    .child(self.render_toolbar(cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h_0()
+                            .pr(px(GAP))
+                            .pb(px(GAP))
+                            .when(!self.sidebar_shown(), |d| d.pl(px(GAP)))
+                            .child(appear(div().size_full().child(screen), shown)),
+                    ),
             )
             .child(self.update.clone())
             .children(overlay)
     }
+}
+
+/// `STRATA_DEV_OPEN=welcome` keeps the welcome screen up even though there
+/// are connections (debug builds, for screenshots).
+fn dev_welcome() -> bool {
+    cfg!(debug_assertions) && std::env::var("STRATA_DEV_OPEN").is_ok_and(|v| v == "welcome")
 }
 
 #[cfg(test)]

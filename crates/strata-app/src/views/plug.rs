@@ -45,59 +45,42 @@ pub fn server_kind(server: &LocalServer) -> &'static str {
     if server.from_docker { "Docker" } else { "Open port" }
 }
 
-/// The black URL field.
+/// The URL field.
 pub fn url_field(input: &Entity<InputState>, id: &'static str, height: f32, wrong: bool) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .h(px(height))
-        .px(px(8.))
-        .rounded(px(14.))
-        .border_2()
-        .border_color(c(if wrong { RED } else { INK }))
-        .bg(c(INK))
-        .child(Input::new(input).id(id).appearance(false).font_family(mono()).text_size(px(14.5)).text_color(c(0xF2F2EE)))
+    div().flex_1().min_w_0().child(
+        input_h(Input::new(input), height)
+            .id(id)
+            .rounded(px(8.))
+            .font_family(mono())
+            .text_size(px(13.))
+            .when(wrong, |i| i.border_color(c(RED))),
+    )
 }
 
-/// One part of a URL: `HOST db.acme.io`.
+/// One part of a URL: `Host db.acme.io`.
 pub fn fact(key: &'static str, value: impl Into<SharedString>) -> Div {
-    pill()
-        .bg(c(WELL))
-        .font_family(mono())
-        .text_size(px(12.))
-        .text_color(c(STRONG))
-        .child(lab(key))
-        .child(div().min_w_0().truncate().child(value.into()))
+    div()
+        .flex()
+        .flex_none()
+        .max_w_full()
+        .items_baseline()
+        .gap(px(5.))
+        .child(text(key, 12., SUBTLE).flex_none())
+        .child(mono_text(value, 12., STRONG).min_w_0().truncate())
 }
 
-/// The guessed environment; `UNKNOWN: TREATED AS PROD` when nothing in the
-/// names gave it away.
-pub fn env_pill(guess: Option<Environment>) -> Div {
-    let label = guess.map_or("unknown: treated as prod", Environment::tag);
-    pill()
-        .border_1()
-        .border_color(c(CONTROL))
-        .font_family(mono())
-        .text_size(px(11.))
-        .text_color(c(STRONG))
-        .child(led(env_color(guess.unwrap_or(Environment::Prod)), 7.))
-        .child(label.to_uppercase())
+/// The guessed environment, treated as production when nothing in the names
+/// gave it away.
+pub fn env_tag(guess: Option<Environment>) -> Div {
+    let label = match guess {
+        Some(env) => env.label(),
+        None => "Unknown, treated as production",
+    };
+    tag(label, MUTED).pl(px(7.)).flex_row_reverse().child(led(env_color(guess.unwrap_or(Environment::Prod)), 7.))
 }
 
-pub fn read_only_pill() -> Div {
-    pill()
-        .bg(c(0xFDECEA))
-        .font_family(mono())
-        .text_size(px(11.))
-        .text_color(c(DIFF_OLD))
-        .child(icon(IconName::Lock, 11., DIFF_OLD))
-        .child("OPENS READ-ONLY")
-}
-
-pub fn pill() -> Div {
-    div().flex().flex_none().max_w_full().items_center().gap(px(6.)).h(px(30.)).px(px(12.)).rounded(px(15.))
+pub fn read_only_tag() -> Div {
+    tag("Opens read-only", MUTED).flex_row_reverse().child(icon(IconName::Lock, 11., MUTED))
 }
 
 /// PostgreSQL servers on this machine: Docker containers first, then
