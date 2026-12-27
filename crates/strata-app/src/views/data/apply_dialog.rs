@@ -3,6 +3,8 @@
 
 use std::collections::BTreeMap;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -67,7 +69,7 @@ impl ApplyDialog {
         let r = &self.request;
         let key_name = &r.columns[r.key_index].name;
         match change {
-            RowChange::Update { key, cells, .. } => change_card("UPDATE", ACCENT2, key_name, key, self.who(key))
+            RowChange::Update { key, cells, .. } => change_card("Update", ACCENT2, key_name, key, self.who(key))
                 .children(cells.iter().map(|(name, to)| {
                     let i = r.columns.iter().position(|c| &c.name == name).unwrap();
                     let from = r
@@ -81,10 +83,10 @@ impl ApplyDialog {
                         .gap(px(8.))
                         .font_family(mono())
                         .text_size(px(11.5))
-                        .child(div().w(px(92.)).flex_none().text_color(c(SUBTLE)).child(name.clone()))
+                        .child(div().w(px(110.)).flex_none().truncate().text_color(c(SUBTLE)).child(name.clone()))
                         .child(div().min_w_0().truncate().text_color(c(DIFF_OLD)).line_through().child(from))
-                        .child(div().flex_none().text_color(c(GONE)).child("→"))
-                        .child(div().min_w_0().truncate().text_color(c(DIFF_NEW)).font_weight(FontWeight::SEMIBOLD).child(to))
+                        .child(icon(IconName::ArrowRight, 12., DIM).mt(px(2.)))
+                        .child(div().min_w_0().truncate().text_color(c(DIFF_NEW)).font_weight(FontWeight::MEDIUM).child(to))
                 }))
                 .into_any_element(),
             RowChange::Delete { key } => {
@@ -92,8 +94,8 @@ impl ApplyDialog {
                     .preview
                     .as_ref()
                     .and_then(|p| p.warnings.iter().find(|(k, _)| k == key))
-                    .map(|(_, w)| text(w.clone(), 12., YELLOW));
-                change_card("DELETE", RED, key_name, key, self.who(key))
+                    .map(|(_, w)| div().flex().items_center().gap(px(6.)).child(icon(IconName::TriangleAlert, 13., YELLOW)).child(text(w.clone(), 12.5, YELLOW)));
+                change_card("Delete", RED, key_name, key, self.who(key))
                     .children(warning)
                     .into_any_element()
             }
@@ -107,6 +109,12 @@ impl Render for ApplyDialog {
         let changes = r.changes.changes(&r.columns);
         let statements = r.changes.to_sql(&r.table, &r.columns, &r.columns[r.key_index]);
         let cards: Vec<AnyElement> = changes.iter().map(|ch| self.render_change(ch)).collect();
+
+        let counts: Vec<String> = [(r.changes.update_count(), "update"), (r.changes.delete_count(), "delete")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| plural(n, what))
+            .collect();
 
         backdrop("apply-backdrop", 0xA8)
             .flex()
@@ -124,11 +132,7 @@ impl Render for ApplyDialog {
                             .pt(px(20.))
                             .pb(px(4.))
                             .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(STRONG))
-                                    .child(format!("Apply {} change(s)?", r.changes.pending_count())),
+                                heading(format!("Apply {}?", plural(r.changes.pending_count(), "change")), 15.),
                             )
                             .child(
                                 div()
@@ -136,12 +140,8 @@ impl Render for ApplyDialog {
                                     .flex_wrap()
                                     .gap(px(4.))
                                     .text_color(c(MUTED))
-                                    .child(format!(
-                                        "{} update(s) and {} delete(s) on",
-                                        r.changes.update_count(),
-                                        r.changes.delete_count()
-                                    ))
-                                    .child(mono_text(r.table.to_string(), 13., CELL))
+                                    .child(format!("{} on", counts.join(" and ")))
+                                    .child(mono_text(r.table.to_string(), 12.5, STRONG))
                                     .child("in a single transaction."),
                             ),
                     )
@@ -159,11 +159,15 @@ impl Render for ApplyDialog {
                             .child(
                                 div()
                                     .id("apply-sql-toggle")
-                                    .text_size(px(12.))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .text_size(px(12.5))
                                     .text_color(c(MUTED))
                                     .cursor_pointer()
                                     .hover(|s| s.text_color(c(STRONG)))
-                                    .child(if self.show_sql { "▾ Hide the SQL" } else { "▸ Show the SQL" })
+                                    .child(Icon::new(if self.show_sql { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)))
+                                    .child(if self.show_sql { "Hide the SQL" } else { "Show the SQL" })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.show_sql = !this.show_sql;
                                         cx.notify();
@@ -177,16 +181,17 @@ impl Render for ApplyDialog {
                             .items_center()
                             .gap(px(8.))
                             .px(px(20.))
-                            .py(px(14.))
+                            .py(px(12.))
                             .border_t_1()
                             .border_color(c(DIVIDER))
+                            .bg(c(SHEET))
                             .child(div().flex_1().child(text("Nothing is sent until you confirm.", 12., SUBTLE)))
                             .child(
                                 btn("apply-cancel", "Cancel")
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ApplyDialogEvent::Dismiss))),
                             )
                             .child(
-                                btn_primary("apply-confirm", "Apply")
+                                btn_primary("apply-confirm", format!("Apply {}", plural(r.changes.pending_count(), "change")))
                                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ApplyDialogEvent::Confirm))),
                             ),
                     ),
@@ -194,7 +199,7 @@ impl Render for ApplyDialog {
     }
 }
 
-/// Card header shared by updates and deletes: `KIND key = value   who`.
+/// Card header shared by updates and deletes: `Kind key = value   who`.
 fn change_card(kind: &'static str, color: u32, key_name: &str, key: &str, who: String) -> Div {
     div()
         .flex()
@@ -202,7 +207,7 @@ fn change_card(kind: &'static str, color: u32, key_name: &str, key: &str, who: S
         .gap(px(6.))
         .px(px(12.))
         .py(px(10.))
-        .rounded(px(8.))
+        .rounded(px(12.))
         .border_1()
         .border_color(c(BORDER))
         .bg(c(PANEL))
@@ -211,10 +216,8 @@ fn change_card(kind: &'static str, color: u32, key_name: &str, key: &str, who: S
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .font_family(mono())
-                .text_size(px(12.))
-                .child(div().text_color(c(color)).child(kind))
-                .child(div().text_color(c(CELL)).child(format!("{key_name} = {key}")))
-                .child(div().ml_auto().truncate().text_color(c(SUBTLE)).child(who)),
+                .child(tag(kind, color))
+                .child(mono_text(format!("{key_name} = {key}"), 12., CELL).flex_none())
+                .child(mono_text(who, 12., SUBTLE).ml_auto().min_w_0().truncate()),
         )
 }

@@ -7,11 +7,13 @@
 //!   with `STRATA_BACKEND=mock`
 //! - [`ui`]: design tokens and shared components
 //! - [`views`]: one GPUI entity per screen
-//! - [`app`]: the window (routing, overlays, shortcuts, channels, navigator)
+//! - [`app`]: the window (routing, overlays, shortcuts, sidebar, toolbar)
 //! - [`mcp`]: the MCP server agents reach through `strata mcp`
 
 mod app;
 mod backend;
+#[cfg(all(feature = "gallery", target_os = "macos"))]
+mod gallery;
 mod mcp;
 mod ui;
 mod views;
@@ -31,6 +33,11 @@ fn main() {
             std::process::exit(1);
         }
         return;
+    }
+
+    #[cfg(all(feature = "gallery", target_os = "macos"))]
+    if std::env::args().nth(1).as_deref() == Some("gallery") {
+        return gallery::run(&std::env::args().nth(2).expect("the scenes file"));
     }
 
     // Build the backend before the window: if it can't start, say why
@@ -72,7 +79,7 @@ fn main() {
                 titlebar: Some(TitlebarOptions {
                     title: Some("Strata".into()),
                     appears_transparent: true,
-                    traffic_light_position: Some(point(px(22.), px(20.))),
+                    traffic_light_position: Some(point(px(16.), px(15.))),
                 }),
                 window_min_size: Some(size(px(1100.), px(640.))),
                 ..Default::default()

@@ -1,271 +1,255 @@
-//! The shell around the screens: the header band (one channel per saved
-//! connection, `⌃1–9`, the screen switch, the recent contexts and the
-//! switchboard).
+//! The shell around the screens: the sidebar (the mark, then the saved
+//! connections, `⌃1–9`, above the [`Navigator`](super::navigator::Navigator)'s tables)
+//! and the toolbar (the screen switch, search and the recent places).
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
+use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use super::{Route, Workspace};
+use super::{Overlay, Route, Workspace};
 use crate::ui::*;
 use strata_core::catalog::{self, ConnectionEntry};
 
-/// Header and footer bands.
-const BAND: u32 = 0xDCDCD7;
-/// Room left of the wordmark for the window's traffic lights.
-const TRAFFIC_LIGHTS: f32 = 80.;
-/// Channels with a shortcut, `⌃1–9`.
+const SIDEBAR_W: f32 = 244.;
+/// Room for the window's traffic lights, at the left of the top bar.
+const TRAFFIC_LIGHTS: f32 = 90.;
+/// Tallest the list of connections gets before it scrolls: the tables below
+/// keep most of the sidebar.
+const CONNECTIONS_MAX_H: f32 = 172.;
+/// Connections with a shortcut, `⌃1–9`.
 pub const CHANNELS: usize = 9;
 
-/// A free channel; `next` is the one the database being added will take.
-fn socket(i: usize, next: bool) -> Div {
+/// Height of a line of the sidebar.
+const SIDEBAR_ROW_H: f32 = 30.;
+
+/// A line of the sidebar.
+pub(super) fn sidebar_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
     div()
+        .id(id)
+        .relative()
         .flex()
         .flex_none()
         .items_center()
-        .justify_center()
-        .w(px(32.))
-        .h(px(30.))
+        .gap(px(8.))
+        .w_full()
+        .h(px(SIDEBAR_ROW_H))
+        .px(px(10.))
         .rounded(px(8.))
-        .border(px(1.5))
-        .border_dashed()
-        .border_color(c(if next { ACCENT } else { 0xA8A8A1 }))
-        .when(next, |d| d.bg(c(0xFFF4EE)))
-        .font_family(mono())
-        .text_size(px(10.5))
-        .text_color(c(if next { ACCENT2 } else { CAPTION }))
-        .child(format!("⌃{}", i + 1))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .text_color(c(if on { STRONG } else { TEXT }))
+        .when(on, |d| d.bg(c(NAV_ACTIVE)).shadow_xs().font_weight(FontWeight::MEDIUM))
+        .when(!on, |d| d.hover(|s| s.bg(c(NAV_HOVER))))
 }
 
 impl Workspace {
-    /// The connection the navigator (and so the screens) is on, unless the
-    /// welcome screen is up or a connection is being added.
+    /// The connection to highlight: the one being edited, else the one the
+    /// navigator (and so the screens) is on.
     fn active_connection(&self, cx: &App) -> Option<String> {
-        if self.show_welcome || self.adding_connection(cx) {
+        if self.show_welcome {
             return None;
         }
-        self.navigator.read(cx).context().map(|c| c.connection)
+        if let Some(Overlay::Connection(form)) = &self.overlay {
+            return form.read(cx).edited().map(str::to_string);
+        }
+        self.navigator.read(cx).connection()
     }
 
-    pub(super) fn render_band(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn sidebar_shown(&self) -> bool {
+        self.navigator_open && !self.show_welcome
+    }
+
+    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let catalog = self.navigator.read(cx).catalog().clone();
-        let connections = catalog::connections(&catalog);
         let active = self.active_connection(cx);
-        let channels: Vec<AnyElement> = connections
+        let rows: Vec<AnyElement> = catalog::connections(&catalog)
             .iter()
             .enumerate()
-            .map(|(i, conn)| self.render_channel(i, conn, active.as_deref() == Some(conn.name()), cx))
+            .map(|(i, conn)| self.render_connection(i, conn, active.as_deref() == Some(conn.name()), cx))
             .collect();
-        // While a database is being plugged in, the free channels show as
-        // empty sockets and the next one is lit.
-        let plugging = self.show_welcome || self.adding_connection(cx);
-        let taken = connections.len();
-        let sockets = (taken..CHANNELS).filter(|_| plugging).map(|i| socket(i, i == taken));
-
+        let adding = self.adding_connection(cx);
+        let lines = rows.len() + usize::from(adding);
         div()
-            .flex()
+            .id("sidebar")
+            .w(px(SIDEBAR_W))
             .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .h(px(40.))
-            .pl(px(TRAFFIC_LIGHTS))
-            .pr(px(5.))
-            .rounded(px(12.))
-            .bg(c(BAND))
+            .h_full()
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .id("wordmark")
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .pl(px(6.))
+                    .gap(px(5.))
+                    .h(px(BAR_H))
+                    .pl(px(TRAFFIC_LIGHTS))
+                    .pr(px(8.))
+                    .child(logo(20.))
+                    .child(heading("Strata", 13.5))
+                    .child(div().flex_1())
+                    .child(self.render_sidebar_toggle(cx)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .h(px(26.))
+                    .pl(px(16.))
                     .pr(px(10.))
-                    .text_size(px(13.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(c(STRONG))
-                    .cursor_pointer()
-                    .child(logo(18.))
-                    .child("Strata")
-                    .tooltip(tip("Command palette  ⌘K"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
-            )
-            .child(
-                div()
-                    .id("channels")
-                    .flex()
-                    .flex_1()
-                    .min_w_0()
-                    .items_center()
-                    .gap(px(4.))
-                    .overflow_x_scroll()
-                    .children(channels)
-                    .children(sockets)
-                    .when(!plugging, |d| d.child(
-                        div()
-                            .id("new-connection")
-                            .flex_none()
-                            .size(px(30.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(8.))
-                            .text_color(c(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(ca(0xFFFFFF99)).text_color(c(STRONG)))
-                            .child(Icon::new(IconName::Plus).size(px(14.)))
+                    .child(lab("Connections"))
+                    .child(div().flex_1())
+                    .child(
+                        row_icon_btn("switchboard", IconName::LayoutGrid, false)
+                            .tooltip(tip("All connections  ⌘O"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_switchboard(window, cx))),
+                    )
+                    .child(
+                        row_icon_btn("new-connection", IconName::Plus, false)
                             .tooltip(tip("New connection  ⌘N"))
-                            .on_click(cx.listener(|this, _, window, cx| this.open_connection(window, cx))),
-                    )),
-            )
-            .child(self.render_screens(cx))
-            .child(
-                div()
-                    .id("recent-contexts")
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(ca(0xFFFFFF99)))
-                    .when(self.show_welcome, |d| d.opacity(0.4))
-                    .child(lab("Recent").text_color(c(MUTED)))
-                    .child(kbd("⌃"))
-                    .child(kbd("Tab"))
-                    .tooltip(tip("Recent contexts  ⌃Tab"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !this.show_welcome {
-                            this.open_recent(false, window, cx);
-                        }
-                    })),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if !this.adding_connection(cx) {
+                                    this.open_connection(window, cx);
+                                }
+                            })),
+                    ),
             )
             .child(
                 div()
-                    .id("switchboard")
-                    .flex()
+                    .id("connections")
                     .flex_none()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(30.))
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .rounded(px(8.))
-                    .bg(c(INK))
-                    .cursor_pointer()
-                    .hover(|s| s.bg(c(0x2A2A27)))
-                    .child(div().font_family(mono()).text_size(px(10.5)).text_color(c(0xFFFFFF)).child("SWITCHBOARD"))
-                    .child(dark_key("⌘O"))
-                    .tooltip(tip("Every connection, by environment"))
-                    .on_click(cx.listener(|this, _, window, cx| this.open_switchboard(window, cx))),
+                    .h(px((lines as f32 * SIDEBAR_ROW_H + 14.).min(CONNECTIONS_MAX_H)))
+                    .overflow_y_scrollbar()
+                    .px(px(8.))
+                    .pb(px(10.))
+                    .children(rows)
+                    .when(adding, |d| {
+                        d.child(
+                            sidebar_row("adding-connection", true)
+                                .cursor_default()
+                                .child(div().size(px(8.)).flex_none().rounded_full().border_1().border_color(c(DIM)))
+                                .child("New connection"),
+                        )
+                    }),
             )
+            .child(self.navigator.clone())
     }
 
-    fn render_channel(&self, i: usize, conn: &ConnectionEntry, on: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_sidebar_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        icon_btn("toggle-navigator", IconName::PanelLeft)
+            .tooltip(tip(if self.navigator_open { "Hide the sidebar  ⌘B" } else { "Show the sidebar  ⌘B" }))
+            .on_click(cx.listener(|this, _, _, cx| this.toggle_navigator(cx)))
+    }
+
+    fn render_connection(&self, i: usize, conn: &ConnectionEntry, on: bool, cx: &mut Context<Self>) -> AnyElement {
         let name = conn.name().to_string();
-        let env = env_color(conn.environment);
-        // The picked color, else the environment's, draws the line under it.
-        let tint = conn.color.map(connection_color).unwrap_or(env);
-        // Where the channel is: the navigator's context when it's the active
-        // one, else the connection's first database.
-        let sub = if on {
-            self.navigator
-                .read(cx)
-                .context()
-                .map(|c| [c.database, c.schema].into_iter().flatten().collect::<Vec<_>>().join(" · "))
-                .unwrap_or_default()
-        } else {
-            conn.databases().first().map(|d| d.label.clone()).unwrap_or_else(|| conn.environment.tag().to_string())
-        };
-        let picked = name.clone();
-        let edited = name.clone();
-        div()
-            .id(SharedString::from(format!("channel-{name}")))
-            .relative()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(8.))
-            .h(px(30.))
-            .pl(px(10.))
-            .pr(px(if on { 4. } else { 6. }))
-            .rounded(px(8.))
-            .cursor_pointer()
-            .when(on, |d| d.bg(c(PANEL)).border_1().border_color(c(BORDER)))
-            .when(!on, |d| d.hover(|s| s.bg(ca(0xFFFFFF99))))
-            .when(on || conn.color.is_some(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .left(px(10.))
-                        .right(px(10.))
-                        .bottom_0()
-                        .h(px(2.))
-                        .rounded(px(2.))
-                        .bg(c(tint))
-                        .when(!on, |b| b.opacity(0.5)),
-                )
-            })
-            .child(led(env, 7.))
-            .child(div().min_w_0().max_w(px(180.)).truncate().text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name.clone()))
-            .when(!sub.is_empty(), |d| {
-                d.child(div().min_w_0().max_w(px(180.)).truncate().font_family(mono()).text_size(px(10.5)).text_color(c(CAPTION)).child(sub.clone()))
-            })
-            .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
-            .when(i < CHANNELS, |d| d.child(kbd(format!("⌃{}", i + 1))))
-            .when(on, |d| {
-                d.child(
-                    row_icon_btn("edit-connection", IconName::Settings2, false)
-                        .tooltip(tip("Connection settings"))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.edit_connection(edited.clone(), window, cx);
-                        })),
-                )
-            })
-            .tooltip(tip(format!("{} · {} · {sub}", conn.name(), conn.environment.tag())))
+        let (picked, edited) = (name.clone(), name.clone());
+        let database = conn.databases().first().map(|d| d.label.clone());
+        let about = [Some(name.clone()), Some(conn.environment.label().to_string()), database].into_iter().flatten().collect::<Vec<_>>().join(" · ");
+        let group = SharedString::from(format!("connection-{name}"));
+        sidebar_row(SharedString::from(format!("channel-{name}")), on)
+            .group(group.clone())
+            // The color picked for the connection marks its edge.
+            .children(conn.color.map(|color| {
+                div().absolute().left(px(-4.)).top(px(7.)).w(px(3.)).h(px(14.)).rounded(px(1.5)).bg(c(connection_color(color)))
+            }))
+            .child(led(env_color(conn.environment), 8.))
+            .child(div().min_w_0().truncate().child(name.clone()))
+            .when(conn.read_only(), |d| d.child(icon(IconName::Lock, 12., DIM)))
+            .child(div().flex_1())
+            .child(
+                row_icon_btn(SharedString::from(format!("edit-{name}")), IconName::Settings2, false)
+                    .opacity(0.)
+                    .group_hover(group, |s| s.opacity(1.))
+                    .tooltip(tip("Connection settings"))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.edit_connection(edited.clone(), window, cx);
+                    })),
+            )
+            .when(i < CHANNELS, |d| d.child(kbd(format!("⌃{}", i + 1)).font_weight(FontWeight::NORMAL)))
+            .tooltip(tip(about))
             .on_click(cx.listener(move |this, _, window, cx| this.pick_channel(&picked, window, cx)))
             .into_any_element()
     }
 
-    /// DATA · AGENT · VECTORS. DATA covers the data viewer and the SQL
-    /// console (switched by the DATA/SQL control in their headers).
+    pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let bare = !self.sidebar_shown();
+        div()
+            .flex()
+            .flex_none()
+            .items_center()
+            .gap(px(6.))
+            .h(px(BAR_H))
+            .pl(px(if bare { TRAFFIC_LIGHTS } else { 0. }))
+            .pr(px(10.))
+            .when(!self.show_welcome, |d| {
+                d.when(bare, |d| d.child(logo(20.)).child(self.render_sidebar_toggle(cx)))
+                    .child(self.render_screens(cx))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("find")
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .w(px(260.))
+                            .h(px(28.))
+                            .px(px(9.))
+                            .rounded(px(8.))
+                            .bg(c(CHIP_HOVER))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(c(LINE)))
+                            .child(icon(IconName::Search, 13., SUBTLE))
+                            .child(text("Search tables and commands", 12.5, SUBTLE).flex_1().min_w_0().truncate())
+                            .child(kbd("⌘K"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_palette(window, cx))),
+                    )
+                    .child(
+                        icon_btn("recent-contexts", IconName::Clock)
+                            .tooltip(tip("Recent places  ⌃Tab"))
+                            .on_click(cx.listener(|this, _, window, cx| this.open_recent(false, window, cx))),
+                    )
+            })
+    }
+
+    /// The screens. The relations graph is part of the data one.
     fn render_screens(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let screens = [(Route::Data, "Data"), (Route::Agents, "Agent"), (Route::Vectors, "Vectors")];
-        let on_screen = |route: Route| match route {
-            Route::Data => matches!(self.route, Route::Data | Route::Console | Route::Graph),
-            r => self.route == r,
-        };
-        seg_group().children(screens.into_iter().map(|(route, label)| {
-            let on = !self.show_welcome && on_screen(route);
-            seg(SharedString::from(format!("screen-{label}")), label, on)
-                .px(px(11.))
+        let screens = [
+            (Route::Data, IconName::Table2, "Data"),
+            (Route::Console, IconName::SquareTerminal, "SQL"),
+            (Route::Agents, IconName::Bot, "Agents"),
+            (Route::Vectors, IconName::ChartScatter, "Vectors"),
+        ];
+        // The connection screen covers whichever one was open.
+        let covered = matches!(self.overlay, Some(Overlay::Connection(_)));
+        let on_screen = |route: Route| self.route == route || (route == Route::Data && self.route == Route::Graph);
+        seg_group().children(screens.into_iter().map(|(route, name, label)| {
+            let on = !covered && on_screen(route);
+            seg_box(SharedString::from(format!("screen-{label}")), on)
+                .child(Icon::new(name).size(px(14.)))
+                .child(label)
                 .when(route == Route::Agents && self.pending_agents > 0, |d| {
                     d.child(
                         div()
-                            .min_w(px(18.))
-                            .h(px(18.))
-                            .px(px(5.))
+                            .min_w(px(16.))
+                            .h(px(16.))
+                            .px(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(9.))
+                            .rounded(px(12.))
                             .bg(c(ACCENT))
                             .text_color(c(0xFFFFFF))
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::SEMIBOLD)
                             .child(self.pending_agents.to_string()),
                     )
                 })
-                .when(self.show_welcome, |d| d.opacity(0.4).cursor_not_allowed().tooltip(tip("Connect a database first")))
-                .when(!self.show_welcome, |d| {
-                    d.on_click(cx.listener(move |this, _, window, cx| {
-                        // DATA from the console goes back to the data viewer.
-                        this.pick_screen(route, window, cx);
-                    }))
-                })
+                .on_click(cx.listener(move |this, _, window, cx| this.pick_screen(route, window, cx)))
         }))
     }
 }

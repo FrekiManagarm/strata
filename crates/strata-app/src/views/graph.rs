@@ -4,6 +4,8 @@
 //! Opened from the row inspector; "Open in data" goes back to the grid on
 //! the centered row.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -142,106 +144,92 @@ impl GraphView {
                 .flex()
                 .flex_none()
                 .items_center()
-                .gap(px(4.))
-                .when(i > 0, |d| d.child(text("→", 12., FAINT)))
+                .when(i > 0, |d| d.child(icon(IconName::ChevronRight, 12., GONE)))
                 .child(
                     div()
                         .id(SharedString::from(format!("trail-{i}")))
                         .h(px(26.))
-                        .px(px(10.))
+                        .px(px(7.))
                         .flex()
                         .items_center()
-                        .rounded(px(13.))
-                        .font_family(mono())
-                        .text_size(px(11.5))
-                        .bg(if on { c(SEG_ON) } else { ca(0) })
-                        .text_color(c(if on { 0xFFFFFF } else { MUTED }))
-                        .child(format!("{}#{key}", table.name))
+                        .gap(px(5.))
+                        .rounded(px(8.))
+                        .text_size(px(13.))
+                        .when(on, |d| d.font_weight(FontWeight::SEMIBOLD))
+                        .text_color(c(if on { STRONG } else { MUTED }))
+                        .child(table.name.clone())
+                        .child(text(key.clone(), 12.5, SUBTLE).font_weight(FontWeight::NORMAL))
                         .when(!on, |d| {
                             d.cursor_pointer()
-                                .hover(|s| s.bg(c(WELL)).text_color(c(STRONG)))
+                                .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
                                 .on_click(cx.listener(move |this, _, _, cx| this.back_to(i, cx)))
                         }),
                 )
         });
-        let bar_btn = |id: &'static str, label: &'static str, dark: bool| {
-            div()
-                .id(id)
-                .flex()
-                .flex_none()
-                .items_center()
-                .h(px(34.))
-                .px(px(if dark { 14. } else { 12. }))
-                .rounded(px(10.))
-                .font_family(mono())
-                .text_size(px(11.))
-                .cursor_pointer()
-                .bg(c(if dark { INK } else { WELL }))
-                .text_color(c(if dark { 0xFFFFFF } else { TEXT }))
-                .hover(move |s| s.bg(c(if dark { 0x2A2A27 } else { KEY_BG })))
-                .child(label)
-        };
-        module()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .px(px(10.))
-            .py(px(8.))
-            .child(lab("Relations").pl(px(6.)))
-            .child(div().id("trail").flex().items_center().gap(px(4.)).min_w_0().overflow_x_scroll().children(crumbs))
-            .child(div().ml_auto())
+        pane_header()
+            .bg(c(PANEL))
+            .pl(px(10.))
+            .pr(px(10.))
+            .gap(px(6.))
             .child(
-                bar_btn("graph-back", "← BACK", false)
+                icon_btn("graph-back", IconName::ArrowLeft)
                     .tooltip(tip(if self.trail.len() > 1 { "Previous row  ⌫" } else { "Back to the data  ⌫" }))
                     .on_click(cx.listener(|this, _, _, cx| this.back(cx))),
             )
-            .child(
-                bar_btn("graph-open", "OPEN IN DATA", true)
-                    .when(self.graph.is_none(), |d| d.opacity(0.4))
-                    .on_click(cx.listener(|this, _, _, cx| this.open_in_data(cx))),
-            )
+            .child(div().id("trail").flex().items_center().min_w_0().overflow_x_scroll().children(crumbs))
+            .child(div().flex_1())
+            .child(btn("graph-open", "Open in the grid").disabled(self.graph.is_none()).on_click(cx.listener(|this, _, _, cx| this.open_in_data(cx))))
     }
 
     fn render_parent(&self, i: usize, parent: &Parent, cx: &mut Context<Self>) -> AnyElement {
         let row = parent.row.clone();
-        module()
+        card()
             .id(SharedString::from(format!("parent-{i}")))
             .w_full()
             .px(px(14.))
-            .py(px(12.))
+            .py(px(11.))
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(3.))
             .cursor_pointer()
-            .hover(|s| s.border_color(c(CONTROL)))
-            .child(lab(format!("{}.{} · via {}", row.table.schema, row.table.name, parent.column)).truncate())
-            .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(row.title.clone()))
-            .child(mono_text(format!("id = {}", row.key), 11., SUBTLE))
+            .hover(|s| s.border_color(c(GONE)))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(8.))
+                    .child(text(row.table.name.clone(), 12.5, STRONG).flex_none().font_weight(FontWeight::MEDIUM))
+                    .child(text(format!("via {}", parent.column), 12., SUBTLE).min_w_0().truncate())
+                    .child(mono_text(row.key.clone(), 11.5, DIM).ml_auto().max_w(px(120.)).truncate()),
+            )
+            .child(text(row.title.clone(), 13., TEXT).truncate())
             .on_click(cx.listener(move |this, _, _, cx| this.recenter(&row, cx)))
             .into_any_element()
     }
 
     fn render_children(&self, i: usize, kids: &Children, center: &TableRef, cx: &mut Context<Self>) -> AnyElement {
         let more = kids.count.saturating_sub(kids.rows.len() as u64);
-        module()
+        let name = if kids.table.schema == center.schema {
+            kids.table.name.clone()
+        } else {
+            format!("{}.{}", kids.table.schema, kids.table.name)
+        };
+        card()
             .w_full()
-            .px(px(14.))
-            .py(px(12.))
+            .p(px(4.))
             .flex()
             .flex_col()
-            .gap(px(6.))
             .child(
                 div()
                     .flex()
-                    .items_center()
+                    .items_baseline()
                     .gap(px(8.))
-                    .child(div().font_family(mono()).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(kids.table.name.clone()))
-                    .child(mono_text(format!(".{}", kids.column), 11., SUBTLE))
-                    .when(kids.table.schema != center.schema, |d| {
-                        d.child(lab(format!("{} schema", kids.table.schema)).px(px(6.)).py(px(2.)).rounded(px(5.)).bg(c(WELL)))
-                    })
-                    .child(lab(kids.count.to_string()).ml_auto()),
+                    .px(px(10.))
+                    .pt(px(7.))
+                    .pb(px(5.))
+                    .child(text(name, 12.5, STRONG).flex_none().font_weight(FontWeight::MEDIUM))
+                    .child(text(format!("via {}", kids.column), 12., SUBTLE).min_w_0().truncate())
+                    .child(text(plural(kids.count as usize, "row"), 12., SUBTLE).ml_auto().flex_none()),
             )
             .children(kids.rows.iter().enumerate().map(|(j, row)| {
                 let target = row.clone();
@@ -250,47 +238,50 @@ impl GraphView {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .min_h(px(30.))
-                    .px(px(8.))
-                    .py(px(4.))
-                    .rounded(px(9.))
+                    .h(px(28.))
+                    .px(px(10.))
+                    .rounded(px(7.))
                     .cursor_pointer()
-                    .hover(|s| s.bg(c(HAIR)))
-                    .child(div().min_w(px(44.)).flex_none().child(mono_text(format!("#{}", row.key), 11., SUBTLE)))
-                    .child(div().min_w_0().truncate().text_size(px(13.)).text_color(c(TEXT)).child(row.title.clone()))
-                    .child(div().ml_auto().child(text("→", 12., FAINT)))
+                    .hover(|s| s.bg(c(HOVER)))
+                    .child(mono_text(row.key.clone(), 11.5, DIM).min_w(px(44.)).max_w(px(110.)).flex_none().truncate())
+                    .child(text(row.title.clone(), 13., TEXT).min_w_0().truncate())
+                    .child(icon(IconName::ChevronRight, 13., FAINT).ml_auto())
                     .on_click(cx.listener(move |this, _, _, cx| this.recenter(&target, cx)))
             }))
-            .when(more > 0, |d| d.child(lab(format!("+ {more} more")).pl(px(8.))))
+            .when(more > 0, |d| d.child(text(format!("and {more} more"), 12., SUBTLE).px(px(10.)).py(px(5.))))
             .into_any_element()
     }
 
     fn render_center(&self, graph: &RowGraph) -> impl IntoElement {
         let center = &graph.center;
-        module()
-            .border_2()
-            .border_color(c(INK))
-            .shadow_lg()
+        card()
+            .border_color(c(GONE))
+            .shadow_md()
             .child(
                 div()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(14.))
-                    .bg(c(INK))
-                    .child(lab(format!("{}.{} · {} {}", center.table.schema, center.table.name, graph.key_column, center.key)).text_color(c(GONE)))
-                    .child(div().mt(px(6.)).truncate().text_size(px(20.)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xFFFFFF)).child(center.title.clone())),
+                    .px(px(16.))
+                    .py(px(13.))
+                    .bg(c(SHEET))
+                    .border_b_1()
+                    .border_color(c(DIVIDER))
+                    .child(heading(center.title.clone(), 16.).truncate())
+                    .child(
+                        div()
+                            .mt(px(2.))
+                            .flex()
+                            .gap(px(6.))
+                            .child(text(format!("{}.{}", center.table.schema, center.table.name), 12., SUBTLE).flex_none())
+                            .child(mono_text(format!("{} = {}", graph.key_column, center.key), 11.5, SUBTLE).min_w_0().truncate()),
+                    ),
             )
-            .child(div().px(px(18.)).pt(px(8.)).pb(px(14.)).children(graph.fields.iter().map(|(k, v)| {
+            .child(div().px(px(16.)).py(px(6.)).children(graph.fields.iter().enumerate().map(|(i, (k, v))| {
                 div()
                     .flex()
                     .gap(px(12.))
-                    .py(px(8.))
-                    .border_b_1()
-                    .border_color(c(DIVIDER))
-                    .font_family(mono())
-                    .text_size(px(12.5))
-                    .child(div().w(px(110.)).flex_none().truncate().text_color(c(SUBTLE)).child(k.clone()))
-                    .child(div().flex_1().min_w_0().truncate().text_color(c(if v == "NULL" { FAINT } else { CELL })).child(v.clone()))
+                    .py(px(7.))
+                    .when(i > 0, |d| d.border_t_1().border_color(c(ROWLINE)))
+                    .child(text(k.clone(), 12.5, SUBTLE).w(px(120.)).flex_none().truncate())
+                    .child(mono_text(v.clone(), 12., if v == "NULL" { FAINT } else { CELL }).flex_1().min_w_0().truncate())
             })))
     }
 }
@@ -318,12 +309,12 @@ fn side(id: &'static str, caption: &'static str, cards: Vec<AnyElement>, empty: 
                 .when(n == 0, |d| {
                     d.justify_center().child(
                         div()
-                            .p(px(18.))
-                            .rounded(px(14.))
-                            .border(px(1.5))
+                            .p(px(16.))
+                            .rounded(px(12.))
+                            .border_1()
                             .border_dashed()
-                            .border_color(c(KEY_EDGE))
-                            .text_size(px(12.5))
+                            .border_color(c(CONTROL))
+                            .text_size(px(13.))
                             .text_color(c(SUBTLE))
                             .child(empty),
                     )
@@ -338,7 +329,7 @@ fn side(id: &'static str, caption: &'static str, cards: Vec<AnyElement>, empty: 
 fn bus(n: usize, left: bool) -> impl IntoElement {
     // The cards sit below the column caption; the bus spans their cells.
     const CAPTION: f32 = 22.;
-    let line = || div().absolute().bg(c(INK));
+    let line = || div().absolute().bg(c(CONTROL));
     let edge = 1. / (2. * n.max(1) as f32);
     div()
         .w(px(BUS_W))
@@ -354,15 +345,15 @@ fn bus(n: usize, left: bool) -> impl IntoElement {
                 .when(n > 0, |d| {
                     let mut d = d
                         // Vertical bus from the first card's middle to the last's.
-                        .child(line().left(px(BUS_W / 2. - 1.)).w(px(2.)).top(relative(edge)).bottom(relative(edge)))
+                        .child(line().left(px(BUS_W / 2.)).w(px(1.)).top(relative(edge)).bottom(relative(edge)))
                         // To the center card.
                         .child({
-                            let l = line().top(relative(0.5)).h(px(2.)).w(px(BUS_W / 2.));
+                            let l = line().top(relative(0.5)).h(px(1.)).w(px(BUS_W / 2.));
                             if left { l.right_0() } else { l.left_0() }
                         });
                     for i in 0..n {
                         let at = (2 * i + 1) as f32 * edge;
-                        let stub = line().top(relative(at)).h(px(2.)).w(px(BUS_W / 2.));
+                        let stub = line().top(relative(at)).h(px(1.)).w(px(BUS_W / 2.));
                         d = d.child(if left { stub.left_0() } else { stub.right_0() });
                     }
                     d
@@ -403,29 +394,28 @@ impl Render for GraphView {
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .py(px(10.))
+                    .px(px(20.))
+                    .pt(px(16.))
+                    .pb(px(12.))
                     .opacity(if self.loading { 0.6 } else { 1. })
-                    .child(side("parents", "Points to · parents", parents, "This row has no foreign key out."))
+                    .child(side("parents", "Points to", parents, "This row points to nothing: none of its columns is a foreign key."))
                     .child(bus(np, true))
                     .child(div().w(px(CENTER_W)).flex_none().flex().flex_col().justify_center().child(self.render_center(graph)))
                     .child(bus(nc, false))
-                    .child(side("children", "Referenced by · children", children, "No foreign key points to this row."))
+                    .child(side("children", "Referenced by", children, "No other table points to this row."))
                     .into_any_element()
             }
         };
         let sql = match &self.graph {
-            Some(g) if g.sql.len() > 1 => format!("-- what this graph ran\n{}", g.sql.join("\n")),
+            Some(g) if g.sql.len() > 1 => format!("-- What this graph ran\n{}", g.sql.join("\n")),
             Some(g) => g.sql.join("\n"),
             None => String::new(),
         };
 
-        div()
+        pane()
             .id("graph")
             .track_focus(&self.focus)
             .size_full()
-            .flex()
-            .flex_col()
-            .gap(px(10.))
             .on_key_down(cx.listener(Self::on_key))
             .child(self.render_bar(cx))
             .child(body)
@@ -436,7 +426,9 @@ impl Render for GraphView {
                         .flex_none()
                         .max_h(px(120.))
                         .overflow_y_scrollbar()
-                        .child(code_block().child(crate::ui::sql_text(sql))),
+                        .rounded_b(px(PANE_CORNER))
+                        .bg(c(SHEET))
+                        .child(code_block().rounded_none().bg(ca(0)).px(px(PAD)).child(crate::ui::sql_text(sql))),
                 )
             })
     }

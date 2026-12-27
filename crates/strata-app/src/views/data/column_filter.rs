@@ -125,7 +125,7 @@ impl DataView {
     }
 
     /// Replace (or remove, with `None`) the filter of `column`, then reload.
-    fn set_column_filter(&mut self, column: &str, filter: Option<ColumnFilter>, cx: &mut Context<Self>) {
+    pub(super) fn set_column_filter(&mut self, column: &str, filter: Option<ColumnFilter>, cx: &mut Context<Self>) {
         match (self.column_filters.iter().position(|f| f.column == column), filter) {
             (Some(i), Some(f)) => self.column_filters[i] = f,
             (Some(i), None) => {
@@ -202,18 +202,8 @@ impl DataView {
             Some(Rule::Values(v)) => v.clone(),
             _ => vec![],
         };
-        let sort_btn = |id: &'static str, label: &'static str, on: bool| {
-            div()
-                .id(id)
-                .h(px(24.))
-                .px(px(7.))
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .text_color(c(if on { ACCENT_SOFT } else { CELL }))
-                .cursor_pointer()
-                .hover(|s| s.bg(c(HOVER)))
-                .child(label)
+        let sort_btn = |id: &'static str, label: &'static str, ic: IconName, on: bool| {
+            seg_box(id, on).h(px(22.)).px(px(7.)).gap(px(3.)).text_size(px(12.)).child(Icon::new(ic).size(px(11.))).child(label)
         };
         let section = || div().border_t_1().border_color(c(BORDER));
 
@@ -237,7 +227,7 @@ impl DataView {
                             .flex_none()
                             .items_center()
                             .gap(px(9.))
-                            .rounded(px(5.))
+                            .rounded(px(7.))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(HOVER)))
                             .font_family(mono())
@@ -249,10 +239,10 @@ impl DataView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .rounded(px(4.))
+                                    .rounded(px(5.))
                                     .border_1()
-                                    .border_color(c(if on { ACCENT } else { FAINT }))
-                                    .when(on, |d| d.bg(c(ACCENT)).child(Icon::new(IconName::Check).size(px(10.)).text_color(c(STRONG)))),
+                                    .border_color(c(if on { ACCENT } else { GONE }))
+                                    .when(on, |d| d.bg(c(ACCENT)).child(Icon::new(IconName::Check).size(px(10.)).text_color(c(0xFFFFFF)))),
                             )
                             .child(
                                 div()
@@ -263,7 +253,7 @@ impl DataView {
                                     .when(value.is_none(), |d| d.italic())
                                     .child(value.clone().unwrap_or_else(|| "NULL".into())),
                             )
-                            .child(div().flex_none().text_size(px(11.)).text_color(c(FAINT)).child(count.to_string()))
+                            .child(div().flex_none().text_size(px(11.)).text_color(c(DIM)).child(count.to_string()))
                             .on_click(cx.listener(move |this, _, window, cx| this.toggle_value(picked.clone(), window, cx)))
                     }))
                     .into_any_element(),
@@ -271,7 +261,7 @@ impl DataView {
             div()
                 .child(
                     div().px(px(8.)).pt(px(8.)).pb(px(4.)).child(
-                        Input::new(&p.search).h(px(28.)).text_size(px(12.)),
+                        input_h(Input::new(&p.search), 28.).text_size(px(12.)),
                     ),
                 )
                 .child(div().id("fv-list").max_h(px(196.)).overflow_y_scroll().px(px(4.)).pt(px(2.)).pb(px(6.)).child(list))
@@ -281,7 +271,7 @@ impl DataView {
         let panel = self
             .popup_panel(Popup::Filter(index), cx)
             .id("column-filter")
-            .w(px(268.))
+            .w(px(276.))
             .p_0()
             .font_family(sans())
             .text_size(px(12.))
@@ -302,22 +292,20 @@ impl DataView {
                         div()
                             .flex()
                             .gap(px(6.))
-                            .font_family(mono())
-                            .child(div().text_color(c(STRONG)).child(col.name.clone()))
-                            .child(div().text_color(c(FAINT)).child(col.ty.clone())),
+                            .min_w_0()
+                            .child(div().font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(col.name.clone()))
+                            .child(div().text_color(c(DIM)).child(col.ty.clone())),
                     )
                     .when(!col.is_json(), |d| {
                         let (a, b) = (col.name.clone(), col.name.clone());
                         d.child(
-                            div()
-                                .flex()
-                                .gap(px(2.))
+                            seg_group()
                                 .child(
-                                    sort_btn("sort-asc", "↑ Asc", sorted.is_some_and(|s| !s.descending))
+                                    sort_btn("sort-asc", "Asc", IconName::ArrowUp, sorted.is_some_and(|s| !s.descending))
                                         .on_click(cx.listener(move |this, _, _, cx| this.set_sort(&a, false, cx))),
                                 )
                                 .child(
-                                    sort_btn("sort-desc", "↓ Desc", sorted.is_some_and(|s| s.descending))
+                                    sort_btn("sort-desc", "Desc", IconName::ArrowDown, sorted.is_some_and(|s| s.descending))
                                         .on_click(cx.listener(move |this, _, _, cx| this.set_sort(&b, true, cx))),
                                 ),
                         )
@@ -329,20 +317,20 @@ impl DataView {
                     .px(px(8.))
                     .pt(px(10.))
                     .pb(px(8.))
-                    .child(text(if lists_values(col) { "Or a condition" } else { "Condition" }, 11., SUBTLE).ml(px(2.)).mb(px(6.)))
+                    .child(lab(if lists_values(col) { "Or a condition" } else { "Condition" }).ml(px(2.)).mb(px(6.)))
                     .child(
                         div()
                             .h(px(28.))
                             .flex()
                             .items_center()
-                            .rounded(px(6.))
+                            .rounded(px(8.))
                             .border_1()
-                            .border_color(if p.error.is_some() { ca(0xE5352B99) } else { c(LINE) })
-                            .bg(c(WELL))
+                            .border_color(if p.error.is_some() { c(RED) } else { c(LINE) })
+                            .bg(c(PANEL))
                             .font_family(mono())
                             .text_size(px(12.))
                             .child(div().flex_none().pl(px(9.)).pr(px(4.)).text_color(c(SUBTLE)).child(col.name.clone()))
-                            .child(div().flex_1().min_w_0().child(Input::new(&p.condition).appearance(false).h(px(26.)).font_family(mono()).text_size(px(12.)))),
+                            .child(div().flex_1().min_w_0().child(input_h(Input::new(&p.condition), 26.).appearance(false).font_family(mono()).text_size(px(12.)))),
                     )
                     .children(p.error.clone().map(|e| text(e, 11.5, RED_SOFT).mt(px(6.)).ml(px(2.)))),
             )
@@ -353,7 +341,7 @@ impl DataView {
                     .justify_between()
                     .p(px(8.))
                     .child(btn_ghost("filter-clear", "Clear").on_click(cx.listener(|this, _, window, cx| this.clear_column_filter(window, cx))))
-                    .child(btn_primary("filter-done", "Done ↵").h(px(26.)).on_click(cx.listener(|this, _, window, cx| this.apply_condition(window, cx)))),
+                    .child(btn_primary("filter-done", "Done").h(px(26.)).on_click(cx.listener(|this, _, window, cx| this.apply_condition(window, cx)))),
             );
         Some(panel.into_any_element())
     }

@@ -12,7 +12,7 @@ Nothing touches your database until you've seen the diff and pressed Apply.
 ![Postgres](https://img.shields.io/badge/postgres-native-336791?logo=postgresql&logoColor=white)
 ![Status](https://img.shields.io/badge/status-early_preview-yellow)
 
-<img src="docs/screenshots/data.png" alt="Strata data viewer: database navigator, WHERE and ORDER BY bar, the grid and a row inspector" width="100%">
+<img src="docs/screenshots/data.png" alt="Strata data viewer: connections and tables in the sidebar, the filter field, the grid and the selected row's details" width="100%">
 
 </div>
 
@@ -122,16 +122,16 @@ Strata isn't running; it works as soon as you open Strata, without restarting th
 | Keys | Action |
 | --- | --- |
 | <kbd>⌘K</kbd> | Command palette |
-| <kbd>⌘P</kbd> | Filter the navigator's tables |
+| <kbd>⌘P</kbd> | Filter the sidebar's tables |
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
-| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any channel |
-| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection channel |
-| <kbd>⌘N</kbd> | Plug in another database |
-| <kbd>⌘O</kbd> | Switchboard: every connection by environment, type to filter |
-| <kbd>⌃Tab</kbd> | Recent contexts: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
-| <kbd>⌘B</kbd> | Show or hide the navigator |
+| <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any connection |
+| <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection |
+| <kbd>⌘N</kbd> | New connection |
+| <kbd>⌘O</kbd> | All connections, by environment: type to filter |
+| <kbd>⌃Tab</kbd> | Recent places: hold <kbd>⌃</kbd>, tap Tab to step to older places (<kbd>⇧</kbd> the other way), let go to switch |
+| <kbd>⌘B</kbd> | Show or hide the sidebar |
 | <kbd>Esc</kbd> | Close the overlay, cancel the edit |
 
 ## How it's built

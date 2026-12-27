@@ -1,13 +1,15 @@
 //! Agent review (MCP): sessions of changes proposed by coding agents, which
 //! the user applies (all or some) or rejects with a message, plus the access
-//! level agents get on each connection (OFF, READ or DRAFT; a prod
-//! connection never goes past READ).
+//! level agents get on each connection (Off, Read or Draft; a prod
+//! connection never goes past Read).
 //!
-//! Laid out as three modules: the proposals queue and the access levels in a
-//! column on the left, the selected session on the right.
+//! Laid out as a list and its detail: the proposals above the access levels
+//! on the left, the selected session on the right.
 
 use std::collections::HashSet;
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::input::{InputEvent, Textarea, TextareaState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
@@ -21,7 +23,7 @@ use crate::ui::*;
 use crate::views::CommandTarget;
 
 pub enum AgentsEvent {
-    /// Number of sessions waiting for review changed (the AGENT badge).
+    /// Number of sessions waiting for review changed (the Agents badge).
     PendingChanged(usize),
 }
 
@@ -161,66 +163,56 @@ impl AgentsView {
     fn render_change(&self, change: &ProposedChange, pending: bool, applied: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let on = if pending { !self.excluded.contains(&change.id) } else { applied };
         let is_delete = change.kind == ChangeKind::Delete;
+        let (kind, kind_color) = match change.kind {
+            ChangeKind::Update => ("Update", ACCENT2),
+            ChangeKind::Delete => ("Delete", RED_SOFT),
+        };
         let widths = column_widths(change);
         let id = change.id.clone();
         div()
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(8.))
-            .px(px(12.))
-            .py(px(10.))
             .rounded(px(12.))
             .border_1()
-            .border_color(c(LINE))
+            .border_color(c(BORDER))
             .bg(c(PANEL))
+            .overflow_hidden()
             .opacity(if on || !pending { 1. } else { 0.5 })
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
+                    .h(px(40.))
+                    .px(px(12.))
                     .child(
                         div()
                             .id(SharedString::from(format!("include-{}", change.id)))
-                            .size(px(18.))
+                            .size(px(16.))
                             .flex()
                             .flex_none()
                             .items_center()
                             .justify_center()
                             .rounded(px(5.))
-                            .when(on, |d| d.bg(c(INK)))
-                            .when(!on, |d| d.bg(c(PANEL)).border(px(1.5)).border_color(c(0xBDBDB6)))
-                            .text_color(c(0xFFFFFF))
-                            .text_size(px(11.))
+                            .border_1()
+                            .border_color(c(if on { ACCENT } else { GONE }))
+                            .when(on, |d| d.bg(c(ACCENT)).child(icon(IconName::Check, 11., 0xFFFFFF)))
                             .when(pending, |d| d.cursor_pointer())
-                            .child(if on { "✓" } else { "" })
                             .on_click(cx.listener(move |this, _, _, cx| this.toggle_change(&id, cx))),
                     )
-                    .child(
-                        div()
-                            .flex_none()
-                            .px(px(8.))
-                            .py(px(3.))
-                            .rounded(px(6.))
-                            .bg(c(if is_delete { RED_SOFT } else { INK }))
-                            .font_family(mono())
-                            .text_size(px(10.5))
-                            .text_color(c(0xFFFFFF))
-                            .child(change.kind.keyword()),
-                    )
-                    .child(div().flex_none().font_family(mono()).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(change.table.clone()))
-                    .child(div().min_w_0().truncate().font_family(mono()).text_size(px(12.)).text_color(c(MUTED)).child(change.summary.clone()))
-                    .child(lab(format!("{} row(s)", change.rows.len())).ml_auto()),
+                    .child(tag(kind, kind_color))
+                    .child(mono_text(change.table.clone(), 12.5, STRONG).flex_none().font_weight(FontWeight::MEDIUM))
+                    .child(mono_text(change.summary.clone(), 12., SUBTLE).min_w_0().truncate())
+                    .child(text(plural(change.rows.len(), "row"), 12., SUBTLE).ml_auto().flex_none()),
             )
             .child(
                 div()
-                    .ml(px(30.))
                     .flex()
                     .flex_col()
                     .font_family(mono())
-                    .text_size(px(11.5))
-                    .child(div().flex().h(px(28.)).border_b_1().border_color(c(BORDER)).children(
+                    .text_size(px(12.))
+                    .child(div().flex().h(px(28.)).bg(c(SHEET)).border_t_1().border_b_1().border_color(c(DIVIDER)).children(
                         change.columns.iter().zip(&widths).map(|(name, w)| {
                             div()
                                 .w(px(*w))
@@ -229,7 +221,9 @@ impl AgentsView {
                                 .items_center()
                                 .px(px(CELL_PAD))
                                 .overflow_hidden()
-                                .text_color(c(SUBTLE))
+                                .font_family(sans())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(c(MUTED))
                                 .child(div().min_w_0().truncate().child(name.clone()))
                         }),
                     ))
@@ -241,13 +235,13 @@ impl AgentsView {
                                 match cell {
                                     Cell::Diff { from, to } => el
                                         .child(div().min_w_0().truncate().text_color(c(DIFF_OLD)).line_through().child(display(from).to_string()))
-                                        .child(div().flex_none().text_color(c(GONE)).child("→"))
+                                        .child(icon(IconName::ArrowRight, 12., DIM))
                                         .child(
                                             div()
                                                 .min_w_0()
                                                 .truncate()
                                                 .text_color(c(DIFF_NEW))
-                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .font_weight(FontWeight::MEDIUM)
                                                 .child(display(to).to_string()),
                                         ),
                                     Cell::Plain(v) => el.child(
@@ -280,23 +274,21 @@ impl AgentsView {
             .flex_1()
             .min_h_0()
             .overflow_y_scrollbar()
-            .px(px(18.))
-            .py(px(12.))
+            .px(px(20.))
+            .py(px(16.))
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .children(self.error.clone().map(|e| notice(RED_WASH, Some(RED_EDGE)).child(text(e, 13., RED_SOFT))))
             .child(
                 div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .px(px(12.))
-                    .py(px(10.))
-                    .rounded(px(12.))
-                    .bg(c(WELL))
-                    .child(lab("Agent says"))
-                    .child(div().text_size(px(13.)).line_height(rems(1.5)).text_color(c(TEXT)).child(session.message.clone())),
+                    .flex_none()
+                    .max_w(px(760.))
+                    .pb(px(4.))
+                    .text_size(px(13.5))
+                    .line_height(rems(1.55))
+                    .text_color(c(TEXT))
+                    .child(session.message.clone()),
             )
             .when(session.status == SessionStatus::Blocked, |el| {
                 el.child(
@@ -327,38 +319,24 @@ impl AgentsView {
             .when(pending && !statements.is_empty(), |el| {
                 el.child(
                     div()
+                        .flex()
                         .flex_none()
-                        .rounded(px(12.))
-                        .bg(c(CODE_BG))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .px(px(16.))
-                                .py(px(10.))
-                                .border_b_1()
-                                .border_color(c(0x2A2A27))
-                                .child(lab(format!("Runs in one transaction · {} statement(s)", statements.len())).text_color(c(FAINT))),
-                        )
-                        .child(
-                            div()
-                                .px(px(16.))
-                                .py(px(12.))
-                                .font_family(mono())
-                                .text_size(px(12.))
-                                .text_color(c(CODE_TEXT))
-                                .child(sql_text(sql::transaction(&statements))),
-                        ),
+                        .flex_col()
+                        .gap(px(6.))
+                        .pt(px(4.))
+                        .child(lab(format!("Runs in one transaction, {}", plural(statements.len(), "statement"))))
+                        .child(code_block().child(sql_text(sql::transaction(&statements)))),
                 )
             })
             .when(applied && !session.changes.is_empty(), |el| {
-                el.child(notice(GREEN_WASH, None).child(text(
+                el.child(notice(GREEN_WASH, Some(GREEN_EDGE)).child(text(
                     "Applied in one transaction. The agent got the confirmation.",
                     13.,
                     GREEN_SOFT,
                 )))
             })
             .when(session.status == SessionStatus::Stale, |el| {
-                el.child(notice(0x121317FF, None).child(text(
+                el.child(notice(WELL << 8 | 0xFF, None).child(text(
                     "Not applied: some of these rows changed since the agent read them. Nothing was written. The agent is told to read them again and propose again.",
                     13.,
                     CELL,
@@ -366,7 +344,7 @@ impl AgentsView {
             })
             .children(match &session.status {
                 SessionStatus::Rejected(message) => Some(
-                    notice(0xF4F4F0FF, None).child(
+                    notice(WELL << 8 | 0xFF, None).child(
                         div()
                             .text_color(c(CELL))
                             .child(format!("Rejected. Your message was sent back to the agent: “{message}”")),
@@ -382,11 +360,11 @@ impl AgentsView {
                         .gap(px(8.))
                         .px(px(14.))
                         .py(px(12.))
-                        .rounded(px(10.))
+                        .rounded(px(12.))
                         .border_1()
                         .border_color(c(LINE))
                         .bg(c(MODAL))
-                        .child(text("Why are you rejecting? The agent will get this message.", 12., MUTED))
+                        .child(text("Why are you rejecting? The agent gets this message.", 12.5, MUTED))
                         .child(Textarea::new(&self.reject_message))
                         .child(
                             div()
@@ -409,34 +387,23 @@ impl AgentsView {
         let chosen = self.chosen();
         let rows: usize = chosen.iter().map(|c| c.rows.len()).sum();
         let none = chosen.is_empty();
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(10.))
-            .min_h(px(48.))
-            .px(px(18.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(c(DIVIDER))
-            .bg(c(SHEET))
-            .child(lab(format!("{} of {} selected · {rows} row(s)", chosen.len(), session.changes.len())))
+        action_bar()
+            .px(px(20.))
+            .child(text(
+                format!("{} of {} selected, {}", chosen.len(), plural(session.changes.len(), "change"), plural(rows, "row")),
+                12.5,
+                SUBTLE,
+            ))
             .child(div().flex_1())
+            .child(btn("open-reject", "Reject…").on_click(cx.listener(|this, _, _, cx| {
+                this.reject_open = true;
+                cx.notify();
+            })))
             .child(
-                footer_btn("open-reject", false)
-                    .child("REJECT")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.reject_open = true;
-                        cx.notify();
-                    })),
-            )
-            .child(
-                footer_btn("apply-agent", true)
-                    .pr(px(10.))
-                    .child(format!("APPLY {}", chosen.len()))
-                    .child(kbd("⌘↵").bg(ca(0xFFFFFF38)).border_b_0().text_color(c(0xFFFFFF)))
-                    .when(none, |d| d.opacity(0.45).cursor_not_allowed())
-                    .when(!none, |d| d.on_click(cx.listener(|this, _, _, cx| this.apply_selected(cx)))),
+                btn_primary("apply-agent", format!("Apply {}", plural(chosen.len(), "change")))
+                    .tooltip("⌘↵")
+                    .disabled(none)
+                    .on_click(cx.listener(|this, _, _, cx| this.apply_selected(cx))),
             )
     }
 
@@ -449,11 +416,10 @@ impl AgentsView {
         let pending = self.pending_count();
         let sessions = self.sessions.iter().map(|s| {
             let on = self.selected.as_deref() == Some(&s.id);
-            let (state, state_color) = status_style(&s.status);
             let count = match (&s.status, s.changes.len()) {
-                (_, n) if n > 0 => format!("{n} change(s)"),
-                (SessionStatus::Blocked, _) => "write blocked".into(),
-                _ => "done".into(),
+                (_, n) if n > 0 => plural(n, "change"),
+                (SessionStatus::Blocked, _) => "Write blocked".into(),
+                _ => "Done".into(),
             };
             let env = self.environment(&s.connection).map(env_color).unwrap_or(FAINT);
             let id = s.id.clone();
@@ -461,42 +427,52 @@ impl AgentsView {
                 .id(SharedString::from(format!("session-{}", s.id)))
                 .flex()
                 .flex_none()
-                .flex_col()
-                .gap(px(3.))
+                .items_start()
+                .gap(px(10.))
                 .px(px(10.))
-                .py(px(8.))
-                .rounded(px(10.))
+                .py(px(9.))
+                .rounded(px(8.))
                 .cursor_pointer()
-                .when(on, |d| d.border(px(1.5)).border_color(c(INK)))
-                .when(!on, |d| d.border_1().border_color(c(LINE)).hover(|st| st.bg(c(HAIR))))
+                .when(on, |d| d.bg(c(ITEM_SEL)))
+                .when(!on, |d| d.hover(|st| st.bg(c(ITEM_HOVER))))
+                .child(agent_badge(s, 22.))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(led(env, 7.))
-                        .child(lab(s.connection.clone()).text_color(c(MUTED)))
-                        .child(lab(state).ml_auto().text_color(c(state_color))),
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .flex()
+                                .items_baseline()
+                                .gap(px(8.))
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(13.)).font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(s.task.clone()))
+                                .child(text(s.age.clone(), 11.5, DIM).flex_none()),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.))
+                                .child(led(env, 6.))
+                                .child(text(format!("{}, {}", s.connection, count.to_lowercase()), 12., SUBTLE).flex_1().min_w_0().truncate())
+                                .child(status_tag(&s.status)),
+                        ),
                 )
-                .child(div().truncate().text_size(px(13.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(s.task.clone()))
-                .child(mono_text(format!("{} · {count} · {}", s.agent.name(), s.age), 11., SUBTLE))
                 .on_click(cx.listener(move |this, _, _, cx| this.select(id.clone(), cx)))
         });
-        module()
+        div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .justify_between()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(8.))
-                    .child(lab("Proposals"))
-                    .when(pending > 0, |d| d.child(lab(format!("{pending} to review")).text_color(c(ACCENT_SOFT)))),
+                pane_header()
+                    .border_color(ca(0))
+                    .child(heading("Proposals", 13.5))
+                    .when(pending > 0, |d| d.child(text(format!("{pending} to review"), 12.5, SUBTLE))),
             )
             .child(
                 div()
@@ -508,14 +484,19 @@ impl AgentsView {
                     .pb(px(8.))
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
+                    .gap(px(1.))
                     .children(sessions)
                     .when(self.sessions.is_empty(), |d| {
-                        d.child(div().p(px(6.)).child(text(
-                            "No proposal yet. Agents connect with `strata mcp`, and never write directly: every change waits here until you apply it.",
-                            12.,
-                            SUBTLE,
-                        )))
+                        d.child(
+                            div().px(px(8.)).child(
+                                text(
+                                    "No proposal yet. Agents connect with `strata mcp` and never write directly: every change waits here until you apply it.",
+                                    12.5,
+                                    SUBTLE,
+                                )
+                                .line_height(rems(1.5)),
+                            ),
+                        )
                     }),
             )
     }
@@ -526,120 +507,95 @@ impl AgentsView {
             div()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(led(env_color(entry.environment), 7.))
-                .child(div().w(px(84.)).flex_none().truncate().font_family(mono()).text_size(px(12.)).text_color(c(TEXT)).child(entry.connection.clone()))
+                .child(text(entry.connection.clone(), 13., TEXT).flex_1().min_w_0().truncate())
                 .when(capped, |d| {
                     d.child(
                         div()
                             .id(SharedString::from(format!("access-lock-{}", entry.connection)))
-                            .child(icon(gpui_kit::assets::IconName::Lock, 11., SUBTLE))
-                            .tooltip(tip("Prod can never take agent writes")),
+                            .flex_none()
+                            .child(icon(IconName::Lock, 12., DIM))
+                            .tooltip(tip("Agents can never write to production")),
                     )
                 })
-                .child(
-                    seg_group().ml_auto().p(px(2.)).rounded(px(15.)).children(Access::ALL.into_iter().map(|level| {
-                        let allowed = level.allowed_on(entry.environment);
-                        let connection = entry.connection.clone();
-                        seg(
-                            SharedString::from(format!("access-{}-{}", entry.connection, level.label())),
-                            access_label(level),
-                            entry.access == level,
-                        )
-                        .h(px(24.))
-                        .px(px(10.))
-                        .when(!allowed, |d| d.opacity(0.35).cursor_not_allowed())
-                        .when(allowed, |d| {
-                            d.on_click(cx.listener(move |this, _, _, cx| this.set_access(connection.clone(), level, cx)))
-                        })
-                    })),
-                )
+                .child(seg_group().children(Access::ALL.into_iter().map(|level| {
+                    let allowed = level.allowed_on(entry.environment);
+                    let connection = entry.connection.clone();
+                    seg(
+                        SharedString::from(format!("access-{}-{}", entry.connection, level.label())),
+                        access_label(level),
+                        entry.access == level,
+                    )
+                    .h(px(22.))
+                    .px(px(8.))
+                    .text_size(px(12.))
+                    .when(!allowed, |d| d.opacity(0.4).cursor_not_allowed())
+                    .when(allowed, |d| {
+                        d.on_click(cx.listener(move |this, _, _, cx| this.set_access(connection.clone(), level, cx)))
+                    })
+                })))
         });
-        module()
+        div()
             .flex_none()
-            .px(px(14.))
-            .py(px(12.))
+            .px(px(PAD))
+            .py(px(14.))
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .child(lab("Agent access · MCP").pb(px(2.)))
+            .gap(px(8.))
+            .child(heading("Agent access", 12.5))
             .children(rows)
             .child(
-                div()
+                text("With Draft, what an agent writes waits here until you apply it. Production stays read-only.", 12., SUBTLE)
                     .pt(px(2.))
-                    .text_size(px(11.))
-                    .line_height(rems(1.45))
-                    .text_color(c(SUBTLE))
-                    .child("DRAFT: agent writes wait here until you apply. Prod never goes past READ."),
+                    .line_height(rems(1.45)),
             )
     }
 
-    /// The selected session's header: where, what, who.
+    /// The selected session's header: what, who, where.
     fn render_session_header(&self, session: &AgentSession) -> impl IntoElement {
         let env = self.environment(&session.connection);
-        let (state, state_color) = status_style(&session.status);
         div()
             .flex()
             .flex_none()
-            .items_start()
-            .gap(px(16.))
-            .px(px(18.))
-            .pt(px(12.))
-            .pb(px(10.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
+            .items_center()
+            .gap(px(12.))
+            .px(px(20.))
+            .pt(px(16.))
+            .pb(px(8.))
+            .child(agent_badge(session, 32.))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .child(div().truncate().text_size(px(17.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(session.task.clone()))
+                    .gap(px(2.))
+                    .child(heading(session.task.clone(), 15.).truncate())
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(8.))
+                            .gap(px(6.))
+                            .text_size(px(12.5))
+                            .text_color(c(SUBTLE))
+                            .child(format!("{} on", session.agent.name()))
                             .child(led(env.map(env_color).unwrap_or(FAINT), 7.))
-                            .child(lab(match env {
-                                Some(env) => format!("{} · {}", env.label(), session.connection),
-                                None => session.connection.clone(),
-                            }))
-                            .child(div().w(px(1.)).h(px(12.)).bg(c(LINE)))
-                            .child(agent_badge(session, 18.))
-                            .child(mono_text(format!("{} · {}", session.agent.name(), session.age), 11.5, SUBTLE)),
+                            .child(session.connection.clone())
+                            .child(text(session.age.clone(), 12.5, DIM)),
                     ),
             )
-            .child(lab(state).pt(px(4.)).text_color(c(state_color)))
+            .child(status_tag(&session.status))
     }
 }
 
-/// The access level as the design names it: OFF, READ, DRAFT.
+/// The access level as the design names it: Off, Read, Draft.
 fn access_label(level: Access) -> &'static str {
     match level {
         Access::None => "Off",
         Access::Read => "Read",
         Access::Draft => "Draft",
     }
-}
-
-/// A 40px footer button: white outlined, or orange (`primary`).
-fn footer_btn(id: &'static str, primary: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .h(px(32.))
-        .px(px(14.))
-        .rounded(px(8.))
-        .font_family(mono())
-        .text_size(px(11.))
-        .cursor_pointer()
-        .when(primary, |d| d.bg(c(ACCENT)).text_color(c(0xFFFFFF)).font_weight(FontWeight::SEMIBOLD).hover(|s| s.bg(c(ACCENT_HOVER))))
-        .when(!primary, |d| d.bg(c(PANEL)).border_1().border_color(c(CONTROL)).text_color(c(STRONG)).hover(|s| s.bg(c(HAIR))))
 }
 
 impl CommandTarget for AgentsView {
@@ -663,54 +619,55 @@ impl Render for AgentsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let current = self.current().cloned();
         let main: AnyElement = match &current {
-            Some(session) => module()
+            Some(session) => pane()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .flex()
-                .flex_col()
                 .child(self.render_session_header(session))
                 .child(self.render_session(session, cx))
                 .when(session.status == SessionStatus::Pending, |el| el.child(self.render_footer(session, cx)))
                 .into_any_element(),
-            None => module()
+            None => pane()
                 .flex_1()
                 .h_full()
-                .flex()
-                .flex_col()
-                .child(div().px(px(18.)).pt(px(12.)).child(screen_title("MCP", "Agent review")))
-                .child(div().px(px(18.)).py(px(10.)).child(text("No agent session yet. Proposals from agents show up here for review.", 13., SUBTLE)))
+                .child(empty_state(
+                    IconName::Bot,
+                    "Nothing to review",
+                    "Changes proposed by coding agents show up here. Nothing is written until you apply it.",
+                ))
                 .into_any_element(),
         };
 
         div()
             .size_full()
             .flex()
-            .gap(px(6.))
+            .gap(px(GAP))
             .child(
                 div()
-                    .w(px(300.))
+                    .w(px(320.))
                     .flex_none()
                     .h_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.))
-                    .child(self.render_queue(cx))
-                    .child(self.render_access(cx)),
+                    .gap(px(GAP))
+                    .child(pane().flex_1().min_h_0().child(self.render_queue(cx)))
+                    .child(pane().flex_none().child(self.render_access(cx))),
             )
             .child(main)
     }
 }
 
-/// Label and color of a session status.
-fn status_style(status: &SessionStatus) -> (&'static str, u32) {
-    let color = match status {
-        SessionStatus::Pending => ACCENT_SOFT,
-        SessionStatus::Blocked => RED,
-        SessionStatus::Applied => GREEN,
-        SessionStatus::Rejected(_) | SessionStatus::Stale | SessionStatus::Withdrawn => SUBTLE,
+/// A session's status in a word.
+fn status_tag(status: &SessionStatus) -> Div {
+    let (label, color) = match status {
+        SessionStatus::Pending => ("To review", ACCENT2),
+        SessionStatus::Blocked => ("Blocked", RED_SOFT),
+        SessionStatus::Applied => ("Applied", GREEN_SOFT),
+        SessionStatus::Rejected(_) => ("Rejected", MUTED),
+        SessionStatus::Stale => ("Out of date", MUTED),
+        SessionStatus::Withdrawn => ("Withdrawn", MUTED),
     };
-    (status.label(), color)
+    tag(label, color)
 }
 
 /// The agent's logo on its tint, or its initials when Strata has no logo.
@@ -735,9 +692,11 @@ fn agent_badge(session: &AgentSession, size: f32) -> impl IntoElement {
 }
 
 /// Horizontal padding of a cell in a change's rows.
-const CELL_PAD: f32 = 14.;
-/// Advance of one character in the rows' monospace font (11.5 px).
-const CHAR_W: f32 = 7.;
+const CELL_PAD: f32 = 12.;
+/// Advance of one character in the rows' monospace font (12 px).
+const CHAR_W: f32 = 7.2;
+/// Room the arrow between two values takes, in characters.
+const ARROW_CHARS: usize = 4;
 /// Narrowest and widest a column of a change gets.
 const COLUMN_MIN: f32 = 80.;
 const COLUMN_MAX: f32 = 360.;
@@ -759,7 +718,7 @@ fn column_widths(change: &ProposedChange) -> Vec<f32> {
                 .filter_map(|row| row.get(i))
                 .map(|cell| match cell {
                     Cell::Plain(v) => chars(display(v)),
-                    Cell::Diff { from, to } => chars(display(from)) + chars(display(to)) + 3,
+                    Cell::Diff { from, to } => chars(display(from)) + chars(display(to)) + ARROW_CHARS,
                 })
                 .fold(chars(name), usize::max);
             (longest as f32 * CHAR_W + 2. * CELL_PAD).clamp(COLUMN_MIN, COLUMN_MAX)

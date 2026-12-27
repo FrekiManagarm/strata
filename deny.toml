@@ -17,7 +17,11 @@ yanked = "warn"
 # An advisory that doesn't apply to how Strata uses a crate goes here, with
 # the reason, until the dependency is updated:
 # ignore = [{ id = "RUSTSEC-YYYY-NNNN", reason = "…" }]
-ignore = []
+ignore = [
+    # zbus 5 can be cut off from D-Bus by one odd message; only 6.9 is fixed.
+    # Remove this once `cargo tree --target all -i zbus@5` finds nothing.
+    { id = "RUSTSEC-2026-0724", reason = "zbus 5 comes with GPUI's Linux backend, which has no version on zbus 6.9 yet. Strata is released for macOS only, and its macOS build has no zbus." },
+]
 
 [sources]
 unknown-registry = "deny"
