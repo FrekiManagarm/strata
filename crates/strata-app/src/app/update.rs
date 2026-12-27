@@ -198,7 +198,7 @@ impl Render for UpdateNotice {
         div()
             .absolute()
             .right(px(20.))
-            .bottom(px(54.))
+            .bottom(px(44.))
             .max_w(px(420.))
             .flex()
             .items_center()
@@ -211,7 +211,7 @@ impl Render for UpdateNotice {
             .border_color(c(BORDER))
             .bg(c(MODAL))
             .shadow_lg()
-            .child(div().flex_1().min_w_0().truncate().child(text(message, 12.5, TEXT)))
+            .child(div().flex_1().min_w_0().truncate().child(text(message, 13., TEXT)))
             .children(action)
             .when(dismissable, |d| {
                 d.child(btn_ghost("update-dismiss", "Later").on_click(cx.listener(|this, _, _, cx| this.dismiss(cx))))

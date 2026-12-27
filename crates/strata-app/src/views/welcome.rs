@@ -2,16 +2,16 @@
 //!
 //! The quickest way in is a pasted `postgres://` URL: Strata shows what it
 //! reads in it, guesses the environment from the host, tests the connection
-//! and saves it as the next channel. Servers found on this machine plug in
-//! with one click, and the connection screen has every field. The screen
-//! stays up after the first one, to plug in more, until the workspace is
-//! opened.
+//! and saves it. Servers found on this machine connect with one click, and
+//! the connection screen has every field. The screen stays up after the
+//! first one, to add more, until the workspace is opened.
 
+use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable;
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::CHANNELS;
 use crate::app::keymap::Command;
 use crate::backend;
 use crate::ui::*;
@@ -43,7 +43,7 @@ pub struct WelcomeView {
     /// Servers found on this machine; `None` while still looking.
     found: Option<Vec<LocalServer>>,
     plugged: Vec<Plugged>,
-    /// Names of the saved connections, in channel order.
+    /// Names of the saved connections, in the sidebar's order.
     channels: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -206,7 +206,7 @@ impl WelcomeView {
         cx.notify();
     }
 
-    /// Plug in a server found here. Its URL goes in the field, so a password
+    /// Connect to a server found here. Its URL goes in the field, so a password
     /// can be added when it asks for one.
     fn plug_found(&mut self, port: u16, window: &mut Window, cx: &mut Context<Self>) {
         if self.connecting {
@@ -226,33 +226,25 @@ impl WelcomeView {
         let n = self.taken();
         let summary = match self.plugged.as_slice() {
             [] => return None,
-            [only] if n == 1 => format!("{} is on ⌃1.", only.name),
-            _ if n <= CHANNELS => format!("{n} channels open, on ⌃1–⌃{n}."),
-            _ => format!("{n} channels open."),
+            [only] if n == 1 => format!("Connected to {}", only.name),
+            _ => format!("{n} connections saved"),
         };
         Some(
-            div()
+            notice(GREEN_WASH, Some(GREEN_EDGE))
                 .id("welcome-plugged")
-                .flex()
                 .flex_none()
+                .flex_row()
                 .items_center()
-                .gap(px(14.))
-                .px(px(16.))
-                .py(px(12.))
-                .rounded(px(14.))
-                .border_1()
-                .border_color(c(0xBFE3CB))
-                .bg(c(0xEAF6EE))
-                .child(led(GREEN, 8.))
-                .child(div().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(0x14532D)).child(summary))
-                .child(text("Plug in more, or start working.", 13., 0x2F5E3E).flex_none())
+                .gap(px(10.))
+                .child(icon(IconName::CircleCheck, 16., GREEN_SOFT))
                 .child(
-                    ink_btn("welcome-open", "Open the workspace")
-                        .h(px(38.))
-                        .ml_auto()
-                        .child(dark_key("↵"))
-                        .on_click(cx.listener(|this, _, _, cx| this.open(cx))),
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(summary, 13., STRONG).truncate().font_weight(FontWeight::MEDIUM))
+                        .child(text("Add another one, or start working.", 12.5, MUTED)),
                 )
+                .child(btn_primary("welcome-open", "Open Strata").on_click(cx.listener(|this, _, _, cx| this.open(cx))))
                 .test_support(),
         )
     }
@@ -261,161 +253,82 @@ impl WelcomeView {
         let typed = self.typed(cx);
         let error = self.error.clone().or_else(|| plug::wrong_scheme(&typed));
         let below = match (&error, connection::parse_url(&typed)) {
-            (Some(e), _) => div().id("welcome-error").child(text(e.clone(), 12.5, RED_SOFT)).test_support().into_any_element(),
+            (Some(e), _) => div().id("welcome-error").child(text(e.clone(), 12.5, RED_SOFT).line_height(rems(1.45))).test_support().into_any_element(),
             (None, Some(p)) => read_from_url(&p).into_any_element(),
             (None, None) => div()
+                .id("welcome-form")
                 .flex()
                 .items_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .text_size(px(12.5))
-                .text_color(c(CAPTION))
-                .child("The environment is guessed from the host.")
-                .child(
-                    div()
-                        .id("welcome-form")
-                        .text_color(c(STRONG))
-                        .underline()
-                        .cursor_pointer()
-                        .child("Fill in the fields instead")
-                        .test_support()
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::OpenForm))),
-                )
+                .text_color(c(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(STRONG)))
+                .child("Enter host, user and password separately")
+                .child(icon(IconName::ChevronRight, 12., DIM))
+                .test_support()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::OpenForm)))
                 .into_any_element(),
         };
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(6.))
             .child(lab("Connection URL"))
             .child(
-                div().flex().gap(px(8.)).child(url_field(&self.url, "welcome-url", 56., error.is_some())).child(
-                    btn_primary("welcome-connect", if self.connecting { "Plugging in…" } else { "Plug in  ↵" })
-                        .h(px(56.))
-                        .px(px(22.))
-                        .rounded(px(14.))
-                        .text_size(px(12.))
+                div().flex().gap(px(8.)).child(url_field(&self.url, "welcome-url", 36., error.is_some())).child(
+                    btn_primary("welcome-connect", if self.connecting { "Connecting…" } else { "Connect" })
+                        .h(px(36.))
+                        .px(px(18.))
+                        .text_size(px(13.))
                         .loading(self.connecting)
                         .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
                 ),
             )
-            .child(div().min_h(px(40.)).flex().items_center().child(below))
+            .child(div().min_h(px(30.)).flex().items_center().child(below))
     }
 
     fn render_found(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |s: &'static str| div().px(px(14.)).py(px(12.)).child(text(s, 12.5, SUBTLE)).into_any_element();
         let rows: Vec<AnyElement> = match &self.found {
-            None => vec![text("Looking…", 12.5, CAPTION).into_any_element()],
-            Some(found) if found.is_empty() => {
-                vec![text("No PostgreSQL server is running here.", 12.5, CAPTION).into_any_element()]
-            }
-            Some(found) => found.iter().map(|server| self.render_server(server, cx)).collect(),
+            None => vec![note("Looking for PostgreSQL servers…")],
+            Some(found) if found.is_empty() => vec![note("No PostgreSQL server is running on this machine.")],
+            Some(found) => found.iter().enumerate().map(|(i, server)| self.render_server(i, server, cx)).collect(),
         };
         div()
             .flex()
             .flex_none()
             .flex_col()
-            .gap(px(8.))
-            .child(
-                div()
-                    .flex()
-                    .items_baseline()
-                    .gap(px(12.))
-                    .child(lab("Found on this machine"))
-                    .child(
-                        text("Running Docker containers and open local ports only. Strata never reads .env files.", 12., CAPTION)
-                            .min_w_0()
-                            .truncate(),
-                    ),
-            )
-            .children(rows)
+            .gap(px(6.))
+            .child(lab("On this machine"))
+            .child(card().children(rows))
+            .child(text("From running Docker containers and open local ports. Strata never reads .env files.", 12., DIM))
     }
 
-    fn render_server(&self, server: &LocalServer, cx: &mut Context<Self>) -> AnyElement {
+    fn render_server(&self, i: usize, server: &LocalServer, cx: &mut Context<Self>) -> AnyElement {
         let port = server.port;
         let on = self.plugged.iter().any(|p| p.local_port.as_deref() == Some(port.to_string().as_str()));
         div()
             .flex()
             .items_center()
-            .gap(px(14.))
-            .min_h(px(58.))
-            .pl(px(16.))
-            .pr(px(12.))
-            .py(px(10.))
-            .rounded(px(12.))
-            .border_1()
-            .border_color(c(LINE))
-            .child(led(GREEN, 8.))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.))
-                    .child(mono_text(plug::server_name(server), 13., STRONG).font_weight(FontWeight::SEMIBOLD).truncate())
-                    .child(mono_text(format!("{} · localhost:{port}", plug::server_kind(server)), 11., CAPTION)),
-            )
-            .child(div().ml_auto().flex_none().child(if on {
-                lab("On a channel").text_color(c(GREEN_SOFT)).into_any_element()
+            .gap(px(10.))
+            .h(px(48.))
+            .px(px(14.))
+            .when(i > 0, |d| d.border_t_1().border_color(c(DIVIDER)))
+            .child(icon(if server.from_docker { IconName::Container } else { IconName::Server }, 15., SUBTLE))
+            .child(text(plug::server_name(server), 13., STRONG).min_w_0().truncate().font_weight(FontWeight::MEDIUM))
+            .child(text(format!("localhost:{port}"), 12.5, SUBTLE).flex_none())
+            .child(div().flex_1())
+            .child(if on {
+                tag("Connected", GREEN_SOFT).into_any_element()
             } else {
-                ink_btn(SharedString::from(format!("welcome-plug-{port}")), "Plug in")
-                    .when(self.connecting, |d| d.opacity(0.5))
+                btn(SharedString::from(format!("welcome-plug-{port}")), "Connect")
+                    .disabled(self.connecting)
                     .on_click(cx.listener(move |this, _, window, cx| this.plug_found(port, window, cx)))
                     .into_any_element()
-            }))
+            })
             .into_any_element()
-    }
-
-    fn render_side(&self) -> impl IntoElement {
-        let shortcuts = [
-            ("⌃1–9", "Jump to a channel"),
-            ("⌘O", "Switchboard: every database"),
-            ("⌘K", "Command palette"),
-            ("⌘N", "Plug in another database"),
-        ];
-        module().w(px(340.)).flex_none().h_full().child(
-            div()
-                .id("welcome-side")
-                .size_full()
-                .overflow_y_scroll()
-                .p(px(22.))
-                .flex()
-                .flex_col()
-                .gap(px(20.))
-                .child(div().flex().flex_none().flex_col().child(lab("Once you're in").pb(px(8.))).children(shortcuts.into_iter().map(
-                    |(keys, what)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(12.))
-                            .py(px(8.))
-                            .border_b_1()
-                            .border_color(c(DIVIDER))
-                            .child(kbd(keys).min_w(px(52.)))
-                            .child(text(what, 13., STRONG))
-                    },
-                )))
-                .child(
-                    div()
-                        .flex()
-                        .flex_none()
-                        .flex_col()
-                        .gap(px(6.))
-                        .px(px(16.))
-                        .py(px(14.))
-                        .rounded(px(12.))
-                        .bg(c(WELL))
-                        .child(lab("Safe by default"))
-                        .child(
-                            text(
-                                "A host that looks like production, or that Strata can't place, opens read-only. Every write waits in a draft you read before it runs.",
-                                12.5,
-                                STRONG,
-                            )
-                            .line_height(rems(1.5)),
-                        ),
-                )
-                .child(lab(concat!("Strata ", env!("CARGO_PKG_VERSION"))).mt_auto()),
-        )
     }
 }
 
@@ -427,56 +340,56 @@ impl CommandTarget for WelcomeView {
 
 impl Render for WelcomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let next = self.taken();
-        let head = div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .when(next < CHANNELS, |d| {
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .pb(px(12.))
-                        .child(div().size(px(8.)).rounded_full().border(px(1.5)).border_color(c(FAINT)))
-                        .child(lab(format!("Next channel ⌃{}", next + 1))),
-                )
-            })
-            .child(text("Plug in a database.", 40., STRONG).font_weight(FontWeight::SEMIBOLD).line_height(px(48.)))
-            .child(
-                text(
-                    "Paste a PostgreSQL connection URL and press Enter. Each database you plug in becomes a channel at the top, one key away.",
-                    15.,
-                    MUTED,
-                )
-                .mt(px(10.))
-                .max_w(px(600.))
-                .line_height(rems(1.7)),
-            );
         div()
+            .id("welcome")
             .size_full()
+            .overflow_y_scroll()
             .flex()
-            .gap(px(6.))
+            .flex_col()
+            .items_center()
+            .px(px(32.))
+            .pb(px(32.))
+            .child(div().flex_1().min_h(px(16.)))
             .child(
-                module().flex_1().min_w_0().h_full().child(
-                    div()
-                        .id("welcome")
-                        .size_full()
-                        .overflow_y_scroll()
-                        .flex()
-                        .flex_col()
-                        .gap(px(26.))
-                        .px(px(48.))
-                        .pt(px(40.))
-                        .pb(px(32.))
-                        .child(head)
-                        .children(self.render_plugged(cx))
-                        .child(self.render_url(cx))
-                        .child(self.render_found(cx)),
-                ),
+                pane()
+                    .w_full()
+                    .max_w(px(624.))
+                    .flex_none()
+                    .p(px(32.))
+                    .gap(px(24.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .child(logo(40.).ml(px(-5.)))
+                            .child(heading("Connect to a database", 24.).mt(px(14.)))
+                            .child(text("Paste a PostgreSQL connection URL. Your password goes to the system keychain.", 14., MUTED).mt(px(6.)).line_height(rems(1.5))),
+                    )
+                    .children(self.render_plugged(cx))
+                    .child(self.render_url(cx))
+                    .child(self.render_found(cx))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .pt(px(18.))
+                            .border_t_1()
+                            .border_color(c(DIVIDER))
+                            .child(icon(IconName::Lock, 14., SUBTLE).mt(px(2.)))
+                            .child(
+                                text(
+                                    "Databases that look like production open read-only. On the others, every change stays a draft until you review and apply it.",
+                                    12.5,
+                                    MUTED,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(rems(1.5)),
+                            ),
+                    ),
             )
-            .child(self.render_side())
+            .child(div().flex_1().min_h(px(16.)))
+            .child(text(concat!("Strata ", env!("CARGO_PKG_VERSION")), 12., DIM).flex_none())
     }
 }
 
@@ -487,11 +400,16 @@ fn read_from_url(p: &ParsedUrl) -> Div {
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.))
-        .child(plug::pill().bg(c(INK)).text_size(px(12.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(0xFFFFFF)).child(Engine::Postgres.label()))
-        .children([("host", &p.host), ("port", &p.port), ("db", &p.database), ("user", &p.user)].map(|(k, v)| plug::fact(k, v.clone())))
-        .child(plug::env_pill(guess))
-        .when(guess.unwrap_or(Environment::Prod).forces_read_only(), |d| d.child(plug::read_only_pill()))
+        .gap_x(px(14.))
+        .gap_y(px(4.))
+        .children([("Host", &p.host), ("Port", &p.port), ("Database", &p.database), ("User", &p.user)].map(|(k, v)| plug::fact(k, v.clone())))
+        .child(
+            div()
+                .flex()
+                .gap(px(6.))
+                .child(plug::env_tag(guess))
+                .when(guess.unwrap_or(Environment::Prod).forces_read_only(), |d| d.child(plug::read_only_tag())),
+        )
 }
 
 #[cfg(test)]

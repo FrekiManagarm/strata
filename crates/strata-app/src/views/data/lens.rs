@@ -1,6 +1,6 @@
 //! The data screen's navigation: tab bars, the breadcrumb with its
-//! pickers, the actions menu, and the split layout: two modules side by side
-//! with a resizable gutter, the right one with its own channel and table
+//! pickers, the actions menu, and the split layout: two panes side by side
+//! with a resizable gutter, the right one with its own connection and table
 //! pickers.
 
 use std::time::{Duration, Instant};
@@ -24,6 +24,9 @@ use strata_core::table::TableRef;
 pub enum Popup {
     /// The picker of breadcrumb segment `n` (connection, database, schema, table).
     Crumb(usize),
+    /// The right pane's pickers.
+    RightConnection,
+    RightTable,
     /// The "More actions" menu.
     Menu,
     /// The filter of column `n` (index in the table's columns).
@@ -47,14 +50,14 @@ struct TabGhost(SharedString);
 impl Render for TabGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .px(px(8.))
-            .py(px(4.))
-            .rounded(px(5.))
-            .bg(c(NAV_ACTIVE))
+            .px(px(10.))
+            .py(px(5.))
+            .rounded(px(8.))
+            .bg(c(PANEL))
             .border_1()
             .border_color(c(LINE))
-            .font_family(mono())
-            .text_size(px(12.))
+            .shadow_md()
+            .text_size(px(12.5))
             .text_color(c(STRONG))
             .child(self.0.clone())
     }
@@ -88,13 +91,14 @@ enum CrumbAction {
         table: TableRef,
         vector: bool,
     },
+    /// Show the table in the right pane.
+    Right(TableRef),
 }
 
 /// One breadcrumb segment.
 struct Crumb {
     kind: &'static str,
     label: String,
-    dot: Option<u32>,
     options: Vec<CrumbOption>,
 }
 
@@ -248,14 +252,7 @@ impl DataView {
 
     /// The floating box of `popup`, closed by a click outside it.
     pub(super) fn popup_panel(&self, popup: Popup, cx: &mut Context<Self>) -> Div {
-        div()
-            .occlude()
-            .p(px(4.))
-            .border_1()
-            .border_color(c(LINE))
-            .rounded(px(10.))
-            .bg(c(MODAL))
-            .shadow_lg()
+        popover()
             .on_mouse_down_out(cx.listener(move |this, _, _, cx| {
                 if this.popup == Some(popup) {
                     this.popup = None;
@@ -267,91 +264,40 @@ impl DataView {
 
     // ------------------------------------------------------------ rendering
 
-    /// The tab bar of a pane. The left one sits above the header; the right
-    /// one tops the second pane, with its count, link and pane actions.
+    /// The tabs of a pane, the active one on a soft fill.
     pub(super) fn render_tab_bar(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
-        let bar = div()
+        div()
             .id(SharedString::from(format!("tabbar-{side:?}")))
             .flex()
             .flex_none()
-            .items_stretch()
+            .items_center()
             .gap(px(4.))
-            .h(px(32.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
+            .h(px(42.))
+            .px(px(GAP))
+            .pt(px(4.))
+            .rounded_t(px(PANE_CORNER))
             .drag_over::<DraggedTab>(move |s, d, _, _| if d.from != side { s.bg(ca(ACCENT_WASH)) } else { s })
             .on_drop(cx.listener(move |this, d: &DraggedTab, window, cx| this.drop_tab(d, side, window, cx)))
-            .children(self.tabs.tabs(side).iter().map(|t| self.render_tab(side, t, cx)));
-        match side {
-            Side::Left => bar
-                .px(px(14.))
-                .child(
-                    pane_icon_btn("open-a-table", IconName::Plus, false)
-                        .ml(px(2.))
-                        .tooltip(tip("Open a table  ⌘P"))
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::OpenPalette))),
-                )
-                .into_any_element(),
-            Side::Right => {
-                let right = self.tabs.right_active.clone();
-                let count = self.side.as_ref().map(|s| s.read(cx).count_label()).unwrap_or_default();
-                let linkable = right.as_ref().is_some_and(|r| self.link(r).is_some());
-                bar.pl(px(12.))
-                    .pr(px(10.))
-                    .gap(px(8.))
-                    .bg(c(PANEL))
-                    .child(div().self_center().flex_none().text_size(px(12.)).text_color(c(SUBTLE)).child(count))
-                    .when(linkable, |d| {
-                        let on = self.follow;
-                        d.child(
-                            div()
-                                .id("follow")
-                                .self_center()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(6.))
-                                .h(px(24.))
-                                .ml(px(4.))
-                                .px(px(8.))
-                                .border_1()
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .border_color(if on { ca(ACCENT_EDGE) } else { c(LINE) })
-                                .bg(if on { ca(ACCENT_WASH) } else { ca(0) })
-                                .text_color(c(if on { ACCENT_SOFT } else { MUTED }))
-                                .text_size(px(11.5))
-                                .hover(|s| s.text_color(c(STRONG)))
-                                .child(Icon::new(IconName::Link).size(px(12.)))
-                                .child("Follow selection")
-                                .tooltip(tip("Filter by the row selected in the left pane"))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.follow = !this.follow;
-                                    this.sync_side(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    })
-                    .child(div().ml_auto())
-                    .child(
-                        pane_icon_btn("swap-panes", IconName::ArrowLeftRight, false)
-                            .tooltip(tip("Swap panes"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.tabs.swap();
-                                this.sync_tabs(window, cx);
-                            })),
+            .child(
+                div()
+                    .id(SharedString::from(format!("tabs-{side:?}")))
+                    .flex()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .overflow_x_scroll()
+                    .children(self.tabs.tabs(side).iter().map(|t| self.render_tab(side, t, cx))),
+            )
+            .child(
+                div().flex_1().flex().items_center().when(side == Side::Left, |d| {
+                    d.child(
+                        row_icon_btn("open-a-table", IconName::Plus, false)
+                            .size(px(24.))
+                            .tooltip(tip("Open a table  ⌘K"))
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::OpenPalette))),
                     )
-                    .child(
-                        pane_icon_btn("close-pane", IconName::X, false)
-                            .tooltip(tip("Close the pane, its tabs go back left"))
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.tabs.close_split();
-                                this.sync_tabs(window, cx);
-                            })),
-                    )
-                    .into_any_element()
-            }
-        }
+                }),
+            )
+            .into_any_element()
     }
 
     fn render_tab(&self, side: Side, table: &TableRef, cx: &mut Context<Self>) -> AnyElement {
@@ -359,6 +305,15 @@ impl DataView {
         let active = self.tabs.active(side) == Some(table);
         let focused = active && (!split || self.tabs.focus == side);
         let can_move = side == Side::Right || self.tabs.left.len() > 1;
+        // The same table name can be open from two servers.
+        let several = [Side::Left, Side::Right]
+            .into_iter()
+            .flat_map(|s| self.tabs.tabs(s))
+            .any(|t| t.connection != table.connection);
+        let env = several
+            .then(|| catalog::connections(&self.catalog).iter().find(|e| e.name() == table.connection).map(|e| env_color(e.environment)))
+            .flatten();
+        let drafts = side == Side::Left && self.has_drafts(table);
         let key = format!("{side:?}-{}.{}.{}", table.connection, table.schema, table.name);
         let group = SharedString::from(format!("tab-{key}"));
         let weak = cx.entity().downgrade();
@@ -367,7 +322,7 @@ impl DataView {
             from: side,
         };
         let (pick, close, moved) = (table.clone(), table.clone(), table.clone());
-        let fade = |el: Stateful<Div>| el.opacity(if active { 0.7 } else { 0. }).group_hover(group.clone(), |s| s.opacity(1.));
+        let shown_on_hover = |el: Stateful<Div>| el.opacity(0.).group_hover(group.clone(), |s| s.opacity(1.));
         div()
             .id(SharedString::from(format!("tab-{key}")))
             .group(group.clone())
@@ -375,57 +330,56 @@ impl DataView {
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(1.))
-            .px(px(2.))
-            .cursor_grab()
-            .child(
-                div()
-                    .absolute()
-                    .left_0()
-                    .right_0()
-                    .bottom_0()
-                    .h(px(2.))
-                    .bg(if focused { c(ACCENT) } else if active { c(FAINT) } else { ca(0) }),
-            )
-            .child(
-                div()
-                    .id(SharedString::from(format!("tab-name-{key}")))
-                    .h(px(24.))
-                    .px(px(6.))
-                    .flex()
-                    .items_center()
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .font_family(mono())
-                    .text_size(px(12.))
-                    .font_weight(if active { FontWeight::MEDIUM } else { FontWeight::NORMAL })
-                    .text_color(c(if active { STRONG } else { SUBTLE }))
-                    .hover(|s| s.text_color(c(STRONG)))
-                    .child(table.name.clone())
-                    .on_click(cx.listener(move |this, _, window, cx| this.pick_tab(side, &pick, window, cx))),
-            )
-            .when(can_move, |d| {
-                let (ic, label) = match side {
-                    Side::Left => (IconName::ArrowRight, "Move to the right pane"),
-                    Side::Right => (IconName::ArrowLeft, "Move to the left pane"),
-                };
-                d.child(
-                    fade(tab_btn(SharedString::from(format!("tab-move-{key}")), ic))
-                        .tooltip(tip(label))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.move_tab(side.other(), &moved, window, cx);
-                        })),
-                )
+            .gap(px(7.))
+            .h(px(30.))
+            .pl(px(11.))
+            .pr(px(5.))
+            .rounded(px(9.))
+            .cursor_pointer()
+            .text_size(px(12.5))
+            .text_color(c(if focused { STRONG } else { MUTED }))
+            .map(|d| {
+                if active {
+                    d.bg(c(WELL)).font_weight(FontWeight::MEDIUM)
+                } else {
+                    d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
+                }
             })
+            .child(match env {
+                Some(color) => led(color, 7.).into_any_element(),
+                None => icon(IconName::Table2, 13., if focused { MUTED } else { DIM }).into_any_element(),
+            })
+            .child(table.name.clone())
+            .when(drafts, |d| d.child(led(ACCENT, 6.)))
             .child(
-                fade(tab_btn(SharedString::from(format!("tab-close-{key}")), IconName::X))
-                    .tooltip(tip("Close"))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.close_tab(side, &close, window, cx);
-                    })),
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .when(can_move, |d| {
+                        let (ic, label) = match side {
+                            Side::Left => (IconName::ArrowRight, "Move to the right pane"),
+                            Side::Right => (IconName::ArrowLeft, "Move to the left pane"),
+                        };
+                        d.child(
+                            shown_on_hover(tab_btn(SharedString::from(format!("tab-move-{key}")), ic))
+                                .tooltip(tip(label))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.move_tab(side.other(), &moved, window, cx);
+                                })),
+                        )
+                    })
+                    .child(
+                        shown_on_hover(tab_btn(SharedString::from(format!("tab-close-{key}")), IconName::X))
+                            .tooltip(tip("Close"))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab(side, &close, window, cx);
+                            })),
+                    ),
             )
+            .on_click(cx.listener(move |this, _, window, cx| this.pick_tab(side, &pick, window, cx)))
             .on_drag(dragged, move |d, _, _, cx| {
                 let _ = weak.update(cx, |v, cx| {
                     v.dragging_tab = true;
@@ -436,15 +390,16 @@ impl DataView {
             .into_any_element()
     }
 
-    /// The header: navigator toggle, where the table lives and its name,
-    /// the row count, then pending changes, find, refresh, the actions menu
-    /// and the DATA/SQL switch.
+    /// The header: where the table lives and its name, its size, then
+    /// refresh, split, the details panel and the actions menu.
     pub(super) fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let rows = self.data.as_ref().map(|d| super::thousands(d.stats.row_estimate)).unwrap_or_else(|| "–".into());
-        let size = self.data.as_ref().map(|d| super::bytes(d.stats.size_bytes));
-        let pending = self.changes.pending_count();
+        let about = self
+            .data
+            .as_ref()
+            .map(|d| format!("{} rows, {}", super::thousands(d.stats.row_estimate), super::bytes(d.stats.size_bytes)))
+            .unwrap_or_default();
         let spinning = self.loading && !cx.reduce_motion();
-        let refresh_icon = Icon::new(IconName::RefreshCw).size(px(14.));
+        let refresh_icon = Icon::new(IconName::RefreshCw).size(px(15.));
         let refresh_icon: AnyElement = if spinning {
             refresh_icon
                 .with_animation(
@@ -456,112 +411,33 @@ impl DataView {
         } else {
             refresh_icon.into_any_element()
         };
-        let (path, title) = self.render_breadcrumb(cx);
+        let split = self.tabs.split();
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .px(px(14.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
-            .child(
-                icon_btn("toggle-navigator", IconName::PanelLeft)
-                    .flex_none()
-                    .tooltip(tip("Navigator  ⌘B"))
-                    .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ToggleNavigator))),
-            )
-            // Clipped, not spilling over the row count, when the module is
-            // narrow (split view).
-            .child(div().min_w_0().overflow_hidden().flex().items_center().child(path).child(title))
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(mono())
-                    .text_size(px(11.))
-                    .text_color(c(SUBTLE))
-                    .child(match &size {
-                        Some(size) => format!("{rows} rows · {size}"),
-                        None => format!("{rows} rows"),
-                    }),
-            )
+            .h(px(BAR_H))
+            .pl(px(PAD - 6.))
+            .pr(px(10.))
+            // In a narrow pane (split view) the row count gives way first,
+            // then the path; the table's name always shows.
+            .child(self.render_breadcrumb(cx))
+            .child(text(about, 12.5, SUBTLE).min_w_0().flex_shrink(20.).truncate())
             .children(self.read_only().map(|r| {
-                div()
+                tag(r.label(), MUTED)
                     .id("read-only-badge")
                     .test_support()
-                    .flex()
-                    .flex_none()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(24.))
-                    .px(px(9.))
-                    .rounded(px(12.))
-                    .bg(ca(0xE5352B14))
-                    .font_family(mono())
-                    .text_size(px(10.5))
-                    .text_color(c(RED_SOFT))
-                    .child(Icon::new(IconName::Lock).size(px(11.)))
-                    .child(r.label().to_uppercase())
             }))
-            .child(div().ml_auto())
+            .child(div().flex_1())
             .child(
                 div()
                     .flex()
                     .flex_none()
                     .items_center()
-                    .gap(px(6.))
-                    .when(pending > 0, |d| {
-                        d.child(
-                            div()
-                                .id("review-pending")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .h(px(28.))
-                                .pl(px(10.))
-                                .pr(px(6.))
-                                .rounded(px(14.))
-                                .bg(c(ACCENT))
-                                .text_color(c(0xFFFFFF))
-                                .font_family(mono())
-                                .text_size(px(11.))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(c(ACCENT_HOVER)))
-                                .child(div().size(px(6.)).rounded_full().bg(c(0xFFFFFF)))
-                                .child(format!("{pending} PENDING · REVIEW"))
-                                .child(
-                                    div()
-                                        .px(px(5.))
-                                        .h(px(20.))
-                                        .flex()
-                                        .items_center()
-                                        .rounded(px(5.))
-                                        .bg(ca(0x00000038))
-                                        .text_size(px(10.5))
-                                        .child("⌘S"),
-                                )
-                                .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ConfirmApply))),
-                        )
-                    })
+                    .gap(px(2.))
                     .child(
-                        div()
-                            .id("find")
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .h(px(28.))
-                            .px(px(10.))
-                            .rounded(px(14.))
-                            .bg(c(WELL))
-                            .cursor_pointer()
-                            .hover(|s| s.bg(c(KEY_BG)))
-                            .child(lab("Find"))
-                            .child(kbd("⌘K"))
-                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::OpenPalette))),
-                    )
-                    .child(
-                        chip_btn("refresh")
+                        icon_box("refresh", false)
                             .child(refresh_icon)
                             .tooltip(tip("Refresh"))
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -571,40 +447,51 @@ impl DataView {
                                 }
                             })),
                     )
-                    .child(self.render_menu(cx))
                     .child(
-                        seg_group().child(
-                            seg("split", "Split", self.tabs.split())
-                                .tooltip(tip(if self.tabs.split() { "Close split view  ⌘\\" } else { "Split right  ⌘\\" }))
-                                .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
-                        ),
+                        icon_toggle("split", IconName::Columns2, split)
+                            .tooltip(tip(if split { "Close the split view  ⌘\\" } else { "Split right  ⌘\\" }))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
                     )
                     .child(
-                        seg_group()
-                            .child(seg("tab-data", "Data", true))
-                            .child(seg("tab-sql", "SQL", false).on_click(cx.listener(|this, _, _, cx| this.go(Route::Console, cx)))),
-                    ),
+                        icon_toggle("details", IconName::PanelRight, self.inspector_open)
+                            .tooltip(tip(if self.inspector_open { "Hide row details  Esc" } else { "Show row details" }))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.inspector_open = !this.inspector_open;
+                                cx.notify();
+                            })),
+                    )
+                    .child(self.render_menu(cx)),
             )
+    }
+
+    /// The connections, as picker entries. `action` says what one does, or
+    /// `None` when it has nothing to open.
+    fn connection_options(&self, current: &str, action: impl Fn(&str) -> Option<CrumbAction>) -> Vec<CrumbOption> {
+        catalog::connections(&self.catalog)
+            .into_iter()
+            .filter_map(|conn| {
+                Some(CrumbOption {
+                    label: conn.name().to_string(),
+                    meta: conn.environment.label().to_string(),
+                    dot: Some(env_color(conn.environment)),
+                    selected: conn.name() == current,
+                    action: action(conn.name())?,
+                })
+            })
+            .collect()
     }
 
     fn crumbs(&self) -> Option<Vec<Crumb>> {
         let path = catalog::locate(&self.catalog, &self.table)?;
         let conn = path.connection.name().to_string();
         let db_id = path.database.id.clone();
-        let connections = catalog::connections(&self.catalog)
-            .into_iter()
-            .map(|c| CrumbOption {
-                label: c.name().to_string(),
-                meta: c.environment.tag().to_string(),
-                dot: Some(env_color(c.environment)),
-                selected: c.name() == conn,
-                action: CrumbAction::Scope {
-                    connection: c.name().to_string(),
-                    database: None,
-                    schema: None,
-                },
+        let connections = self.connection_options(&conn, |name| {
+            Some(CrumbAction::Scope {
+                connection: name.to_string(),
+                database: None,
+                schema: None,
             })
-            .collect();
+        });
         let databases = path
             .connection
             .databases()
@@ -623,19 +510,16 @@ impl DataView {
             .collect();
         let schemas = catalog::schemas(path.database)
             .into_iter()
-            .map(|s| {
-                let n = catalog::schema_tables(s).len();
-                CrumbOption {
-                    label: s.label.clone(),
-                    meta: format!("{n} table{}", if n == 1 { "" } else { "s" }),
-                    dot: None,
-                    selected: s.id == path.schema.id,
-                    action: CrumbAction::Scope {
-                        connection: conn.clone(),
-                        database: Some(db_id.clone()),
-                        schema: Some(s.id.clone()),
-                    },
-                }
+            .map(|s| CrumbOption {
+                label: s.label.clone(),
+                meta: plural(catalog::schema_tables(s).len(), "table"),
+                dot: None,
+                selected: s.id == path.schema.id,
+                action: CrumbAction::Scope {
+                    connection: conn.clone(),
+                    database: Some(db_id.clone()),
+                    schema: Some(s.id.clone()),
+                },
             })
             .collect();
         let tables = catalog::schema_tables(path.schema)
@@ -651,92 +535,83 @@ impl DataView {
                 },
             })
             .collect();
+        let crumb = |kind, label: &str, options| Crumb {
+            kind,
+            label: label.to_string(),
+            options,
+        };
         Some(vec![
-            Crumb {
-                kind: "Connection",
-                label: conn.clone(),
-                dot: Some(env_color(path.connection.environment)),
-                options: connections,
-            },
-            Crumb {
-                kind: "Database",
-                label: path.database.label.clone(),
-                dot: None,
-                options: databases,
-            },
-            Crumb {
-                kind: "Schema",
-                label: path.schema.label.clone(),
-                dot: None,
-                options: schemas,
-            },
-            Crumb {
-                kind: "Table",
-                label: self.table.name.clone(),
-                dot: None,
-                options: tables,
-            },
+            crumb("Connection", &conn, connections),
+            crumb("Database", &path.database.label, databases),
+            crumb("Schema", &path.schema.label, schemas),
+            crumb("Table", &self.table.name, tables),
         ])
     }
 
-    /// The path above the title (`CONNECTION / DATABASE / SCHEMA`) and the
-    /// table name as the title. Each part opens a list to switch.
-    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> (AnyElement, AnyElement) {
-        let Some(mut crumbs) = self.crumbs() else {
-            // Catalog not loaded yet: the plain qualified name.
-            return (
-                lab(&self.table.schema).into_any_element(),
-                title_text(self.table.name.clone()).into_any_element(),
-            );
+    /// `connection / database / schema / table`. Each part opens a list to
+    /// switch.
+    fn render_breadcrumb(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(crumbs) = self.crumbs() else {
+            // Catalog not loaded yet: the plain name.
+            return heading(self.table.name.clone(), 13.5).px(px(6.)).into_any_element();
         };
-        let table = crumbs.pop().expect("the table crumb");
-        let last = crumbs.len();
-        // The path gives way first when the header is narrow: the table
-        // name always shows.
-        let path = div()
+        let last = crumbs.len() - 1;
+        let popups: Vec<Popup> = (0..=last).map(Popup::Crumb).collect();
+        self.render_path(popups, crumbs, cx)
+    }
+
+    /// Crumbs with a slash between them, the last one the pane's title. The
+    /// path gives way first when the pane is narrow: the title always shows.
+    fn render_path(&self, popups: Vec<Popup>, mut crumbs: Vec<Crumb>, cx: &mut Context<Self>) -> AnyElement {
+        let slash = || text("/", 12.5, GONE).flex_none();
+        let title = crumbs.pop().expect("the table crumb");
+        let title_popup = popups[crumbs.len()];
+        div()
             .flex()
             .items_center()
             .min_w_0()
-            .overflow_hidden()
-            .ml(px(-5.))
-            .children(crumbs.into_iter().enumerate().map(|(i, crumb)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .when(i > 0, |d| d.child(lab("/").px(px(1.))))
-                    .child(self.render_crumb(i, crumb, false, cx))
-            }))
-            .child(lab("/").px(px(1.)))
-            .into_any_element();
-        let title = div().flex_none().child(self.render_crumb(last, table, true, cx)).into_any_element();
-        (path, title)
+            .child(
+                div().flex().items_center().min_w_0().overflow_hidden().children(
+                    crumbs
+                        .into_iter()
+                        .zip(popups)
+                        .map(|(crumb, popup)| {
+                            div().flex().min_w(px(34.)).items_center().child(self.render_crumb(popup, crumb, false, cx)).child(slash())
+                        }),
+                ),
+            )
+            .child(div().flex_none().child(self.render_crumb(title_popup, title, true, cx)))
+            .into_any_element()
     }
 
-    /// One part of the breadcrumb, small (path) or big (title), with its list.
-    fn render_crumb(&self, i: usize, crumb: Crumb, big: bool, cx: &mut Context<Self>) -> AnyElement {
-        let popup = Popup::Crumb(i);
+    /// One part of a path, with its list. The last one is the title.
+    fn render_crumb(&self, popup: Popup, crumb: Crumb, title: bool, cx: &mut Context<Self>) -> AnyElement {
         let open = self.popup == Some(popup);
-        let label: SharedString = if big { crumb.label.clone().into() } else { crumb.label.to_uppercase().into() };
+        let id = format!("{popup:?}");
         div()
             .relative()
+            .min_w_0()
             .child(
                 div()
-                    .id(SharedString::from(format!("crumb-{i}")))
+                    .id(SharedString::from(format!("crumb-{id}")))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(if big { 26. } else { 20. }))
-                    .px(px(5.))
-                    .rounded(px(6.))
+                    .gap(px(5.))
+                    .h(px(26.))
+                    .px(px(6.))
+                    .rounded(px(8.))
                     .cursor_pointer()
-                    .bg(if open { c(HOVER) } else { ca(0) })
-                    .font_family(mono())
-                    .when(big, |d| d.text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)))
-                    .when(!big, |d| d.text_size(px(10.5)).text_color(c(SUBTLE)))
+                    .when(open, |d| d.bg(c(HOVER)))
                     .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
-                    .when_some(crumb.dot.filter(|_| !big), |d, dot| d.child(div().size(px(6.)).rounded_full().bg(c(dot))))
-                    .child(label)
-                    .when(big, |d| d.child(icon(IconName::ChevronDown, 12., DIM)))
+                    .map(|d| {
+                        if title {
+                            d.text_size(px(13.5)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG))
+                        } else {
+                            d.text_size(px(12.5)).text_color(c(SUBTLE))
+                        }
+                    })
+                    .child(div().min_w_0().truncate().child(crumb.label))
+                    .when(title, |d| d.child(icon(IconName::ChevronDown, 12., DIM)))
                     .tooltip(tip(crumb.kind))
                     .on_click(cx.listener(move |this, _, _, cx| this.toggle_popup(popup, cx))),
             )
@@ -744,29 +619,16 @@ impl DataView {
                 let panel = self
                     .popup_panel(popup, cx)
                     .min_w(px(220.))
-                    .child(lab(crumb.kind).px(px(8.)).pt(px(6.)).pb(px(4.)))
+                    .child(lab(crumb.kind).px(px(8.)).pt(px(5.)).pb(px(4.)))
                     // Long lists (a schema with dozens of tables) scroll
                     // inside the panel instead of spilling over the grid.
-                    .child(div().id(SharedString::from(format!("crumb-{i}-options"))).max_h(px(330.)).overflow_y_scrollbar().children(
+                    .child(div().id(SharedString::from(format!("crumb-{id}-options"))).max_h(px(330.)).overflow_y_scrollbar().children(
                         crumb.options.into_iter().enumerate().map(|(j, o)| {
                             let action = o.action.clone();
-                            div()
-                                .id(SharedString::from(format!("crumb-{i}-opt-{j}")))
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .h(px(32.))
-                                .px(px(10.))
-                                .rounded(px(8.))
-                                .cursor_pointer()
-                                .font_family(mono())
-                                .text_size(px(12.))
-                                .bg(if o.selected { c(INK) } else { ca(0) })
-                                .text_color(c(if o.selected { 0xFFFFFF } else { TEXT }))
-                                .when(!o.selected, |d| d.hover(|s| s.bg(c(HOVER)).text_color(c(STRONG))))
-                                .when_some(o.dot, |d, dot| d.child(div().size(px(7.)).rounded_full().bg(c(dot))))
+                            menu_row(SharedString::from(format!("crumb-{id}-opt-{j}")), o.selected)
+                                .when_some(o.dot, |d, dot| d.child(led(dot, 7.)))
                                 .child(o.label)
-                                .child(div().ml_auto().pl(px(16.)).text_size(px(10.5)).text_color(c(if o.selected { FAINT } else { DIM })).child(o.meta))
+                                .child(div().ml_auto().pl(px(16.)).text_size(px(11.5)).text_color(c(DIM)).child(o.meta))
                                 .on_click(cx.listener(move |this, _, window, cx| this.run_crumb(action.clone(), window, cx)))
                         }),
                     ));
@@ -794,23 +656,23 @@ impl DataView {
             }),
             CrumbAction::Table { table, vector: true } => cx.emit(DataEvent::OpenTable { table, vector: true }),
             CrumbAction::Table { table, vector: false } => self.open_table(table, window, cx),
+            CrumbAction::Right(table) => self.replace_right(table, window, cx),
         }
         cx.notify();
     }
 
     fn render_menu(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let open = self.popup == Some(Popup::Menu);
-        let split = self.tabs.split();
         let item = |id: &'static str, ic: IconName, label: &'static str| {
             div()
                 .id(id)
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(9.))
                 .w_full()
-                .h(px(30.))
-                .px(px(10.))
-                .rounded(px(6.))
+                .h(px(28.))
+                .px(px(8.))
+                .rounded(px(7.))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .text_color(c(TEXT))
@@ -818,48 +680,33 @@ impl DataView {
                 .child(icon(ic, 14., SUBTLE))
                 .child(label)
         };
-        let hint = |k: &'static str| div().ml_auto().pl(px(16.)).text_size(px(11.)).text_color(c(DIM)).child(k);
-        let heading = |label: &'static str| div().px(px(10.)).pt(px(6.)).pb(px(4.)).text_size(px(11.)).text_color(c(SUBTLE)).child(label);
-        let separator = || div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(c(BORDER));
+        let hint = |k: &'static str| kbd(k).ml_auto().pl(px(16.));
+        let filtered = !self.column_filters.is_empty() || !self.custom_where.is_empty();
 
         div()
             .relative()
             .child(
-                chip_btn("more-actions")
-                    .when(open, |d| d.bg(c(CHIP_HOVER)))
-                    .child(Icon::new(IconName::Ellipsis).size(px(14.)))
+                icon_toggle("more-actions", IconName::Ellipsis, open)
                     .tooltip(tip("More actions"))
                     .on_click(cx.listener(|this, _, _, cx| this.toggle_popup(Popup::Menu, cx))),
             )
             .when(open, |d| {
                 let panel = self
                     .popup_panel(Popup::Menu, cx)
-                    .w(px(248.))
-                    .child(heading("View"))
-                    .child(
-                        item("menu-details", IconName::PanelRight, "Details panel")
-                            .child(div().ml_auto().pl(px(12.)).text_color(c(ACCENT2)).child(if self.inspector_open { "✓" } else { "" }))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.inspector_open = !this.inspector_open;
-                                this.popup = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        item("menu-split", IconName::Columns2, if split { "Close split view" } else { "Split right" })
-                            .child(hint("⌘\\"))
-                            .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
-                    )
-                    .child(separator())
-                    .child(heading("Open in"))
-                    .child(item("menu-console", IconName::SquareTerminal, "SQL console").child(hint("⌘E")).on_click(cx.listener(|this, _, _, cx| this.go(Route::Console, cx))))
-                    .child(item("menu-vectors", IconName::ChartScatter, "Vector explorer").on_click(cx.listener(|this, _, _, cx| this.go(Route::Vectors, cx))))
-                    .child(item("menu-agents", IconName::Sparkles, "Agent review").on_click(cx.listener(|this, _, _, cx| this.go(Route::Agents, cx))));
+                    .w(px(224.))
+                    .child(item("menu-console", IconName::SquareTerminal, "Open the SQL console").child(hint("⌘E")).on_click(cx.listener(|this, _, _, cx| this.go(Route::Console, cx))))
+                    .child(item("menu-vectors", IconName::ChartScatter, "Explore vectors").on_click(cx.listener(|this, _, _, cx| this.go(Route::Vectors, cx))))
+                    .child(item("menu-agents", IconName::Bot, "Review agent changes").on_click(cx.listener(|this, _, _, cx| this.go(Route::Agents, cx))))
+                    .when(filtered, |d| {
+                        d.child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(c(BORDER))).child(
+                            item("menu-clear", IconName::Funnel, "Clear filters").on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx))),
+                        )
+                    });
                 d.child(floating(panel, Anchor::TopRight))
             })
     }
 
-    /// The grid area of the left module: the grid, and the drop zone that
+    /// The grid area of the left pane: the grid, and the drop zone that
     /// splits the view while a tab is dragged.
     pub(super) fn render_panes(&self, left: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let split = self.is_split();
@@ -877,14 +724,14 @@ impl DataView {
                         .id("drop-right")
                         .w(relative(0.38))
                         .flex_none()
-                        .m(px(10.))
+                        .m(px(8.))
                         .flex()
                         .items_center()
                         .justify_center()
                         .border_1()
                         .border_dashed()
                         .border_color(ca(ACCENT_EDGE))
-                        .rounded(px(10.))
+                        .rounded(px(12.))
                         .bg(ca(ACCENT_WASH))
                         .text_color(c(ACCENT_SOFT))
                         .text_size(px(13.))
@@ -896,62 +743,62 @@ impl DataView {
             .into_any_element()
     }
 
-    /// The split view: the left module (`left`, the whole data screen), the
-    /// gutter, and the right module.
+    /// The split view: the left pane (`left`, the whole data screen), the
+    /// gutter, and the right pane.
     pub(super) fn render_split(&self, left: AnyElement, cx: &mut Context<Self>) -> AnyElement {
         let Some(side) = self.side.clone().filter(|_| self.is_split()) else {
-            return module().size_full().child(left).into_any_element();
+            return div().size_full().child(left).into_any_element();
         };
-        let focus = self.tabs.focus;
-        let ring = |on: bool| c(if on { CONTROL } else { BORDER });
         div()
             .id("split")
             .size_full()
             .flex()
             .child(
-                module()
-                    .id("pane-left-module")
+                div()
+                    .id("pane-left-half")
                     .w(relative(self.split_pct / 100.))
                     .flex_none()
                     .h_full()
-                    .border_color(ring(focus == Side::Left))
                     .child(left)
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.focus_side(Side::Left, cx))),
             )
             .child(
-                div()
-                    .id("gutter")
-                    .group("gutter")
-                    .w(px(10.))
-                    .flex_none()
-                    .h_full()
-                    .flex()
-                    .justify_center()
-                    .cursor_col_resize()
-                    .child(div().w(px(2.)).my(px(24.)).rounded(px(1.)).group_hover("gutter", |s| s.bg(c(ACCENT))))
-                    .tooltip(tip("Drag to resize · double-click to reset"))
-                    .on_drag(GutterDrag, |_, _, _, cx| cx.new(|_| GutterGhost))
-                    .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
-                        if e.click_count() == 2 {
-                            this.split_pct = SPLIT_DEFAULT;
-                            cx.notify();
-                        }
-                    })),
+                // The gap between the panes; a grip shows under the pointer.
+                div().relative().w(px(GAP)).flex_none().h_full().child(
+                    div()
+                        .id("gutter")
+                        .group("gutter")
+                        .absolute()
+                        .top_0()
+                        .bottom_0()
+                        .left_0()
+                        .w(px(GAP))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .occlude()
+                        .cursor_col_resize()
+                        .child(div().w(px(4.)).h(px(44.)).rounded_full().bg(c(CONTROL)).group_hover("gutter", |s| s.bg(c(ACCENT))))
+                        .tooltip(tip("Drag to resize, double-click to reset"))
+                        .on_drag(GutterDrag, |_, _, _, cx| cx.new(|_| GutterGhost))
+                        .on_click(cx.listener(|this, e: &ClickEvent, _, cx| {
+                            if e.click_count() == 2 {
+                                this.split_pct = SPLIT_DEFAULT;
+                                cx.notify();
+                            }
+                        })),
+                ),
             )
             .child(
-                module()
+                pane()
                     .id("pane-right")
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .flex()
-                    .flex_col()
-                    .border_color(ring(focus == Side::Right))
                     .drag_over::<DraggedTab>(|s, d, _, _| if d.from != Side::Right { s.bg(ca(ACCENT_WASH)) } else { s })
                     .on_drop(cx.listener(|this, d: &DraggedTab, window, cx| this.drop_tab(d, Side::Right, window, cx)))
+                    .child(self.render_tab_bar(Side::Right, cx))
                     .child(self.render_right_header(cx))
-                    .when(self.tabs.right.len() > 1, |d| d.child(self.render_tab_bar(Side::Right, cx)))
-                    .child(self.render_right_tables(cx))
                     .child(div().flex_1().min_h_0().child(side))
                     .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| this.focus_side(Side::Right, cx))),
             )
@@ -972,92 +819,67 @@ impl DataView {
         self.sync_tabs(window, cx);
     }
 
-    /// The right module's header: where its table is, the table, and the
-    /// channel picker, follow, swap and close.
+    /// The right pane's header: its connection and table, each with a list
+    /// to switch, then follow, swap and close.
     fn render_right_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let right = self.tabs.right_active.clone();
         let path = right.as_ref().and_then(|t| catalog::locate(&self.catalog, t));
-        let (env, place, read_only) = match &path {
-            Some(p) => (
-                env_color(p.connection.environment),
-                format!("{} / {} / {}", p.connection.name(), p.database.label, p.schema.label),
-                p.connection.read_only(),
-            ),
-            None => (FAINT, right.as_ref().map(|t| t.schema.clone()).unwrap_or_default(), false),
+        let read_only = path.as_ref().is_some_and(|p| p.connection.read_only());
+        let crumbs = path.as_ref().map(|p| {
+            let here = p.connection.name();
+            let connections = self.connection_options(here, |name| first_table_of(&self.catalog, name).map(CrumbAction::Right));
+            let tables = catalog::schema_tables(p.schema)
+                .into_iter()
+                // The left pane's table is already on screen.
+                .filter(|e| !e.vector && *e.table != self.tabs.left_active)
+                .map(|e| CrumbOption {
+                    label: e.table.name.clone(),
+                    meta: e.node.meta.clone(),
+                    dot: None,
+                    selected: right.as_ref() == Some(e.table),
+                    action: CrumbAction::Right(e.table.clone()),
+                })
+                .collect();
+            vec![
+                Crumb {
+                    kind: "Connection",
+                    label: here.to_string(),
+                    options: connections,
+                },
+                Crumb {
+                    kind: "Table",
+                    label: right.as_ref().map(|t| t.name.clone()).unwrap_or_default(),
+                    options: tables,
+                },
+            ]
+        });
+        let title = match crumbs {
+            Some(crumbs) => self.render_path(vec![Popup::RightConnection, Popup::RightTable], crumbs, cx),
+            None => heading(right.as_ref().map(|t| t.name.clone()).unwrap_or_default(), 13.5).px(px(6.)).into_any_element(),
         };
-        let here = path.as_ref().map(|p| p.connection.name().to_string());
         let count = self.side.as_ref().map(|s| s.read(cx).count_label()).unwrap_or_default();
         let linkable = right.as_ref().is_some_and(|r| self.link(r).is_some());
-        let channels: Vec<AnyElement> = catalog::connections(&self.catalog)
-            .iter()
-            .map(|conn| {
-                let name = conn.name().to_string();
-                let on = here.as_deref() == Some(name.as_str());
-                let first = first_table_of(&self.catalog, &name);
-                div()
-                    .id(SharedString::from(format!("right-channel-{name}")))
-                    .h(px(24.))
-                    .px(px(9.))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(12.))
-                    .cursor_pointer()
-                    .font_family(mono())
-                    .text_size(px(10.5))
-                    .bg(if on { c(SEG_ON) } else { ca(0) })
-                    .text_color(c(if on { 0xFFFFFF } else { MUTED }))
-                    .when(!on, |d| d.hover(|s| s.text_color(c(STRONG))))
-                    .child(led(env_color(conn.environment), 6.))
-                    .child(name.to_uppercase())
-                    .when_some(first.filter(|_| !on), |d, table| {
-                        d.on_click(cx.listener(move |this, _, window, cx| this.replace_right(table.clone(), window, cx)))
-                    })
-                    .into_any_element()
-            })
-            .collect();
         div()
             .flex()
             .flex_none()
             .items_center()
             .gap(px(10.))
-            .px(px(14.))
-            .py(px(7.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .min_w_0()
-                    .child(led(env, 7.))
-                    .child(lab(format!("{place} /")).min_w_0().flex_shrink(1.).truncate())
-                    .when(read_only, |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
-                    .child(title_text(right.map(|t| t.name).unwrap_or_default()).px_0().flex_none())
-                    .child(div().flex_none().child(mono_text(count, 11., SUBTLE))),
-            )
-            .child(div().ml_auto())
+            .h(px(BAR_H))
+            .pl(px(PAD - 6.))
+            .pr(px(10.))
+            .child(title)
+            .child(text(count, 12.5, SUBTLE).min_w_0().truncate())
+            .when(read_only, |d| d.child(icon(IconName::Lock, 12., SUBTLE)))
+            .child(div().flex_1())
             .when(linkable, |d| {
                 let on = self.follow;
                 d.child(
-                    div()
-                        .id("follow")
-                        .flex()
-                        .flex_none()
-                        .items_center()
-                        .gap(px(6.))
-                        .h(px(28.))
-                        .px(px(10.))
-                        .rounded(px(14.))
-                        .cursor_pointer()
-                        .bg(if on { ca(ACCENT_WASH) } else { c(WELL) })
-                        .text_color(c(if on { ACCENT_SOFT } else { MUTED }))
-                        .font_family(mono())
-                        .text_size(px(10.5))
-                        .hover(|s| s.text_color(c(STRONG)))
+                    seg_box("follow", false)
+                        .h(px(26.))
+                        .border_color(if on { ca(ACCENT_EDGE) } else { c(LINE) })
+                        .when(on, |d| d.bg(ca(ACCENT_WASH)).text_color(c(ACCENT_SOFT)))
                         .child(Icon::new(IconName::Link).size(px(12.)))
-                        .child("FOLLOW")
+                        .child("Follow selection")
                         .tooltip(tip("Filter by the row selected in the left pane"))
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.follow = !this.follow;
@@ -1066,64 +888,25 @@ impl DataView {
                         })),
                 )
             })
-            .child(seg_group().children(channels))
             .child(
-                icon_btn("swap-panes", IconName::ArrowLeftRight)
-                    .tooltip(tip("Swap panes"))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.tabs.swap();
-                        this.sync_tabs(window, cx);
-                    })),
-            )
-            .child(
-                icon_btn("close-pane", IconName::X)
-                    .tooltip(tip("Close split  ⌘\\"))
-                    .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
-            )
-    }
-
-    /// The right table's schema, one chip per table.
-    fn render_right_tables(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let right = self.tabs.right_active.clone();
-        let tables: Vec<(TableRef, bool)> = right
-            .as_ref()
-            .and_then(|t| catalog::locate(&self.catalog, t))
-            .map(|p| catalog::schema_tables(p.schema).into_iter().map(|e| (e.table.clone(), e.vector)).collect())
-            .unwrap_or_default();
-        div()
-            .id("right-tables")
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(4.))
-            .px(px(12.))
-            .py(px(5.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
-            .overflow_x_scroll()
-            .children(tables.into_iter().filter(|(_, vector)| !vector).map(|(table, _)| {
-                let on = right.as_ref() == Some(&table);
-                let left = table == self.tabs.left_active;
                 div()
-                    .id(SharedString::from(format!("right-table-{}", table.name)))
-                    .flex_none()
-                    .h(px(24.))
-                    .px(px(9.))
                     .flex()
-                    .items_center()
-                    .rounded(px(12.))
-                    .font_family(mono())
-                    .text_size(px(11.5))
-                    .bg(if on { c(SEG_ON) } else { ca(0) })
-                    .text_color(c(if on { 0xFFFFFF } else if left { FAINT } else { MUTED }))
-                    .child(table.name.clone())
-                    .when(left, |d| d.tooltip(tip("Open on the left")))
-                    .when(!on && !left, |d| {
-                        d.cursor_pointer()
-                            .hover(|s| s.bg(c(WELL)).text_color(c(STRONG)))
-                            .on_click(cx.listener(move |this, _, window, cx| this.replace_right(table.clone(), window, cx)))
-                    })
-            }))
+                    .flex_none()
+                    .gap(px(2.))
+                    .child(
+                        icon_btn("swap-panes", IconName::ArrowLeftRight)
+                            .tooltip(tip("Swap panes"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.tabs.swap();
+                                this.sync_tabs(window, cx);
+                            })),
+                    )
+                    .child(
+                        icon_btn("close-pane", IconName::X)
+                            .tooltip(tip("Close the split view  ⌘\\"))
+                            .on_click(cx.listener(|this, _, window, cx| this.toggle_split(window, cx))),
+                    ),
+            )
     }
 }
 
@@ -1140,27 +923,9 @@ fn first_table_of(nodes: &[strata_core::catalog::CatalogNode], name: &str) -> Op
 
 /// `panel` floating below its anchor, painted above the rest of the screen.
 fn floating(panel: Div, corner: Anchor) -> impl IntoElement {
-    let holder = div().absolute().top(px(32.));
+    let holder = div().absolute().top(px(30.));
     let holder = if corner == Anchor::TopRight { holder.right_0() } else { holder.left_0() };
-    holder.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(panel)).with_priority(1))
-}
-
-/// A 24px icon button of a tab bar; `on` keeps it lit.
-fn pane_icon_btn(id: &'static str, ic: IconName, on: bool) -> Stateful<Div> {
-    div()
-        .id(id)
-        .self_center()
-        .size(px(24.))
-        .flex()
-        .flex_none()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .cursor_pointer()
-        .bg(if on { c(CHIP_HOVER) } else { ca(0) })
-        .text_color(c(if on { STRONG } else { SUBTLE }))
-        .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
-        .child(Icon::new(ic).size(px(14.)))
+    holder.child(deferred(anchored().anchor(corner).snap_to_window_with_margin(px(8.)).child(appear(panel, "popover"))).with_priority(1))
 }
 
 /// The 18px move / close buttons inside a tab.
@@ -1171,30 +936,9 @@ fn tab_btn(id: SharedString, ic: IconName) -> Stateful<Div> {
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(5.))
-        .cursor_pointer()
-        .text_color(c(SUBTLE))
-        .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
-        .child(Icon::new(ic).size(px(12.)))
-}
-
-/// A 28px outlined square button of the header.
-fn chip_btn(id: &'static str) -> Stateful<Div> {
-    div()
-        .id(id)
-        .size(px(28.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .border_1()
-        .border_color(c(LINE))
         .rounded(px(6.))
         .cursor_pointer()
-        .text_color(c(CELL))
-        .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
-}
-
-/// The table name as the header's title, before the catalog is loaded.
-fn title_text(name: String) -> Div {
-    div().px(px(5.)).font_family(mono()).text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(name)
+        .text_color(c(SUBTLE))
+        .hover(|s| s.bg(c(LINE)).text_color(c(STRONG)))
+        .child(Icon::new(ic).size(px(12.)))
 }

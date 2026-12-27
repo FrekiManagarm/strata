@@ -1,10 +1,10 @@
 //! The connection screen, to add a connection or edit a saved one.
 //!
-//! Left: the engine, where the server is (a URL, or its parts in fields,
-//! with the servers found on this machine), the network (TLS and SSH
-//! tunnel), then the rarer settings: password command, project, color and
-//! statement timeout. Right: the channel it makes, its name, environment,
-//! read-only switch and agent access, and the checks of a connection test.
+//! Left: where the server is (a URL, or its parts in fields, with the
+//! servers found on this machine), the network (TLS and SSH tunnel), then
+//! the rarer settings: password command, project, color and statement
+//! timeout. Right: its name, environment, read-only switch and agent
+//! access, and the checks of a connection test.
 
 use std::time::Duration;
 
@@ -31,7 +31,7 @@ pub enum ConnectionEvent {
     Saved { name: String, renamed_from: Option<String> },
     /// The connection was deleted from its edit screen.
     Deleted(String),
-    /// "Open the channel" after saving: show that connection.
+    /// "Open" after saving: show that connection.
     Open(String),
     Dismiss,
 }
@@ -51,6 +51,9 @@ enum TestState {
     /// `step` indexes [`STEPS`]: the one the error points at.
     Failed { step: usize, message: String },
 }
+
+/// Side padding of the form.
+const FORM_PAD: f32 = 24.;
 
 /// The steps of a connection test, as the checks list them.
 const STEPS: [&str; 4] = ["Resolve host", "Open TCP connection", "Authenticate", "Read server version"];
@@ -115,7 +118,7 @@ pub struct ConnectionView {
     url_password: bool,
     /// The `sslmode` last read in the URL.
     url_ssl_mode: Option<SslMode>,
-    /// Names of the saved connections, in channel order.
+    /// Names of the saved connections, in the sidebar's order.
     channels: Vec<String>,
     /// Servers found on this machine; `None` while still looking.
     found: Option<Vec<LocalServer>>,
@@ -126,7 +129,7 @@ pub struct ConnectionView {
     agent_access: Access,
     /// Editing: the access already saved.
     saved_access: Access,
-    /// Tint of the line under its channel. `None`: the environment's.
+    /// Color of its mark in the sidebar. `None`: the environment's.
     color: Option<ConnectionColor>,
     /// Reach the database through an SSH bastion.
     ssh: bool,
@@ -199,12 +202,20 @@ impl ConnectionView {
         this
     }
 
+    /// The saved connection being edited, by its current name.
+    pub fn edited(&self) -> Option<&str> {
+        match (&self.saved, &self.mode) {
+            (Some(name), _) | (None, Mode::Edit(name)) => Some(name),
+            (None, Mode::New) => None,
+        }
+    }
+
     /// Whether it adds a connection rather than editing one.
     pub fn is_new(&self) -> bool {
         self.mode == Mode::New
     }
 
-    /// Tell it which connections have a channel, in order.
+    /// Tell it which connections are saved, in order.
     pub fn set_channels(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
         self.channels = names;
         cx.notify();
@@ -374,7 +385,7 @@ impl ConnectionView {
         }
     }
 
-    /// The shortcut of its channel, when it has one: `⌃3`.
+    /// Its shortcut, when it has one: `⌃3`.
     fn channel_key(&self) -> Option<String> {
         let name = match (&self.saved, &self.mode) {
             (Some(name), _) | (None, Mode::Edit(name)) => Some(name),
@@ -696,73 +707,21 @@ impl ConnectionView {
     // ------------------------------------------------------------ rendering
 
     fn render_header(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let what = match &self.mode {
-            Mode::New => "NEW CONNECTION".to_string(),
-            Mode::Edit(_) => "EDIT CONNECTION".to_string(),
+        let title = match &self.mode {
+            Mode::New => "New connection".to_string(),
+            Mode::Edit(name) => name.clone(),
         };
-        let place = match (&self.mode, self.channel_key()) {
-            (Mode::Edit(name), _) => name.clone(),
-            (Mode::New, Some(key)) => format!("goes to {key}"),
-            (Mode::New, None) => String::new(),
-        };
-        div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .gap(px(12.))
-            .px(px(24.))
-            .py(px(16.))
-            .border_b_1()
-            .border_color(c(DIVIDER))
-            .child(led(ACCENT, 8.))
-            .child(mono_text(what, 13., STRONG).font_weight(FontWeight::SEMIBOLD))
-            .child(lab(place).flex_shrink_1().truncate())
+        pane_header()
+            .px(px(FORM_PAD))
+            .pr(px(10.))
+            .child(screen_title(Engine::Postgres.label(), title))
+            .child(div().flex_1())
             .child(
-                div()
-                    .id("conn-close")
-                    .ml_auto()
-                    .flex_none()
-                    .cursor_pointer()
-                    .font_family(mono())
-                    .text_size(px(11.))
-                    .text_color(c(MUTED))
-                    .hover(|s| s.text_color(c(STRONG)))
-                    .child(if self.saved.is_some() { "ESC · CLOSE" } else { "ESC · CANCEL" })
+                icon_btn("conn-close", IconName::X)
                     .test_support()
+                    .tooltip(tip("Close  Esc"))
                     .on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))),
             )
-    }
-
-    fn render_engines(&self) -> impl IntoElement {
-        div().flex().flex_col().gap(px(8.)).child(lab("1 · Engine")).child(div().flex().gap(px(8.)).children(Engine::ALL.into_iter().map(
-            |engine| {
-                let on = engine == Engine::Postgres;
-                div()
-                    .flex_auto()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(52.))
-                    .px(px(14.))
-                    .rounded(px(12.))
-                    .bg(c(if on { INK } else { WELL }))
-                    .when(!on, |d| d.border_1().border_color(c(LINE)))
-                    .child(led(if on { ACCENT } else { 0xC4C4BD }, 8.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(13.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(c(if on { 0xFFFFFF } else { SUBTLE }))
-                            .child(engine.label()),
-                    )
-                    .child(
-                        mono_text(if engine.available() { "FULL" } else { "SOON" }, 9.5, if on { 0xB5B5AF } else { CAPTION }).ml_auto().flex_none(),
-                    )
-            },
-        )))
     }
 
     fn render_where(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -771,18 +730,19 @@ impl ConnectionView {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .child(lab("2 · Where"))
+                    .gap(px(6.))
+                    .h(px(28.))
+                    .child(heading("Server", 13.))
                     .child(div().flex_1())
                     .when(has_host, |d| {
                         d.child(
                             icon_btn("copy-url", IconName::Copy)
-                                .tooltip(tip("Copy the URL (without the password)"))
+                                .tooltip(tip("Copy the URL, without the password"))
                                 .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
                         )
                     })
@@ -801,7 +761,7 @@ impl ConnectionView {
                     ),
             )
             .child(if self.by_url { self.render_url(cx) } else { self.render_fields(cx) })
-            .children(self.note.clone().map(|n| text(n, 12., ACCENT2)))
+            .children(self.note.clone().map(|n| text(n, 12.5, MUTED)))
             .when(self.is_new(), |d| d.child(self.render_found(cx)))
     }
 
@@ -815,8 +775,8 @@ impl ConnectionView {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
-            .child(div().flex().child(url_field(&self.url, "conn-url", 52., wrong.is_some() || refused)))
+            .gap(px(8.))
+            .child(div().flex().child(url_field(&self.url, "conn-url", 34., wrong.is_some() || refused)))
             .children(wrong.map(|e| text(e, 12.5, RED_SOFT)))
             .when(parsed, |d| {
                 let port = self.value(&f.port, cx);
@@ -824,14 +784,14 @@ impl ConnectionView {
                     div()
                         .flex()
                         .flex_wrap()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(plug::fact("host", self.value(&f.host, cx)))
-                        .child(plug::fact("port", port))
-                        .child(plug::fact("db", self.value(&f.database, cx)))
-                        .child(plug::fact("user", self.value(&f.user, cx)))
-                        .when(password, |d| d.child(plug::fact("password", "to the keychain")))
-                        .child(text("Engine set from the scheme.", 12., CAPTION).ml(px(4.))),
+                        .items_baseline()
+                        .gap_x(px(14.))
+                        .gap_y(px(4.))
+                        .child(plug::fact("Host", self.value(&f.host, cx)))
+                        .child(plug::fact("Port", port))
+                        .child(plug::fact("Database", self.value(&f.database, cx)))
+                        .child(plug::fact("User", self.value(&f.user, cx)))
+                        .when(password, |d| d.child(text("Password saved to the keychain", 12., SUBTLE))),
                 )
             })
             .into_any_element()
@@ -843,13 +803,13 @@ impl ConnectionView {
         div()
             .flex()
             .flex_col()
-            .gap(px(10.))
+            .gap(px(12.))
             .child(
                 div()
                     .flex()
                     .gap(px(10.))
                     .child(labelled("Host", field(&f.host, "conn-host").when(no_host, |i| i.border_color(c(RED)))).flex_1())
-                    .child(labelled("Port", field(&f.port, "conn-port")).w(px(110.)))
+                    .child(labelled("Port", field(&f.port, "conn-port")).w(px(90.)))
                     .child(labelled("Database", field(&f.database, "conn-database")).w(relative(0.32))),
             )
             .child(
@@ -857,7 +817,7 @@ impl ConnectionView {
                     .flex()
                     .gap(px(10.))
                     .child(labelled("User", field(&f.user, "conn-user")).flex_1())
-                    .child(labelled("Password · saved to the keychain", field(&f.password, "conn-password")).flex_1()),
+                    .child(labelled("Password (saved to the keychain)", field(&f.password, "conn-password")).flex_1()),
             )
             .into_any_element()
     }
@@ -865,16 +825,16 @@ impl ConnectionView {
     fn render_found(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (host, port) = (self.value(&self.fields.host, cx), self.value(&self.fields.port, cx));
         let note = match &self.found {
-            None => "Looking…",
-            Some(found) if found.is_empty() => "No PostgreSQL server is running here.",
-            Some(_) => "Containers and open ports only, never .env files.",
+            None => Some("Looking for servers on this machine…"),
+            Some(found) if found.is_empty() => Some("No PostgreSQL server is running on this machine."),
+            Some(_) => None,
         };
         div()
             .flex()
             .flex_wrap()
             .items_center()
             .gap(px(6.))
-            .child(lab("On this machine").mr(px(4.)))
+            .when(note.is_none(), |d| d.child(text("On this machine", 12.5, SUBTLE).mr(px(2.))))
             .children(self.found.iter().flatten().enumerate().map(|(i, server)| {
                 let on = host == "localhost" && port == server.port.to_string();
                 let picked = server.clone();
@@ -882,20 +842,22 @@ impl ConnectionView {
                     .id(("found", i))
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .h(px(30.))
-                    .px(px(12.))
-                    .rounded(px(15.))
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(9.))
+                    .rounded(px(8.))
                     .border_1()
-                    .border_color(c(if on { INK } else { BORDER }))
+                    .border_color(c(if on { FAINT } else { LINE }))
                     .cursor_pointer()
-                    .when(!on, |d| d.hover(|s| s.border_color(c(FAINT))))
-                    .child(led(GREEN, 6.))
-                    .child(mono_text(plug::server_name(server), 11.5, STRONG).font_weight(FontWeight::SEMIBOLD))
-                    .child(mono_text(format!("{} · :{}", plug::server_kind(server), server.port), 10.5, CAPTION))
+                    .when(on, |d| d.bg(c(ITEM_SEL)))
+                    .when(!on, |d| d.hover(|s| s.bg(c(HOVER))))
+                    .child(icon(if server.from_docker { IconName::Container } else { IconName::Server }, 13., SUBTLE))
+                    .child(text(plug::server_name(server), 12.5, STRONG))
+                    .when(server.from_docker, |d| d.child(text(server.port.to_string(), 12., SUBTLE)))
+                    .tooltip(tip(format!("{}, localhost:{}", plug::server_kind(server), server.port)))
                     .on_click(cx.listener(move |this, _, window, cx| this.pick_found(picked.clone(), window, cx)))
             }))
-            .child(text(note, 11.5, CAPTION).ml(px(4.)))
+            .children(note.map(|n| text(n, 12.5, SUBTLE)))
     }
 
     fn render_network(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -926,22 +888,29 @@ impl ConnectionView {
             .flex()
             .flex_col()
             .gap(px(12.))
-            .child(lab("3 · Network"))
+            .child(heading("Network", 13.))
             .child(
-                option_row("SSL")
-                    .flex_wrap()
-                    .child(seg_group().children(modes))
-                    .child(text(note, 12., if safe { CAPTION } else { RED_SOFT })),
+                option_row("Encryption").child(
+                    div()
+                        .flex()
+                        .flex_1()
+                        .min_w_0()
+                        .flex_wrap()
+                        .items_center()
+                        .gap_x(px(12.))
+                        .gap_y(px(6.))
+                        .child(seg_group().children(modes))
+                        .child(text(note, 12.5, if safe { SUBTLE } else { RED_SOFT })),
+                ),
             )
             .child(
-                option_row("SSH")
+                option_row("SSH tunnel")
                     .child(Switch::new("ssh").checked(self.ssh).on_click(cx.listener(|this, on: &bool, _, cx| {
                         this.ssh = *on;
                         this.test = TestState::Idle;
                         cx.notify();
                     })))
-                    .child(lab(if self.ssh { "Tunnel on" } else { "Tunnel off" }))
-                    .when(!self.ssh, |d| d.child(text("Reach the database through a bastion host.", 12., CAPTION))),
+                    .child(text("Reach the database through a bastion host.", 12.5, SUBTLE)),
             )
             .when(self.ssh, |d| {
                 d.child(
@@ -953,9 +922,9 @@ impl ConnectionView {
                         .child(labelled("Private key", field(&f.ssh_key, "conn-ssh-key")).flex_1()),
                 )
                 .child(option_row("").child(text(
-                    "Empty key: the keys of ssh-agent. The bastion must already be in ~/.ssh/known_hosts.",
-                    12.,
-                    CAPTION,
+                    "Leave the key empty to use ssh-agent. The bastion must already be in ~/.ssh/known_hosts.",
+                    12.5,
+                    SUBTLE,
                 )))
             })
     }
@@ -975,8 +944,8 @@ impl ConnectionView {
         if !self.value(&f.timeout, cx).is_empty() {
             set.push("statement timeout");
         }
-        let summary = if set.is_empty() { "password command, project, color, timeout".to_string() } else { format!("{} set", set.join(", ")) };
-        let row = |label: &'static str| option_row("").child(text(label, 12.5, MUTED).w(px(130.)).flex_none());
+        let summary = if set.is_empty() { "Password command, project, color, timeout".to_string() } else { format!("{} set", set.join(", ")) };
+        let row = option_row;
         div()
             .flex()
             .flex_col()
@@ -986,11 +955,11 @@ impl ConnectionView {
                     .id("advanced")
                     .flex()
                     .items_center()
-                    .gap(px(8.))
+                    .gap(px(6.))
                     .cursor_pointer()
-                    .child(icon(if self.advanced { IconName::ChevronDown } else { IconName::ChevronRight }, 12., MUTED))
-                    .child(lab("More settings"))
-                    .child(text(summary, 12., CAPTION))
+                    .child(heading("More settings", 13.))
+                    .child(icon(if self.advanced { IconName::ChevronDown } else { IconName::ChevronRight }, 13., SUBTLE))
+                    .when(!self.advanced, |d| d.child(text(summary, 12.5, SUBTLE).ml(px(4.)).min_w_0().truncate()))
                     .test_support()
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.advanced = !this.advanced;
@@ -1003,19 +972,19 @@ impl ConnectionView {
                         d.child(
                             row("Expires after")
                                 .child(div().w(px(110.)).child(field(&f.command_expiry, "conn-expiry").suffix(text("s", 12., SUBTLE))))
-                                .child(text("Its password stays in memory this long. 0 runs it at every login.", 12., CAPTION)),
+                                .child(text("Its password stays in memory this long. 0 runs it at every login.", 12.5, SUBTLE)),
                         )
                     })
                     .child(
                         row("Project")
                             .child(div().w(px(200.)).child(field(&f.project, "conn-project")))
-                            .child(text("Groups it in the switchboard.", 12., CAPTION)),
+                            .child(text("Groups related connections.", 12.5, SUBTLE)),
                     )
-                    .child(row("Color").child(self.render_swatches(cx)).child(text("Tints the line under its channel.", 12., CAPTION)))
+                    .child(row("Color").child(self.render_swatches(cx)))
                     .child(
                         row("Statement timeout")
                             .child(div().w(px(110.)).child(field(&f.timeout, "conn-timeout").suffix(text("s", 12., SUBTLE))))
-                            .child(text("Cancels longer queries on the server.", 12., CAPTION)),
+                            .child(text("Cancels longer queries on the server.", 12.5, SUBTLE)),
                     )
             })
     }
@@ -1062,11 +1031,10 @@ impl ConnectionView {
         let editing = self.editing();
         let can_delete = editing && !self.loading && !self.drafts_pending;
         let ready = !self.loading && !self.saving && self.address_problem(cx).is_none();
-        let save = match self.channel_key() {
-            _ if self.saving => "Saving…".to_string(),
-            _ if editing => "Save changes  ⌘↵".to_string(),
-            Some(key) => format!("Plug into {key}  ⌘↵"),
-            None => "Plug in  ⌘↵".to_string(),
+        let save = match (self.saving, editing) {
+            (true, _) => "Saving…",
+            (_, true) => "Save changes",
+            (_, false) => "Save and connect",
         };
         let testing = matches!(self.test, TestState::Testing);
         footer_bar()
@@ -1084,21 +1052,17 @@ impl ConnectionView {
                         })),
                 )
             })
-            .when(!editing && self.by_url, |d| d.child(text("↵ in the URL field runs the checks.", 12.5, CAPTION).min_w_0().truncate()))
             .child(div().flex_1())
             .when(editing, |d| {
-                d.child(btn("conn-cancel", "Cancel").h(px(42.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
+                d.child(btn("conn-cancel", "Cancel").on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss))))
             })
             .child(
-                btn("test-conn", if testing { "Testing…" } else { "Test" })
-                    .h(px(42.))
-                    .px(px(16.))
+                btn("test-conn", if testing { "Testing…" } else { "Test connection" })
                     .on_click(cx.listener(|this, _, _, cx| this.test_connection(cx))),
             )
             .child(
                 btn_primary("conn-save", save)
-                    .h(px(42.))
-                    .px(px(18.))
+                    .tooltip("⌘↵")
                     .opacity(if ready { 1. } else { 0.5 })
                     .on_click(cx.listener(|this, _, _, cx| this.save(cx))),
             )
@@ -1111,22 +1075,20 @@ impl ConnectionView {
         let done = match (&self.renamed_from, self.channel_key()) {
             (Some(old), _) => format!("“{old}” is now “{name}”."),
             _ if self.editing() => format!("{name} is updated. New sessions use these settings."),
-            (_, Some(key)) => format!("{name} is on {key}{read_only}."),
-            (_, None) => format!("{name} is plugged in{read_only}."),
+            (_, Some(key)) => format!("{name} is saved{read_only}. Press {key} to open it."),
+            (_, None) => format!("{name} is saved{read_only}."),
         };
         let open = name.to_string();
         footer_bar()
-            .child(led(GREEN, 8.))
-            .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(done))
+            .child(icon(IconName::CircleCheck, 15., GREEN_SOFT))
+            .child(text(done, 13., STRONG).flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM))
             .child(if self.editing() {
-                btn("conn-done", "Done").h(px(42.)).px(px(16.)).on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))
+                btn("conn-done", "Done").on_click(cx.listener(|_, _, _, cx| cx.emit(ConnectionEvent::Dismiss)))
             } else {
-                btn("conn-another", "Add another").h(px(42.)).px(px(16.)).on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
+                btn("conn-another", "Add another").on_click(cx.listener(|this, _, window, cx| this.reset(window, cx)))
             })
             .child(
-                ink_btn("conn-open", "Open the channel")
-                    .h(px(42.))
-                    .px(px(18.))
+                btn_primary("conn-open", "Open")
                     .on_click(cx.listener(move |_, _, _, cx| cx.emit(ConnectionEvent::Open(open.clone())))),
             )
             .into_any_element()
@@ -1140,39 +1102,35 @@ impl ConnectionView {
         };
         footer_bar()
             .bg(ca(RED << 8 | 0x0F))
+            .rounded_b(px(PANE_CORNER))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(2.))
                     .min_w_0()
-                    .child(text(format!("Delete “{name}”?"), 12.5, STRONG).font_weight(FontWeight::MEDIUM))
-                    .child(text("Its settings and saved password are removed. The database itself is untouched.", 11.5, MUTED)),
+                    .child(text(format!("Delete “{name}”?"), 13., STRONG).font_weight(FontWeight::MEDIUM))
+                    .child(text("Its settings and saved password are removed. The database itself is untouched.", 12.5, MUTED)),
             )
             .child(
                 div()
                     .ml_auto()
                     .flex()
                     .gap(px(8.))
-                    .child(btn("conn-delete-cancel", "Keep it").h(px(32.)).on_click(cx.listener(|this, _, _, cx| {
+                    .child(btn("conn-delete-cancel", "Cancel").on_click(cx.listener(|this, _, _, cx| {
                         this.confirm_delete = false;
                         cx.notify();
                     })))
                     .child(
                         btn_danger("conn-delete-confirm", if self.deleting { "Deleting…" } else { "Delete" })
-                            .h(px(32.))
                             .on_click(cx.listener(|this, _, _, cx| this.delete(cx))),
                     ),
             )
             .into_any_element()
     }
 
-    /// The connection as its channel will sit in the header band, and its
-    /// name.
-    fn render_preview(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let env = self.environment(cx);
-        let db = self.value(&self.fields.database, cx);
-        let sub = format!("{} · {}", if db.is_empty() { "database" } else { &db }, Engine::Postgres.label());
+    /// Its name, and how its line will look in the sidebar.
+    fn render_name(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let name: AnyElement = if self.editing() && self.drafts_pending {
             // Renaming would strand the drafts on its open tables.
             div()
@@ -1180,63 +1138,41 @@ impl ConnectionView {
                 .flex_col()
                 .gap(px(2.))
                 .child(text(self.display_name(cx), 13., STRONG))
-                .child(text("Apply or cancel its drafts to rename it.", 12., CAPTION))
+                .child(text("Apply or discard its drafts to rename it.", 12.5, SUBTLE))
                 .into_any_element()
         } else {
-            field(&self.fields.name, "conn-name").into_any_element()
+            field(&self.fields.name, "conn-name").font_family(sans()).text_size(px(13.)).into_any_element()
         };
-        panel_section()
-            .child(lab("Your channel will look like this"))
-            .child(
-                div().flex().items_center().h(px(52.)).px(px(10.)).rounded(px(12.)).bg(c(0xDCDCD7)).child(
-                    div()
-                        .relative()
-                        .flex()
-                        .min_w_0()
-                        .items_center()
-                        .gap(px(8.))
-                        .h(px(30.))
-                        .pl(px(10.))
-                        .pr(px(6.))
-                        .rounded(px(8.))
-                        .bg(c(PANEL))
-                        .border_1()
-                        .border_color(c(CONTROL))
-                        .children(self.color.map(|color| {
-                            div().absolute().left(px(10.)).right(px(10.)).bottom_0().h(px(2.)).rounded(px(2.)).bg(c(connection_color(color)))
-                        }))
-                        .child(led(env_color(env), 7.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(c(STRONG))
-                                .child(self.display_name(cx)),
-                        )
-                        .child(mono_text(sub, 10.5, CAPTION).min_w_0().truncate())
-                        .when(self.is_read_only(cx), |d| d.child(icon(IconName::Lock, 11., SUBTLE)))
-                        .children(self.channel_key().map(kbd)),
-                ),
+        panel_section().child(labelled("Name", name)).when(self.is_new(), |d| {
+            d.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(text("Shown as", 12.5, SUBTLE).flex_none())
+                    .child(led(env_color(self.environment(cx)), 8.))
+                    .child(text(self.display_name(cx), 13., STRONG).min_w_0().truncate())
+                    .when(self.is_read_only(cx), |d| d.child(icon(IconName::Lock, 12., DIM)))
+                    .child(div().flex_1())
+                    .children(self.channel_key().map(kbd)),
             )
-            .child(labelled("Name", name))
+        })
     }
 
     /// Environment, read-only and agent access.
     fn render_safety(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let env = self.environment(cx);
         let note = match (self.environment, self.guessed_environment(cx)) {
-            (Some(_), _) => "set by you",
-            (None, Some(_)) => "guessed from the host",
-            (None, None) => "nothing says which: treated as prod",
+            (Some(_), _) => "",
+            (None, Some(_)) => "Guessed from the host",
+            (None, None) => "Unknown, treated as production",
         };
         let envs: Vec<_> = Environment::ALL
             .into_iter()
             .map(|e| {
                 seg_box(SharedString::from(format!("env-{}", e.tag())), e == env)
-                    .child(led(env_color(e), 6.))
-                    .child(e.tag().to_uppercase())
+                    .child(led(env_color(e), 7.))
+                    .child(e.label())
                     .test_support()
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.environment = Some(e);
@@ -1247,9 +1183,9 @@ impl ConnectionView {
         let forced = env.forces_read_only();
         let read_only = self.is_read_only(cx);
         let read_only_note = match (forced, read_only) {
-            (true, _) => "Enforced: Strata never writes to a prod database.",
-            (false, true) => "No changes possible from Strata.",
-            (false, false) => "Writes go through a draft you review.",
+            (true, _) => "Always on for production.",
+            (false, true) => "Strata can't change anything.",
+            (false, false) => "Changes go through a draft you review.",
         };
         let access = self.agents(cx);
         let levels: Vec<_> = Access::ALL
@@ -1275,24 +1211,27 @@ impl ConnectionView {
         let access_note = match access {
             Access::None => "Agents can't see this database.",
             Access::Read => "Agents can read it, never change it.",
-            Access::Draft => "Agents can read it and propose drafts you review.",
+            Access::Draft => "Agents can read it and propose changes you review.",
         };
+        let hint = |s: &'static str| text(s, 12.5, SUBTLE);
         panel_section()
-            .gap(px(14.))
+            .gap(px(18.))
             .child(
                 div()
                     .flex()
                     .flex_col()
                     .items_start()
                     .gap(px(6.))
-                    .child(div().flex().gap(px(6.)).items_baseline().child(lab("Environment ·")).child(mono_text(note, 10.5, SUBTLE)))
-                    .child(seg_group().children(envs)),
+                    .child(lab("Environment"))
+                    .child(seg_group().children(envs))
+                    .when(!note.is_empty(), |d| d.child(hint(note))),
             )
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(12.))
+                    .child(div().flex_1().min_w_0().flex().flex_col().gap(px(1.)).child(text("Read-only", 13., STRONG)).child(hint(read_only_note)))
                     .child(
                         div().flex_none().opacity(if forced { 0.6 } else { 1. }).child(Switch::new("read-only").checked(read_only).on_click(
                             cx.listener(move |this, on: &bool, _, cx| {
@@ -1302,14 +1241,6 @@ impl ConnectionView {
                                 }
                             }),
                         )),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(lab(if read_only { "Read-only · on" } else { "Read-only · off" }))
-                            .child(text(read_only_note, 12., 0x45453F)),
                     ),
             )
             .child(
@@ -1318,9 +1249,9 @@ impl ConnectionView {
                     .flex_col()
                     .items_start()
                     .gap(px(6.))
-                    .child(lab("Agent access over MCP"))
+                    .child(lab("Agent access"))
                     .child(seg_group().children(levels))
-                    .child(text(access_note, 12., 0x45453F)),
+                    .child(hint(access_note)),
             )
     }
 
@@ -1351,7 +1282,7 @@ impl ConnectionView {
             },
         });
         if let TestState::Ok(info) = &self.test {
-            metas[3] = format!("{} · {} ms", info.version, info.latency_ms);
+            metas[3] = format!("{}, {} ms", info.version, info.latency_ms);
         }
         std::array::from_fn(|i| {
             let shown = matches!(states[i], Step::Done | Step::Failed);
@@ -1361,10 +1292,10 @@ impl ConnectionView {
 
     fn render_checks(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let (head, color) = match &self.test {
-            TestState::Idle => ("Not tested yet", CAPTION),
-            TestState::Testing => ("Testing…", CAPTION),
+            TestState::Idle => ("Not tested yet", SUBTLE),
+            TestState::Testing => ("Testing…", SUBTLE),
             TestState::Ok(_) => ("All checks passed", GREEN_SOFT),
-            TestState::Failed { .. } => ("Cannot connect yet", RED_SOFT),
+            TestState::Failed { .. } => ("Can't connect", RED_SOFT),
         };
         let spin = !cx.reduce_motion();
         let idle = matches!(self.test, TestState::Idle);
@@ -1375,72 +1306,47 @@ impl ConnectionView {
                 .into_iter()
                 .enumerate()
                 .map(|(i, (state, meta))| {
-                    let (fg, bg) = match state {
-                        Step::Done => (GREEN_SOFT, 0xEAF6EE),
-                        Step::Failed => (RED_SOFT, 0xFDECEA),
-                        Step::Running | Step::Pending => (CAPTION, WELL),
-                    };
                     let mark: AnyElement = match state {
-                        Step::Done => "✓".into_any_element(),
-                        Step::Failed => "!".into_any_element(),
+                        Step::Done => icon(IconName::CircleCheck, 14., GREEN_SOFT).into_any_element(),
+                        Step::Failed => icon(IconName::CircleAlert, 14., RED).into_any_element(),
                         Step::Running if spin => Icon::new(IconName::RefreshCw)
-                            .size(px(10.))
-                            .text_color(c(ACCENT2))
+                            .size(px(13.))
+                            .text_color(c(MUTED))
                             .with_animation("step-spin", Animation::new(Duration::from_millis(700)).repeat(), |icon, t| {
                                 icon.rotate(radians(t * std::f32::consts::TAU))
                             })
                             .into_any_element(),
-                        _ => div().into_any_element(),
+                        _ => div().size(px(6.)).rounded_full().bg(c(CONTROL)).into_any_element(),
                     };
                     div()
                         .flex()
                         .items_center()
-                        .gap(px(10.))
-                        .py(px(7.))
-                        .border_b_1()
-                        .border_color(c(DIVIDER))
-                        .child(
-                            div()
-                                .size(px(18.))
-                                .flex_none()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(c(bg))
-                                .text_color(c(fg))
-                                .text_size(px(11.))
-                                .child(mark),
-                        )
-                        .child(mono_text(STEPS[i], 12., if state == Step::Pending { DIM } else { STRONG }).flex_none())
-                        .child(mono_text(meta, 11., CAPTION).flex_1().min_w_0().truncate().text_right())
+                        .gap(px(8.))
+                        .h(px(26.))
+                        .child(div().w(px(16.)).flex_none().flex().items_center().justify_center().child(mark))
+                        .child(text(STEPS[i], 12.5, if state == Step::Pending { DIM } else { STRONG }).flex_none())
+                        .child(text(meta, 12., SUBTLE).flex_1().min_w_0().truncate().text_right())
                         .into_any_element()
                 })
                 .collect()
         };
         panel_section()
             .border_b_0()
-            .child(div().flex().items_center().child(lab("Checks")).child(lab(head).ml_auto().text_color(c(color))))
+            .child(div().flex().items_center().child(heading("Connection test", 13.)).child(text(head, 12.5, color).ml_auto()))
             .when(idle, |d| {
                 d.child(
-                    text("Test resolves the host, connects, signs in and reads the version, so you see exactly which step fails.", 12.5, CAPTION)
-                        .line_height(rems(1.55)),
+                    text("The test resolves the host, connects, signs in and reads the version. If it fails, you see at which step.", 12.5, SUBTLE)
+                        .line_height(rems(1.5)),
                 )
             })
             .child(div().flex().flex_col().children(rows))
             .children(match &self.test {
                 TestState::Failed { step, message } => Some(
-                    div()
-                        .flex()
-                        .flex_col()
+                    notice(RED_WASH, Some(RED_EDGE))
                         .gap(px(4.))
-                        .px(px(12.))
-                        .py(px(10.))
-                        .rounded(px(10.))
-                        .bg(c(0xFDECEA))
                         .line_height(rems(1.45))
-                        .child(mono_text(message.clone(), 11.5, RED_SOFT))
-                        .child(text(step_fix(*step), 12., CELL)),
+                        .child(mono_text(message.clone(), 12., RED_SOFT))
+                        .child(text(step_fix(*step), 12.5, TEXT)),
                 ),
                 _ => None,
             })
@@ -1456,26 +1362,23 @@ impl Render for ConnectionView {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(22.))
-            .px(px(24.))
-            .py(px(20.))
+            .gap(px(28.))
+            .px(px(FORM_PAD))
+            .py(px(18.))
             .when(self.loading || locked, |d| d.opacity(0.5))
-            .child(self.render_engines())
             .child(self.render_where(cx))
             .child(self.render_network(cx))
             .child(self.render_advanced(cx))
             .when(locked, |d| d.child(div().absolute().inset_0().occlude()));
-        let left = module()
+        let left = pane()
             .flex_1()
             .min_w_0()
             .h_full()
-            .flex()
-            .flex_col()
             .child(self.render_header(cx))
             // The form scrolls; the error and the footer stay in view.
             .child(div().id("conn-form").flex_1().min_h_0().overflow_y_scroll().child(form))
             .children(self.error.clone().map(|e| {
-                div().id("conn-error").flex_none().px(px(24.)).py(px(10.)).bg(c(0xFDECEA)).test_support().child(text(e, 12.5, RED_SOFT))
+                div().id("conn-error").flex_none().px(px(FORM_PAD)).py(px(9.)).bg(ca(RED_WASH)).border_t_1().border_color(ca(RED_EDGE)).test_support().child(text(e, 12.5, RED_SOFT))
             }))
             .child(self.render_footer(cx));
         let settings = div()
@@ -1484,13 +1387,13 @@ impl Render for ConnectionView {
             .flex()
             .flex_col()
             .when(self.loading, |d| d.opacity(0.5))
-            .child(self.render_preview(cx))
+            .child(self.render_name(cx))
             .child(self.render_safety(cx))
             .when(locked, |d| d.child(div().absolute().inset_0().occlude()));
-        let right = module().w(px(400.)).flex_none().h_full().child(
+        let right = pane().w(px(340.)).flex_none().h_full().child(
             div().id("conn-side").size_full().overflow_y_scroll().flex().flex_col().child(settings).child(self.render_checks(cx)),
         );
-        div().size_full().flex().gap(px(6.)).child(left).child(right)
+        div().size_full().flex().gap(px(GAP)).child(left).child(right)
     }
 }
 
@@ -1507,7 +1410,7 @@ enum FieldKind {
 
 /// A text field in the design's shape.
 fn field(input: &Entity<InputState>, id: &'static str) -> Input {
-    Input::new(input).id(id).h(px(38.)).rounded(px(10.)).font_family(mono()).text_size(px(12.5))
+    input_h(Input::new(input), 30.).id(id).rounded(px(8.)).font_family(mono()).text_size(px(12.5))
 }
 
 /// A field under its label.
@@ -1517,26 +1420,17 @@ fn labelled(label: &'static str, field: impl IntoElement) -> Div {
 
 /// A row of the network and other settings, with its label.
 fn option_row(label: &'static str) -> Div {
-    div().flex().items_center().gap(px(12.)).child(mono_text(label, 12., STRONG).w(px(40.)).flex_none())
+    div().flex().items_center().gap(px(12.)).child(text(label, 13., TEXT).w(px(130.)).flex_none())
 }
 
-/// A part of the right module.
+/// A part of the right pane.
 fn panel_section() -> Div {
-    div().flex().flex_none().flex_col().gap(px(10.)).px(px(20.)).py(px(18.)).border_b_1().border_color(c(DIVIDER))
+    div().flex().flex_none().flex_col().gap(px(10.)).px(px(20.)).py(px(16.)).border_b_1().border_color(c(DIVIDER))
 }
 
 /// The bottom bar of the form.
 fn footer_bar() -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .items_center()
-        .gap(px(10.))
-        .px(px(24.))
-        .py(px(14.))
-        .border_t_1()
-        .border_color(c(DIVIDER))
-        .bg(c(SHEET))
+    action_bar().px(px(FORM_PAD))
 }
 
 /// The test step an error message points at (see [`STEPS`]).

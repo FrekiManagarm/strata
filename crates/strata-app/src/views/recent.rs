@@ -1,8 +1,8 @@
-//! ⌃Tab recent contexts, like Alt-Tab: the last places the navigator was,
+//! ⌃Tab recent places, like Alt-Tab: the last places the navigator was,
 //! newest first. Holding ⌃, each Tab steps to the next (⇧ backwards) and
 //! letting go of ⌃ switches to the highlighted one; ↵ or a click too, Esc
 //! closes. The workspace keeps the list and routes the keys; this view
-//! draws the cards.
+//! draws the list.
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -16,7 +16,7 @@ pub enum RecentEvent {
     Dismiss,
 }
 
-/// A recent place with what its card shows.
+/// A recent place with what its line shows.
 pub struct RecentCard {
     pub place: Place,
     pub connection: String,
@@ -28,7 +28,7 @@ pub struct RecentCard {
 pub struct RecentContexts {
     cards: Vec<RecentCard>,
     selected: usize,
-    /// Opened with ⌃Tab: letting go of ⌃ picks the highlighted card.
+    /// Opened with ⌃Tab: letting go of ⌃ picks the highlighted line.
     held: bool,
 }
 
@@ -66,34 +66,25 @@ impl Render for RecentContexts {
             let place = card.place.clone();
             div()
                 .id(SharedString::from(format!("recent-{i}")))
-                .w(px(180.))
-                .h(px(128.))
                 .flex()
-                .flex_col()
-                .justify_between()
-                .p(px(14.))
-                .rounded(px(16.))
-                .border_2()
-                .border_color(if on { c(ACCENT) } else { ca(0) })
-                .bg(if on { c(PANEL) } else { ca(0xFFFFFF8C) })
+                .items_center()
+                .gap(px(10.))
+                .w_full()
+                .h(px(44.))
+                .px(px(12.))
+                .rounded(px(8.))
                 .cursor_pointer()
+                .when(on, |d| d.bg(c(ITEM_SEL)))
+                .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
+                .child(led(env_color(card.environment), 8.))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(led(env_color(card.environment), 7.))
-                        .child(lab(card.environment.label())),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.))
+                        .flex_1()
                         .min_w_0()
-                        .child(div().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).text_color(c(STRONG)).child(card.connection.clone()))
-                        .child(div().truncate().font_family(mono()).text_size(px(11.)).text_color(c(MUTED)).child(card.path.clone())),
+                        .child(text(card.connection.clone(), 13., STRONG).font_weight(FontWeight::MEDIUM).truncate())
+                        .child(text(card.path.clone(), 12., SUBTLE).truncate()),
                 )
+                .child(text(card.environment.label(), 12., DIM).flex_none())
                 .on_click(cx.listener(move |_, _, _, cx| cx.emit(RecentEvent::Pick(place.clone()))))
         });
 
@@ -105,15 +96,17 @@ impl Render for RecentContexts {
             .child(
                 div()
                     .id("recent")
+                    .w(px(400.))
                     .flex()
-                    .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(24.))
-                    .bg(ca(0xDCDCD7DB))
+                    .flex_col()
+                    .p(px(6.))
+                    .rounded(px(16.))
+                    .bg(c(MODAL))
                     .border_1()
-                    .border_color(ca(0x0000000F))
+                    .border_color(ca(0x17171A1F))
                     .shadow_2xl()
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(lab("Recent places").px(px(12.)).pt(px(6.)).pb(px(6.)))
                     .children(cards),
             )
     }

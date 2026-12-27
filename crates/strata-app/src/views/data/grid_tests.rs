@@ -192,7 +192,7 @@ fn loaded(view: &Entity<DataView>, cx: &mut TestAppContext) -> usize {
 fn scroll_down(handle: gpui_kit::AnyWindowHandle, rows: f32, cx: &mut TestAppContext) {
     cx.update_window(handle, |_, window, cx| {
         window.render_frame(cx);
-        window.scroll("grid-viewport", ScrollDelta::Pixels(point(px(0.), px(-26. * rows))), cx);
+        window.scroll("grid-viewport", ScrollDelta::Pixels(point(px(0.), px(-super::grid::ROW_H * rows))), cx);
         window.render_frame(cx);
     })
     .unwrap();
