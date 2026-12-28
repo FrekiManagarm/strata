@@ -1,8 +1,8 @@
 //! The real [`Backend`]: saved connections from the [`Store`], queries
 //! through `strata-db`.
 //!
-//! Agent sessions are kept by [`Sessions`]. Still served by the mock: the
-//! vector explorer.
+//! Agent sessions are kept by [`Sessions`]. Vector search isn't wired yet, so
+//! the vector explorer is hidden and vector tables open in the data viewer.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -12,7 +12,7 @@ use strata_db::{ConnectParams, Db, Secret};
 
 use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
-use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, MockBackend};
+use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus};
 use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
@@ -20,7 +20,6 @@ use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
-use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 /// Statements the console history keeps; older ones are dropped.
 const HISTORY_LIMIT: usize = 500;
@@ -37,8 +36,6 @@ pub struct PgBackend {
     recorded: std::sync::atomic::AtomicUsize,
     /// What agents proposed, saved next to the connections.
     sessions: Sessions,
-    /// Serves the screens that don't talk to Postgres yet.
-    mock: MockBackend,
 }
 
 impl PgBackend {
@@ -55,7 +52,6 @@ impl PgBackend {
             passwords: Mutex::default(),
             history: Mutex::default(),
             recorded: Default::default(),
-            mock: MockBackend::new(),
         })
     }
 
@@ -169,6 +165,17 @@ fn group_by_project(nodes: Vec<(Option<String>, CatalogNode)>) -> Vec<CatalogNod
     out
 }
 
+/// Send vector tables to the data viewer like any other, as long as this
+/// backend doesn't serve the vector explorer.
+fn open_as_tables(nodes: &mut [CatalogNode]) {
+    for node in nodes {
+        if let NodeKind::Table { vector, .. } = &mut node.kind {
+            *vector = false;
+        }
+        open_as_tables(&mut node.children);
+    }
+}
+
 impl Backend for PgBackend {
     fn catalog(&self) -> Result<Vec<CatalogNode>> {
         let connections = self.store.list()?;
@@ -180,7 +187,9 @@ impl Backend for PgBackend {
                 .map(|c| {
                     scope.spawn(move || {
                         let (_, params) = self.connection(&c.name)?;
-                        Ok(self.db.catalog(&params)?)
+                        let mut nodes = self.db.catalog(&params)?;
+                        open_as_tables(&mut nodes);
+                        Ok(nodes)
                     })
                 })
                 .collect();
@@ -483,14 +492,10 @@ impl Backend for PgBackend {
         }
         self.store.set_agent_access(&saved.name, access)
     }
-
-    fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
-        self.mock.nearest_neighbors(table, query)
-    }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// `PgBackend` end to end: saved connection → catalog → grid → console.
@@ -790,7 +795,7 @@ mod tests {
         std::fs::remove_dir_all(dir).ok();
     }
 
-    fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
+    pub(crate) fn offline_backend(toml: &str) -> (PgBackend, std::path::PathBuf) {
         // One directory per call: tests run in parallel, and some edit or
         // remove theirs.
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -802,7 +807,7 @@ mod tests {
         (PgBackend::with_store(Store::with_secrets(&dir, secrets)).unwrap(), dir)
     }
 
-    const CONNECTIONS: &str = r#"
+    pub(crate) const CONNECTIONS: &str = r#"
         [[connection]]
         name = "prod-db"
         host = "127.0.0.1"
@@ -839,6 +844,16 @@ mod tests {
         environment = "staging"
         password_command = "echo x"
     "#;
+
+    #[test]
+    fn vector_tables_open_in_the_data_viewer() {
+        let table = |name: &str, vector| CatalogNode::new(name, name, NodeKind::Table { table: TableRef::new("public", name), vector });
+        let mut nodes = vec![CatalogNode::new("s", "public", NodeKind::Folder).children(vec![table("documents", true), table("users", false)])];
+        open_as_tables(&mut nodes);
+        let tables = strata_core::catalog::tables(&nodes);
+        assert_eq!(tables.len(), 2);
+        assert!(tables.iter().all(|t| !t.vector));
+    }
 
     #[test]
     fn prod_unknown_and_read_only_connections_never_apply() {

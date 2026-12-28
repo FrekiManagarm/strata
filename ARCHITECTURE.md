@@ -166,7 +166,8 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
   connection of the last table opened (first saved one by default). The
-  vector explorer is still served by the mock.
+  vector explorer only runs on the mock: `Backend::explores_vectors` hides it
+  here, and vector tables open in the data viewer.
 - Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
   saved in `connections.toml`; missing means `none`, and a read-only
   connection (prod included) never gets more than `read`.

@@ -51,7 +51,7 @@ Writes typed here are intercepted and turned into drafts.</td>
 </tr>
 <tr>
 <td><b>Vector explorer.</b> Run a query against a <code>pgvector</code> column, see its nearest neighbors
-on a 2D projection, and spot retrieval problems such as outdated sources.</td>
+on a 2D projection, and spot retrieval problems such as outdated sources. On demo data only for now.</td>
 <td><b>Command palette.</b> <kbd>⌘K</kbd> to jump to any table, column or action.</td>
 </tr>
 </table>
@@ -66,7 +66,7 @@ Strata is an early preview. Here's where each part stands:
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
 | Agent review and per-connection access | Works: sessions and access are saved |
-| Vector explorer | UI done, served by the mock backend |
+| Vector explorer | Hidden until it searches real tables; try it on fixtures with `STRATA_BACKEND=mock` |
 | `strata mcp`, the relay agents connect to | Works on macOS and Linux; Windows later |
 | MySQL, SQLite | Not planned yet |
 
