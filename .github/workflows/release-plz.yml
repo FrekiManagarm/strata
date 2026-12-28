@@ -162,7 +162,7 @@ jobs:
           scripts/bundle-macos.sh "target/${{ matrix.target }}/release/strata" "$TAG" "$RUNNER_TEMP/bundle" "$dmg"
           mv "$RUNNER_TEMP/bundle/$dmg" .
           echo "DMG=$dmg" >> "$GITHUB_ENV"
-          app_archive="Strata-${{ needs.release.outputs.tag }}-$arch.app.tar.gz"
+          app_archive="Strata-$TAG-$arch.app.tar.gz"
           COPYFILE_DISABLE=1 tar -czf "$app_archive" -C "$RUNNER_TEMP/bundle" Strata.app
           echo "APP_ARCHIVE=$app_archive" >> "$GITHUB_ENV"
       - name: Install zipsign

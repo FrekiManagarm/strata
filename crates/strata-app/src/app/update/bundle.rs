@@ -459,7 +459,8 @@ mod tests {
 
     /// End to end against a real archive, e.g. one built by the release workflow and signed
     /// ad hoc. Run with `STRATA_TEST_BUNDLE_ARCHIVE`, `STRATA_TEST_BUNDLE_VERSION` and
-    /// `STRATA_TEST_SIGN_REQUIREMENT` set, and `-- --ignored`.
+    /// `STRATA_TEST_SIGN_REQUIREMENT` set, and `-- --ignored`. `STRATA_TEST_PUBLIC_KEY`, the
+    /// path of a zipsign public key, stands in for the release key.
     #[cfg(target_os = "macos")]
     #[test]
     #[ignore]
@@ -467,9 +468,13 @@ mod tests {
         let archive = PathBuf::from(std::env::var("STRATA_TEST_BUNDLE_ARCHIVE").unwrap());
         let version = std::env::var("STRATA_TEST_BUNDLE_VERSION").unwrap();
         let requirement = std::env::var("STRATA_TEST_SIGN_REQUIREMENT").unwrap();
+        let key = match std::env::var("STRATA_TEST_PUBLIC_KEY") {
+            Ok(path) => std::fs::read(path).unwrap().try_into().expect("a 32-byte key"),
+            Err(_) => super::super::RELEASE_KEY,
+        };
         let dir = temp_dir("bundle-install");
         let app = fake_bundle(&dir, "0.0.1");
-        install_from_archive(&archive, &app, &version, &[super::super::RELEASE_KEY], &requirement).unwrap();
+        install_from_archive(&archive, &app, &version, &[key], &requirement).unwrap();
         let installed = bundle_version(&app).unwrap();
         let left = leftovers(&dir);
         std::fs::remove_dir_all(dir).ok();
