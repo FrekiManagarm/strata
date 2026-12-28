@@ -15,6 +15,9 @@ use strata_core::catalog::{self, ConnectionEntry};
 const SIDEBAR_W: f32 = 244.;
 /// Room for the window's traffic lights, at the left of the top bar.
 const TRAFFIC_LIGHTS: f32 = 90.;
+/// The same edge in full screen, where macOS hides the traffic lights: the bar
+/// lines up with the sidebar's headings.
+const FULLSCREEN_INSET: f32 = 16.;
 /// Tallest the list of connections gets before it scrolls: the tables below
 /// keep most of the sidebar.
 const CONNECTIONS_MAX_H: f32 = 172.;
@@ -23,6 +26,11 @@ pub const CHANNELS: usize = 9;
 
 /// Height of a line of the sidebar.
 const SIDEBAR_ROW_H: f32 = 30.;
+
+/// Where the top bar's content starts, past the traffic lights when they show.
+fn bar_inset(window: &Window) -> Pixels {
+    px(if window.is_fullscreen() { FULLSCREEN_INSET } else { TRAFFIC_LIGHTS })
+}
 
 /// A line of the sidebar.
 pub(super) fn sidebar_row(id: impl Into<ElementId>, on: bool) -> Stateful<Div> {
@@ -61,7 +69,7 @@ impl Workspace {
         self.navigator_open && !self.show_welcome
     }
 
-    pub(super) fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_sidebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let catalog = self.navigator.read(cx).catalog().clone();
         let active = self.active_connection(cx);
         let rows: Vec<AnyElement> = catalog::connections(&catalog)
@@ -85,7 +93,7 @@ impl Workspace {
                     .items_center()
                     .gap(px(5.))
                     .h(px(BAR_H))
-                    .pl(px(TRAFFIC_LIGHTS))
+                    .pl(bar_inset(window))
                     .pr(px(8.))
                     .child(logo(20.))
                     .child(heading("Strata", 13.5))
@@ -142,6 +150,7 @@ impl Workspace {
         icon_btn("toggle-navigator", IconName::PanelLeft)
             .tooltip(tip(if self.navigator_open { "Hide the sidebar  ⌘B" } else { "Show the sidebar  ⌘B" }))
             .on_click(cx.listener(|this, _, _, cx| this.toggle_navigator(cx)))
+            .test_support()
     }
 
     fn render_connection(&self, i: usize, conn: &ConnectionEntry, on: bool, cx: &mut Context<Self>) -> AnyElement {
@@ -176,7 +185,7 @@ impl Workspace {
             .into_any_element()
     }
 
-    pub(super) fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_toolbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bare = !self.sidebar_shown();
         div()
             .flex()
@@ -184,7 +193,7 @@ impl Workspace {
             .items_center()
             .gap(px(6.))
             .h(px(BAR_H))
-            .pl(px(if bare { TRAFFIC_LIGHTS } else { 0. }))
+            .pl(if bare { bar_inset(window) } else { px(0.) })
             .pr(px(10.))
             .when(!self.show_welcome, |d| {
                 d.when(bare, |d| d.child(logo(20.)).child(self.render_sidebar_toggle(cx)))
@@ -253,3 +262,7 @@ impl Workspace {
         }))
     }
 }
+
+#[cfg(test)]
+#[path = "shell_tests.rs"]
+mod tests;
