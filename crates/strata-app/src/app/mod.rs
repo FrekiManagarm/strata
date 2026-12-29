@@ -806,7 +806,7 @@ fn first_table(
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connecting: Option<AnyView> = match &self.overlay {
             Some(Overlay::Connection(view)) => Some(view.clone().into()),
             _ => None,
@@ -843,7 +843,7 @@ impl Render for Workspace {
             .text_size(px(13.))
             .capture_key_down(cx.listener(Self::on_key))
             .on_modifiers_changed(cx.listener(Self::on_modifiers))
-            .when(self.sidebar_shown(), |d| d.child(self.render_sidebar(cx)))
+            .when(self.sidebar_shown(), |d| d.child(self.render_sidebar(window, cx)))
             .child(
                 div()
                     .flex_1()
@@ -851,7 +851,7 @@ impl Render for Workspace {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_toolbar(cx))
+                    .child(self.render_toolbar(window, cx))
                     .child(
                         div()
                             .flex_1()
