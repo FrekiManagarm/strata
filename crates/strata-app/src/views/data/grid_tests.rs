@@ -13,7 +13,7 @@ use crate::views::CommandTarget;
 use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
-use strata_core::changeset::ChangeSet;
+use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow, RowChange};
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::QueryOutcome;
 use strata_core::query::{Page, Sort, TableQuery};
@@ -1198,4 +1198,111 @@ fn money_and_names_are_left_to_postgres_to_check() {
     assert_eq!(super::inspector::parse_text(&col("money"), "$1,234.50"), Ok(Some("$1,234.50".into())));
     assert_eq!(super::inspector::parse_text(&col("regclass"), "users"), Ok(Some("users".into())));
     assert!(super::inspector::parse_text(&col("int4"), "users").is_err());
+}
+
+// ------------------------------------------------------- console drafts
+
+/// What a console write on `people` (its one row, id 1) turns into.
+fn console_draft(action: DraftAction) -> DraftProposal {
+    let data = awkward(&TableRef::new("public", "people")).unwrap();
+    DraftProposal { rows: vec![DraftRow { stored: data.rows[0].clone(), action }], table: data.table, columns: data.columns }
+}
+
+fn set(name: &str, value: &str) -> DraftAction {
+    DraftAction::Update(vec![cell(name, value)])
+}
+
+fn stage(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, draft: &DraftProposal, cx: &mut TestAppContext) -> Result<(), String> {
+    with_view(handle, view, cx, |v, window, cx| v.stage_draft(draft, window, cx))
+}
+
+#[gpui_kit::test]
+fn a_console_draft_opens_its_table_and_is_applied_from_it(cx: &mut TestAppContext) {
+    let applies = Applies::default();
+    let (handle, view) = launch(BigTable { applied: Some(applies.clone()), ..Default::default() }, cx);
+    // No table is open yet.
+    stage(handle, &view, &console_draft(set("note", "from sql")), cx).unwrap();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.table.name, "people");
+        assert_eq!(v.shown_key().as_deref(), Some("1"));
+        assert_eq!(v.originals["1"].values, v.data.as_ref().unwrap().rows[0].values);
+        assert_eq!(v.apply_request().unwrap().changes.update_count(), 1);
+    });
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+    let sent = applies.lock().unwrap()[0].1.changes(&people());
+    let RowChange::Update { key, cells, expected } = &sent[0] else { panic!("{sent:?}") };
+    assert_eq!((key.as_str(), cells.as_slice(), expected.as_slice()), ("1", &[cell("note", "from sql")][..], &[cell("note", "vip")][..]));
+}
+
+#[gpui_kit::test]
+fn a_console_draft_joins_the_ones_already_there(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("people", cx);
+    type_in(handle, &view, 1, "typed@x.y", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    open_table(handle, &view, "orders", cx);
+    with_view(handle, &view, cx, |v, _, cx| v.toggle_delete("2", cx));
+
+    stage(handle, &view, &console_draft(set("note", "from sql")), cx).unwrap();
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.changes.update_count(), v.changes.insert_count()), (1, 1));
+        let sent = v.changes.changes(&people());
+        let RowChange::Update { cells, .. } = &sent[0] else { panic!("{sent:?}") };
+        assert_eq!(cells, &[cell("email", "typed@x.y"), cell("note", "from sql")]);
+        assert!(v.has_drafts(&TableRef::new("public", "orders")));
+    });
+
+    // Setting the stored values again undoes the edit; a delete wins over one.
+    stage(handle, &view, &console_draft(set("note", "vip")), cx).unwrap();
+    stage(handle, &view, &console_draft(DraftAction::Delete), cx).unwrap();
+    stage(handle, &view, &console_draft(set("note", "again")), cx).unwrap();
+    view.read_with(cx, |v, _| assert_eq!((v.changes.update_count(), v.changes.delete_count()), (0, 1)));
+}
+
+#[gpui_kit::test]
+fn a_console_draft_goes_to_the_pane_that_edits(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("orders", cx);
+    with_view(handle, &view, cx, |v, window, cx| {
+        v.tabs.show_right(TableRef::new("public", "people"));
+        v.tabs.focus = super::Side::Right;
+        v.sync_tabs(window, cx);
+    });
+    stage(handle, &view, &console_draft(DraftAction::Delete), cx).unwrap();
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.table.name.as_str(), v.tabs.split()), ("people", false));
+        assert_eq!(v.changes.delete_count(), 1);
+    });
+}
+
+#[gpui_kit::test]
+fn a_console_draft_waits_for_the_apply_in_progress(cx: &mut TestAppContext) {
+    let (handle, view, applies) = open_writable("people", cx);
+    type_in(handle, &view, 4, "sent", cx);
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply(cx);
+            let why = v.stage_draft(&console_draft(DraftAction::Delete), window, cx).unwrap_err();
+            assert!(why.contains("still being applied"), "{why}");
+            assert_eq!(v.changes.delete_count(), 0);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(applies.lock().unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
+fn a_console_draft_follows_a_table_altered_since_it_was_loaded(cx: &mut TestAppContext) {
+    let altered = std::sync::Arc::<Mutex<Option<Vec<Column>>>>::default();
+    let (handle, view) = launch(BigTable { applied: Some(Applies::default()), altered: altered.clone(), ..Default::default() }, cx);
+    open_table(handle, &view, "people", cx);
+    *altered.lock().unwrap() = Some(altered_people());
+    let mut draft = console_draft(set("extra", "x"));
+    draft.columns = altered_people();
+    draft.rows[0].stored.values.remove(4);
+    draft.rows[0].stored.values.insert(0, None);
+    stage(handle, &view, &draft, cx).unwrap();
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.originals["1"].values[..3], [None, Some("1".into()), Some("ana@x.y".into())]);
+        assert_eq!(v.changes.update_count(), 1);
+    });
 }

@@ -26,6 +26,7 @@ mod new_rows;
 mod side_pane;
 mod tabs;
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -46,7 +47,7 @@ use inspector::RowEditor;
 use lens::Popup;
 use side_pane::SidePane;
 use strata_core::catalog::CatalogNode;
-use strata_core::changeset::{ChangeSet, is_new_key};
+use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, is_new_key};
 use strata_core::query::{ColumnFilter, Filter, Sort, TableQuery};
 use strata_core::sql;
 use strata_core::table::{
@@ -288,7 +289,16 @@ impl DataView {
         self.sync_tabs(window, cx);
     }
 
-    /// The table in the focused pane, once one is open.
+    /// Open `table` in the left pane, the one that edits, even if the right
+    /// one has it.
+    pub fn open_editable(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.focus = Side::Left;
+        if self.tabs.right.contains(&table) {
+            self.tabs.move_to(Side::Left, &table);
+        }
+        self.open_table(table, window, cx);
+    }
+
     /// Open `table` on the row where `key_column = key` (back from the
     /// relations graph): the WHERE filter narrows the grid to it, and the
     /// inspector shows it.
@@ -682,6 +692,59 @@ impl DataView {
         self.editor = None;
         self.toast = None;
         cx.notify();
+    }
+
+    /// Add the rows of a console write to the drafts of its table, which is
+    /// opened: drafts never wait where nothing shows them. `Err` says why
+    /// they can't be added.
+    pub fn stage_draft(&mut self, draft: &DraftProposal, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+        let Some(key_index) = paging_key(&draft.columns).and_then(|k| draft.columns.iter().position(|c| c.name == k.name)) else {
+            return Err(format!("{} needs a single-column primary key for its rows to become a draft.", draft.table));
+        };
+        if self.applying.as_ref() == Some(&draft.table) {
+            return Err(format!(
+                "The last changes to {} are still being applied. Nothing was drafted: run this again in a moment.",
+                draft.table
+            ));
+        }
+        self.open_editable(draft.table.clone(), window, cx);
+
+        // The console just read the table: its columns are the current ones.
+        let names: Vec<String> = draft.columns.iter().map(|c| c.name.clone()).collect();
+        if self.layout.is_empty() {
+            self.layout = names.clone();
+        }
+        for row in &draft.rows {
+            let key = row.stored.values[key_index].clone().unwrap_or_default();
+            let fresh = |name: &String| names.iter().position(|n| n == name).and_then(|i| row.stored.values[i].clone());
+            match self.originals.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(Row { values: self.layout.iter().map(fresh).collect() });
+                }
+                // Drafted before: only the cells set again were read again.
+                Entry::Occupied(mut e) => {
+                    let DraftAction::Update(cells) = &row.action else { continue };
+                    for (name, _) in cells {
+                        if let Some(i) = self.layout.iter().position(|n| n == name) {
+                            e.get_mut().values[i] = fresh(name);
+                        }
+                    }
+                }
+            }
+        }
+        draft.stage_into(&mut self.changes);
+        self.originals.retain(|key, _| self.changes.is_edited(key) || self.changes.is_deleted(key));
+        self.editor = None;
+        self.toast = None;
+        let first = draft.rows.iter().filter_map(|r| r.stored.values[key_index].clone()).find(|k| self.originals.contains_key(k));
+        if let Some(key) = first {
+            self.select(key, cx);
+        }
+        if self.layout != names {
+            self.reload(cx);
+        }
+        cx.notify();
+        Ok(())
     }
 
     fn discard_all(&mut self, cx: &mut Context<Self>) {

@@ -659,9 +659,17 @@ impl Workspace {
         }
     }
 
-    fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ConsoleEvent::Navigate(route) => self.navigate(*route, cx),
+            ConsoleEvent::Drafted(draft) => {
+                if let Err(why) = self.data.update(cx, |v, cx| v.stage_draft(draft, window, cx)) {
+                    self.console.update(cx, |v, cx| v.draft_refused(why, cx));
+                }
+            }
+            ConsoleEvent::ViewDrafts(table) => {
+                self.data.update(cx, |v, cx| v.open_editable(table.clone(), window, cx));
+                self.navigate(Route::Data, cx);
+            }
         }
     }
 

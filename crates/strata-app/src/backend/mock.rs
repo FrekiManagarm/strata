@@ -15,7 +15,7 @@ use super::fixtures::{self, UserFixture};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
-use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
+use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
@@ -337,10 +337,19 @@ impl Backend for MockBackend {
         let upper = statement.trim().to_uppercase();
         if sql::classify(statement) == StatementKind::Write {
             let table = fixtures::users_table();
+            // Whatever the statement says: the first paying accounts, moved
+            // to the free plan or deleted.
+            let action = || match upper.starts_with("DELETE") {
+                true => DraftAction::Delete,
+                false => DraftAction::Update(vec![("plan".into(), Some("free".into())), ("mrr_cents".into(), Some("0".into()))]),
+            };
+            let paying = |u: &&fixtures::UserFixture| u.row.values[3].as_deref() != Some("free");
+            let rows: Vec<DraftRow> =
+                self.state().users.iter().filter(paying).take(4).map(|u| DraftRow { stored: u.row.clone(), action: action() }).collect();
             return Ok(QueryOutcome::Intercepted {
-                draft: DraftProposal { table: table.clone(), columns: vec![], rows: vec![] },
+                affected: rows.len() as u64,
+                draft: DraftProposal { table: table.clone(), columns: fixtures::users_columns(), rows },
                 table,
-                affected: 4,
             });
         }
         if upper.starts_with("SELEC ") || upper.starts_with("SELEC\n") {

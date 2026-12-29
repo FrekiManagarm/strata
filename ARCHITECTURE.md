@@ -50,7 +50,8 @@ Edits in the data viewer never write immediately. They go into a
 `strata_core::changeset::ChangeSet` (per table), are shown in the grid, and are
 sent with `Backend::apply` in one transaction after the user confirms in
 `views::data::apply_dialog`. Writes typed in the SQL console are intercepted
-by the backend the same way. Agents' changes arrive as `AgentSession`s and are
+by the backend, and the rows they would change join the drafts of their
+table (`DataView::stage_draft`), which opens to show them. Agents' changes arrive as `AgentSession`s and are
 applied or rejected from the agent review screen.
 
 New rows (`views/data/new_rows.rs`) are a list of their own in the

@@ -68,6 +68,17 @@ pub struct DraftProposal {
 }
 
 impl DraftProposal {
+    /// How many rows it would change: a row that already holds the values
+    /// set isn't one.
+    pub fn changed_rows(&self) -> usize {
+        let at = |name: &str| self.columns.iter().position(|c| c.name == name);
+        let changes = |row: &&DraftRow| match &row.action {
+            DraftAction::Delete => true,
+            DraftAction::Update(cells) => cells.iter().any(|(name, to)| at(name).is_some_and(|i| row.stored.values[i] != *to)),
+        };
+        self.rows.iter().filter(changes).count()
+    }
+
     /// Add these rows to `changes`: deletes are marked (never un-marked),
     /// updates are staged like inspector edits. Rows are identified by the
     /// primary key; without a single-column one, nothing is staged.
@@ -462,6 +473,7 @@ mod tests {
                 DraftRow { stored: row("2", "pro"), action: DraftAction::Delete },
             ],
         };
+        assert_eq!(proposal.changed_rows(), 2);
         let mut changes = ChangeSet::default();
         changes.toggle_delete("2");
         proposal.stage_into(&mut changes);
