@@ -1,6 +1,6 @@
 # TODO
 
-Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-12.
+Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-29.
 
 ## 1. Agents : le relais MCP (« build step 6 »)
 
@@ -36,7 +36,7 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 ## 5. Grandes fonctionnalités : la confiance entre l'agent, l'utilisateur et la base
 
-Dans cet ordre, après le relais MCP (§1), dont dépend tout ce qui touche aux agents.
+Dans cet ordre. Le relais MCP (§1), dont dépend tout ce qui touche aux agents, est en place sur macOS et Linux.
 
 ### 5.1 Aperçu de l'impact avant Apply (dry-run)
 
