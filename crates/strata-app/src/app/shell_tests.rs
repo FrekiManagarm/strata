@@ -5,6 +5,7 @@ use gpui_kit::{AppContext, TestAppContext, WindowBounds, WindowOptions, px, size
 
 use super::{FULLSCREEN_INSET, Route, TRAFFIC_LIGHTS, Workspace};
 use crate::backend::{self, Backend, MockBackend, pg};
+use crate::views::console::ConsoleEvent;
 
 #[gpui_kit::test]
 fn the_top_bar_takes_the_traffic_lights_room_in_full_screen(cx: &mut TestAppContext) {
@@ -77,4 +78,39 @@ fn vectors_stay_hidden_on_real_connections(cx: &mut TestAppContext) {
     let (backend, dir) = pg::tests::offline_backend(pg::tests::CONNECTIONS);
     assert!(!offers_vectors(backend, cx));
     std::fs::remove_dir_all(dir).ok();
+}
+
+#[gpui_kit::test]
+fn a_console_write_waits_in_the_grid_of_its_table(cx: &mut TestAppContext) {
+    let opened = cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::install(cx);
+        backend::install(MockBackend::new(), cx);
+        let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
+        gpui_kit::open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+        )
+    });
+    let (window, workspace) = cx.foreground_executor().block_test(opened).expect("open test window");
+    cx.run_until_parked();
+    let (data, console) = workspace.read_with(cx, |w, _| (w.data.clone(), w.console.clone()));
+    let pending = |cx: &mut TestAppContext| data.read_with(cx, |v, _| v.apply_request().map_or((0, 0), |r| (r.changes.update_count(), r.changes.delete_count())));
+    assert_eq!(pending(cx), (0, 0), "opening the app drafts nothing");
+
+    let run = |sql: &str, cx: &mut TestAppContext| {
+        cx.update_window(window, |_, window, cx| console.update(cx, |v, cx| v.load_and_run(sql, window, cx))).unwrap();
+        cx.run_until_parked();
+    };
+    run("SELECT 1", cx);
+    assert_eq!(pending(cx), (0, 0));
+    run("UPDATE users SET plan = 'free', mrr_cents = 0 WHERE plan <> 'free'", cx);
+    assert_eq!(pending(cx), (4, 0));
+
+    workspace.update(cx, |w, cx| w.navigate(Route::Console, cx));
+    console.update(cx, |_, cx| cx.emit(ConsoleEvent::ViewDrafts(strata_core::table::TableRef::new("public", "users"))));
+    cx.run_until_parked();
+    assert!(workspace.read_with(cx, |w, _| w.route == Route::Data));
+    cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
 }

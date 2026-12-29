@@ -425,11 +425,7 @@ impl DataView {
 
     /// Open `table` in the left pane, narrowed to `column = value`.
     fn open_filtered(&mut self, table: TableRef, column: &str, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.tabs.focus = Side::Left;
-        if self.tabs.right.contains(&table) {
-            self.tabs.move_to(Side::Left, &table);
-        }
-        self.open_table(table.clone(), window, cx);
+        self.open_editable(table, window, cx);
         let condition = format!("{} = {}", strata_core::sql::ident(column), strata_core::sql::quote(value));
         self.where_input.update(cx, |input, cx| input.set_value(condition.clone(), window, cx));
         self.column_filters.clear();
