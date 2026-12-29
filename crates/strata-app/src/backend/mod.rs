@@ -200,7 +200,7 @@ pub fn agent_connection(entries: &[AgentAccessEntry], name: &str) -> Result<Agen
 /// Agents read through `agent_read`; writes go through `propose_changes`.
 fn only_reads(sql: &str) -> Result<()> {
     match strata_drafts::analyze(sql) {
-        Ok(strata_drafts::Analysis::Write(_)) => {
+        Ok(strata_drafts::Analysis::Write(_) | strata_drafts::Analysis::Insert(_)) => {
             anyhow::bail!("This is a write: propose it with propose_changes, the user reviews it first. Nothing was run.")
         }
         Ok(strata_drafts::Analysis::Refused(why)) => anyhow::bail!("{why}"),

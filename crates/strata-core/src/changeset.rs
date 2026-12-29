@@ -73,14 +73,14 @@ impl DraftProposal {
     pub fn changed_rows(&self) -> usize {
         let at = |name: &str| self.columns.iter().position(|c| c.name == name);
         let changes = |row: &&DraftRow| match &row.action {
-            DraftAction::Delete => true,
+            DraftAction::Delete | DraftAction::Insert(_) => true,
             DraftAction::Update(cells) => cells.iter().any(|(name, to)| at(name).is_some_and(|i| row.stored.values[i] != *to)),
         };
         self.rows.iter().filter(changes).count()
     }
 
     /// Add these rows to `changes`: deletes are marked (never un-marked),
-    /// updates are staged like inspector edits. Rows are identified by the
+    /// updates are staged like inspector edits, new rows are added. Rows are identified by the
     /// primary key; without a single-column one, nothing is staged.
     pub fn stage_into(&self, changes: &mut ChangeSet) {
         let Some(key) = crate::table::paging_key(&self.columns).and_then(|k| self.columns.iter().position(|c| c.name == k.name))
@@ -90,6 +90,9 @@ impl DraftProposal {
         for row in &self.rows {
             let id = row.stored.values[key].clone().unwrap_or_default();
             match &row.action {
+                DraftAction::Insert(cells) => {
+                    changes.add_row(cells.iter().cloned().collect());
+                }
                 DraftAction::Delete if !changes.is_deleted(&id) => changes.toggle_delete(&id),
                 DraftAction::Delete => {}
                 DraftAction::Update(cells) => changes.stage_row(&id, cells.iter().cloned(), &row.stored, &self.columns),
@@ -110,6 +113,9 @@ pub enum DraftAction {
     Delete,
     /// `(column, new value)` pairs, as the statement's `SET` computed them.
     Update(Vec<(String, Value)>),
+    /// The values given, in table column order; the others are left to
+    /// Postgres. `stored` is then all `NULL`.
+    Insert(Vec<(String, Value)>),
 }
 
 /// One pending statement, as listed in the Apply dialog.

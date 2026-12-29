@@ -107,6 +107,9 @@ fn a_console_write_waits_in_the_grid_of_its_table(cx: &mut TestAppContext) {
     assert_eq!(pending(cx), (0, 0));
     run("UPDATE users SET plan = 'free', mrr_cents = 0 WHERE plan <> 'free'", cx);
     assert_eq!(pending(cx), (4, 0));
+    run("INSERT INTO users (email, full_name) VALUES ('nora@example.com', 'Nora Haddad')", cx);
+    assert_eq!(pending(cx), (4, 0), "next to the updates");
+    assert_eq!(data.read_with(cx, |v, _| v.apply_request().unwrap().changes.insert_count()), 1);
 
     workspace.update(cx, |w, cx| w.navigate(Route::Console, cx));
     console.update(cx, |_, cx| cx.emit(ConsoleEvent::ViewDrafts(strata_core::table::TableRef::new("public", "users"))));

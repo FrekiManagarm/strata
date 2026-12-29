@@ -69,7 +69,10 @@ fn nothing_writes_outside_apply() {
     for sql in [
         format!("DROP TABLE {S}.items"),
         format!("TRUNCATE {S}.items"),
-        format!("INSERT INTO {S}.audit (what) VALUES ('x')"),
+        format!("INSERT INTO {S}.audit (what) VALUES ('x') RETURNING *"),
+        "VALUES (pg_terminate_backend(pg_backend_pid()))".into(),
+        "SELECT ARRAY[pg_sleep(0)]".into(),
+        format!("INSERT INTO {S}.items VALUES (9999, pg_sleep(0)::text)"),
         format!("UPDATE {S}.items SET name = 'x'"),
         format!("DELETE FROM {S}.items"),
         "SET default_transaction_read_only = off".into(),
@@ -81,6 +84,11 @@ fn nothing_writes_outside_apply() {
         let msg = failed(db.run_sql(&p, &sql).unwrap());
         assert!(msg.contains("Nothing was run"), "{sql}: {msg}");
     }
+    assert_eq!((count(), audit()), ("6000".into(), "0".into()));
+
+    // ---- an INSERT computes its values in a read-only transaction
+    let msg = failed(db.run_sql(&p, &format!("INSERT INTO {S}.items VALUES ({S}.sneaky(), 'x')")).unwrap());
+    assert!(msg.contains("read-only"), "{msg}");
     assert_eq!((count(), audit()), ("6000".into(), "0".into()));
 
     // ---- a write becomes a draft: nothing changes until Apply

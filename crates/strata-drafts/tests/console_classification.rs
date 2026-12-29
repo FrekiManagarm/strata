@@ -1,15 +1,19 @@
 //! What the SQL console does with each kind of statement. The rule
 //! (CLAUDE.md): reads run in a READ ONLY transaction; a simple UPDATE or
-//! DELETE on one table with a WHERE becomes a draft; everything else is
-//! refused and nothing runs.
+//! DELETE on one table with a WHERE, or an INSERT, becomes a draft; everything
+//! else is refused and nothing runs.
 
-use strata_drafts::{Analysis, WriteKind, analyze};
+use strata_drafts::{Analysis, InsertSource, WriteKind, analyze};
 
 #[derive(Debug)]
 enum Expect {
     Read,
     Update,
     Delete,
+    /// This many rows of values.
+    Values(usize),
+    InsertSelect,
+    InsertDefaults,
     /// Refused; the message mentions this.
     Refused(&'static str),
     /// Not valid SQL.
@@ -38,12 +42,28 @@ const CASES: &[(&str, Expect)] = &[
     ("UPDATE users u SET plan = o.plan FROM orgs o WHERE u.org_id = o.id", Update),
     ("DELETE FROM users WHERE id = 1", Delete),
     ("DELETE FROM users USING bans WHERE users.id = bans.user_id", Delete),
+    ("INSERT INTO users (email) VALUES ('a@b.c')", Values(1)),
+    ("INSERT INTO public.users VALUES (1, DEFAULT), (DEFAULT, lower('X'));", Values(2)),
+    ("INSERT INTO users DEFAULT VALUES", InsertDefaults),
+    ("INSERT INTO users (email) SELECT email FROM leads WHERE ok", InsertSelect),
+    ("INSERT INTO users WITH l AS (SELECT * FROM leads) SELECT * FROM l", InsertSelect),
+    ("INSERT INTO users (id) VALUES (2), (1) ORDER BY 1 LIMIT 1", InsertSelect),
     // ---- writes Strata won't draft
     ("UPDATE users SET plan = 'free'", Refused("WHERE")),
     ("DELETE FROM users", Refused("WHERE")),
     ("UPDATE users SET plan = 'x' WHERE id = 1 RETURNING id", Refused("RETURNING")),
     ("DELETE FROM users WHERE id = 1 RETURNING *", Refused("RETURNING")),
-    ("INSERT INTO users (email) VALUES ('a@b.c')", Refused("INSERT")),
+    ("INSERT INTO users (email) VALUES ('a@b.c') RETURNING id", Refused("RETURNING")),
+    ("INSERT INTO users (email) VALUES ('a@b.c') ON CONFLICT DO NOTHING", Refused("ON CONFLICT")),
+    ("WITH x AS (SELECT 1) INSERT INTO users SELECT * FROM x", Refused("WITH")),
+    ("INSERT INTO users (id) OVERRIDING SYSTEM VALUE VALUES (1)", Refused("OVERRIDING")),
+    ("INSERT INTO users (id) VALUES (nextval('users_id_seq'))", Refused("nextval")),
+    ("INSERT INTO users (id) SELECT pg_catalog.nextval('users_id_seq')", Refused("nextval")),
+    ("INSERT INTO users (id) VALUES (pg_terminate_backend(1))", Refused("pg_terminate_backend")),
+    ("INSERT INTO users (tags[1]) VALUES ('x')", Refused("array element")),
+    ("INSERT INTO users (id, id) VALUES (1, 2)", Refused("twice")),
+    ("INSERT INTO users VALUES (1, 2), (3)", Refused("same length")),
+    ("INSERT INTO users WITH d AS (DELETE FROM users WHERE id = 1 RETURNING *) SELECT * FROM d", Refused("CTE")),
     ("WITH d AS (DELETE FROM users WHERE id = 1 RETURNING *) SELECT * FROM d", Refused("")),
     ("EXPLAIN ANALYZE DELETE FROM users WHERE id = 1", Refused("EXPLAIN ANALYZE")),
     ("SELECT * INTO backup FROM users", Refused("INTO")),
@@ -91,6 +111,9 @@ fn every_statement_gets_the_right_treatment() {
             (Read, Ok(Analysis::Read { .. })) => true,
             (Update, Ok(Analysis::Write(p))) => p.kind == WriteKind::Update,
             (Delete, Ok(Analysis::Write(p))) => p.kind == WriteKind::Delete,
+            (Values(n), Ok(Analysis::Insert(p))) => matches!(&p.source, InsertSource::Values(rows) if rows.len() == *n),
+            (InsertSelect, Ok(Analysis::Insert(p))) => matches!(p.source, InsertSource::Select(_)),
+            (InsertDefaults, Ok(Analysis::Insert(p))) => p.source == InsertSource::Defaults,
             (Refused(why), Ok(Analysis::Refused(msg))) => msg.contains(why) && msg.ends_with("Nothing was run.") || why.is_empty() || *why == "Nothing" && msg.contains("Nothing"),
             (Invalid, Err(_)) => true,
             _ => false,

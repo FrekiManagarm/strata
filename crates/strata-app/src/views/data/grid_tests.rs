@@ -1212,7 +1212,7 @@ fn set(name: &str, value: &str) -> DraftAction {
     DraftAction::Update(vec![cell(name, value)])
 }
 
-fn stage(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, draft: &DraftProposal, cx: &mut TestAppContext) -> Result<(), String> {
+fn stage(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, draft: &DraftProposal, cx: &mut TestAppContext) -> Result<usize, String> {
     with_view(handle, view, cx, |v, window, cx| v.stage_draft(draft, window, cx))
 }
 
@@ -1305,4 +1305,30 @@ fn a_console_draft_follows_a_table_altered_since_it_was_loaded(cx: &mut TestAppC
         assert_eq!(v.originals["1"].values[..3], [None, Some("1".into()), Some("ana@x.y".into())]);
         assert_eq!(v.changes.update_count(), 1);
     });
+}
+
+#[gpui_kit::test]
+fn console_inserts_wait_as_new_rows(cx: &mut TestAppContext) {
+    let (handle, view, applies) = open_writable("orders", cx);
+    let blank = Row { values: vec![None; people().len()] };
+    let row = |cells: &[(String, Option<String>)]| DraftRow { stored: blank.clone(), action: DraftAction::Insert(cells.to_vec()) };
+    let first = [cell("email", "a@x.y"), ("note".to_string(), None)];
+    let mut draft = console_draft(DraftAction::Delete);
+    draft.rows = vec![row(&first), row(&[cell("note", "no email")])];
+    assert_eq!(stage(handle, &view, &draft, cx), Ok(2));
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.table.name.as_str(), v.row_count(), v.changes.insert_count()), ("people", 3, 2));
+        assert_eq!(v.shown_key(), v.key_at(0), "the first one is shown");
+        assert!(v.editor.is_some(), "and can be edited");
+    });
+    assert_eq!(given(&view, cx)[0], first);
+
+    // Run again, they are added again: said, not guessed.
+    assert_eq!(stage(handle, &view, &draft, cx), Ok(4));
+    // One lacks its email: the review stops on it, like a row typed by hand.
+    with_view(handle, &view, cx, |v, window, cx| v.review(window, cx));
+    assert_eq!(error(&view, cx).as_deref(), Some("email is required"));
+    type_in(handle, &view, 1, "b@x.y", cx);
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+    assert_eq!(applies.lock().unwrap()[0].1.insert_count(), 4);
 }

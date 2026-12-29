@@ -62,7 +62,10 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
                 CASE WHEN $1::text IS NOT NULL AND a.attgenerated = '' THEN
                      COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = c.oid AND d.adnum = a.attnum),
                               t.typdefault)
-                END
+                END,
+                format_type(a.atttypid, a.atttypmod),
+                -- Row (1), BEFORE (2) and INSERT (4), and not disabled.
+                EXISTS (SELECT 1 FROM pg_trigger g WHERE g.tgrelid = c.oid AND g.tgtype & 7 = 7 AND g.tgenabled IN ('O', 'A'))
          FROM pg_attribute a
          JOIN pg_class c ON c.oid = a.attrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -101,6 +104,8 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
             };
             let mut column = Column::new(r.get::<_, String>(2), ty.clone(), kind);
             column.sql_type = r.get(4);
+            column.declared_type = r.get(16);
+            column.insert_trigger = r.get(17);
             column.primary_key = r.get(8);
             column.unique = r.get(9);
             let generated: bool = r.get(10);

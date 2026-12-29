@@ -62,6 +62,12 @@ the screen shows what Postgres will store (`Column::when_omitted`). Apply runs
 updates, deletes, then inserts, and each `INSERT` returns the row as stored,
 which the inspector shows even when the page or the filters leave it out.
 
+A typed `INSERT` becomes such rows (`strata_drafts::InsertPlan`): its values,
+from `VALUES` or a `SELECT`, are computed in a read-only transaction and cast
+to their column's type, and nothing is inserted. Columns left out or given as
+`DEFAULT` stay up to Postgres. `ON CONFLICT`, `RETURNING`, `OVERRIDING` and
+`nextval()` are refused.
+
 ## Releases and self-update
 
 All crates share `[workspace.package] version`. Work lands on `dev`, and
@@ -183,15 +189,17 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
   saved in `connections.toml`; missing means `none`, and a read-only
   connection (prod included) never gets more than `read`.
-  `Backend::propose_changes` takes an agent's `UPDATE`s and `DELETE`s and
-  drafts them like the console does (`strata_drafts::analyze`, then the
+  `Backend::propose_changes` takes an agent's `INSERT`s, `UPDATE`s and
+  `DELETE`s and drafts them like the console does (`strata_drafts::analyze`, then the
   preview `SELECT`), so the values shown as "before" come from the database.
   With `read` access the attempt is recorded as `Blocked` and nothing runs.
   `backend/sessions.rs` keeps sessions in `agent_sessions.json` (0600, next
   to the connections; pending ones always, plus the last 200 resolved).
   Apply writes exactly the reviewed rows, by primary key, for every table
   in one transaction (`Db::apply_all`); a row changed since the agent read
-  it makes the session `Stale` and nothing is written.
+  it makes the session `Stale` and nothing is written. Tables are written in
+  the order the statements name them, and the keys of the rows inserted are
+  kept with the session: `get_session` returns them (`created_keys`).
 
 ## Tests
 
