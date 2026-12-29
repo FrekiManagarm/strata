@@ -209,25 +209,95 @@ const FORBIDDEN_PREFIXES: &[&str] = &[
     "pg_create_",
     "pg_replication_origin_",
     "pg_backup_",
+    "pg_background_",
     "pg_wal_replay_",
 ];
+
+/// Functions that run SQL given as text, or built from the names given: what
+/// it calls escapes the lists above.
+const SQL_TEXT_FUNCTIONS: &[&str] =
+    &["query_to_xml", "query_to_xmlschema", "query_to_xml_and_xmlschema", "ts_stat", "connectby", "xpath_table"];
 
 /// Every name `sql` may call as a function: the ones the parser reports,
 /// and any name before a `(`. The parser alone misses the calls inside
 /// `VALUES`, `ARRAY[…]`, `LIMIT` and a few other places.
 fn called_functions(sql: &str, parsed: &pg_query::ParseResult) -> Vec<String> {
     let mut called = parsed.functions();
-    for pair in tokens(sql).windows(2).filter(|pair| pair[1] == "(") {
-        let name = pair[0];
-        if let Some(quoted) = name.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
-            called.push(quoted.replace("\"\"", "\""));
-        } else if name.starts_with(|c: char| c.is_alphabetic() || c == '_') {
-            // Not an operator: `flags & (1 | 4)` calls nothing.
-            called.push(name.to_ascii_lowercase());
-        }
-    }
+    called.extend(tokens(sql).windows(2).filter(|pair| pair[1] == "(").filter_map(|pair| name(pair[0])));
     called.sort();
     called
+}
+
+/// The name a token spells, if it is one. Not an operator:
+/// `flags & (1 | 4)` calls nothing.
+fn name(token: &str) -> Option<String> {
+    match token.strip_prefix('"').and_then(|n| n.strip_suffix('"')) {
+        Some(quoted) => Some(quoted.replace("\"\"", "\"")),
+        None => token.starts_with(|c: char| c.is_alphabetic() || c == '_').then(|| token.to_ascii_lowercase()),
+    }
+}
+
+/// Why `sql` calls a function that runs SQL Strata can't check, if it does.
+/// `crosstab('SELECT …')`, the usual way to pivot, is fine when its queries
+/// are written out: they are checked like any other.
+fn unchecked_sql(sql: &str, parsed: &pg_query::ParseResult) -> Option<String> {
+    let runs_text = |f: &String| SQL_TEXT_FUNCTIONS.contains(&f.rsplit('.').next().unwrap_or(f));
+    if let Some(function) = called_functions(sql, parsed).into_iter().find(runs_text) {
+        return Some(format!("{function}() runs SQL given as text, which Strata can't check"));
+    }
+    let tokens = tokens(sql);
+    tokens.windows(2).enumerate().filter(|(_, pair)| pair[1] == "(").find_map(|(i, pair)| {
+        let function = name(pair[0])?;
+        let arguments = arguments(&tokens[i + 2..]);
+        // `ts_rewrite(query, target, substitute)` runs nothing.
+        if function == "ts_rewrite" && arguments.len() != 3 {
+            return Some("ts_rewrite() with a query runs SQL given as text, which Strata can't check".into());
+        }
+        if !function.starts_with("crosstab") {
+            return None;
+        }
+        arguments.iter().find_map(|argument| match argument {
+            [number] if number.bytes().all(|b| b.is_ascii_digit()) => None,
+            [text] if let Some(query) = literal(text) => match analyze(&query) {
+                Ok(Analysis::Read { .. }) => None,
+                Ok(Analysis::Refused(why)) => Some(format!("the query given to {function}() is refused: {}", why.trim_end_matches(" Nothing was run.").trim_end_matches('.'))),
+                Ok(_) => Some(format!("the query given to {function}() is a write")),
+                Err(why) => Some(format!("the query given to {function}() isn't valid SQL: {why}")),
+            },
+            _ => Some(format!("{function}() needs its queries written as plain text, 'SELECT …' or $$SELECT …$$, for Strata to check them")),
+        })
+    })
+}
+
+/// The arguments of a call, from the tokens after its `(`.
+fn arguments<'a, 'b>(tokens: &'b [&'a str]) -> Vec<&'b [&'a str]> {
+    let (mut depth, mut start, mut found) = (0, 0, vec![]);
+    for (i, token) in tokens.iter().enumerate() {
+        match *token {
+            "(" | "[" => depth += 1,
+            ")" if depth == 0 => {
+                found.push(&tokens[start..i]);
+                break;
+            }
+            ")" | "]" => depth -= 1,
+            "," if depth == 0 => {
+                found.push(&tokens[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The text of a plain string constant: `'…'` or `$tag$…$tag$`. Not `E'…'`,
+/// nor one with a backslash, which older settings read as an escape.
+fn literal(token: &str) -> Option<String> {
+    if let Some(quoted) = token.strip_prefix('\'').and_then(|t| t.strip_suffix('\'')) {
+        return (!quoted.contains('\\')).then(|| quoted.replace("''", "'"));
+    }
+    let tag = &token[..token.strip_prefix('$')?.find('$')? + 2];
+    token.strip_prefix(tag)?.strip_suffix(tag).map(String::from)
 }
 
 /// The tokens of `sql` as written, without its comments.
@@ -254,7 +324,7 @@ fn escaped_call(sql: &str) -> Option<String> {
 /// The first function `sql` calls that may have effects outside the
 /// transaction, if any. A name spelled with Unicode escapes counts as one:
 /// it could be any of them.
-fn forbidden_function(sql: &str, parsed: &pg_query::ParseResult) -> Option<String> {
+fn outside_function(sql: &str, parsed: &pg_query::ParseResult) -> Option<String> {
     let called = called_functions(sql, parsed).into_iter().find(|name| {
         let bare = name.strip_prefix("pg_catalog.").unwrap_or(name);
         // `public.dblink_exec`: extensions live in any schema.
@@ -264,8 +334,11 @@ fn forbidden_function(sql: &str, parsed: &pg_query::ParseResult) -> Option<Strin
     called.or_else(|| escaped_call(sql))
 }
 
-fn forbidden_message(function: &str) -> String {
-    format!("{function}() acts outside the read-only transaction Strata runs queries in")
+/// Why the functions `sql` calls keep it from running, if they do.
+fn forbidden_call(sql: &str, parsed: &pg_query::ParseResult) -> Option<String> {
+    outside_function(sql, parsed)
+        .map(|f| format!("{f}() acts outside the read-only transaction Strata runs queries in"))
+        .or_else(|| unchecked_sql(sql, parsed))
 }
 
 /// Check that `condition` is a plain boolean expression, fit for the grid's
@@ -313,8 +386,8 @@ pub fn check_condition(condition: &str) -> Result<(), String> {
     if !parsed.dml_tables().is_empty() {
         return refused("it modifies data");
     }
-    if let Some(function) = forbidden_function(condition, &parsed) {
-        return refused(&forbidden_message(&function));
+    if let Some(why) = forbidden_call(condition, &parsed) {
+        return refused(&why);
     }
     Ok(())
 }
@@ -333,8 +406,8 @@ pub fn analyze(sql: &str) -> Result<Analysis, String> {
         return Ok(Analysis::Refused("Nothing to run.".into()));
     };
     let text = statement_text(sql, raw);
-    if let Some(function) = forbidden_function(sql, &parsed) {
-        return Ok(refuse(&forbidden_message(&function)));
+    if let Some(why) = forbidden_call(sql, &parsed) {
+        return Ok(refuse(&why));
     }
     Ok(match node {
         NodeEnum::SelectStmt(select) => {
@@ -801,6 +874,39 @@ mod tests {
         }
         assert_eq!(check_condition("plan & (1) > 0"), Ok(()));
         assert_eq!(check_condition("tags && (ARRAY['a'])"), Ok(()));
+    }
+
+    #[test]
+    fn sql_given_as_text_is_refused_or_checked() {
+        for (sql, why) in [
+            ("SELECT query_to_xml('select pg_terminate_backend(1)', true, false, '')", "query_to_xml() runs SQL"),
+            ("SELECT pg_catalog.Query_To_XmlSchema('select 1', true, false, '')", "runs SQL"),
+            ("VALUES (\"query_to_xml_and_xmlschema\" /* x */ ('select 1', true, false, ''))", "runs SQL"),
+            ("SELECT * FROM ts_stat('SELECT v FROM docs')", "runs SQL"),
+            ("SELECT ts_rewrite('a'::tsquery, 'SELECT t, s FROM aliases')", "runs SQL"),
+            ("SELECT * FROM public.connectby('t', 'id', 'up', '1', 0) AS t(id int, up int, level int)", "runs SQL"),
+            ("INSERT INTO users (note) VALUES (query_to_xml('select 1', true, false, '')::text)", "runs SQL"),
+            ("SELECT * FROM crosstab('SELECT pg_sle' || 'ep(1)') AS t(a int)", "plain text"),
+            ("SELECT * FROM crosstab(E'SELECT 1') AS t(a int)", "plain text"),
+            ("SELECT * FROM crosstab((SELECT q FROM queries)) AS t(a int)", "plain text"),
+            ("SELECT * FROM crosstab('SELECT pg_sleep(1)') AS t(a int)", "outside the read-only transaction"),
+            ("SELECT * FROM crosstab($$SELECT 1$$, $q$SELECT query_to_xml('x', true, false, '')$q$) AS t(a int)", "runs SQL"),
+            ("SELECT * FROM crosstab2('DELETE FROM users WHERE id = 1')", "is a write"),
+            ("SELECT * FROM crosstab('SELECT 1; SELECT 2') AS t(a int)", "one statement"),
+        ] {
+            assert!(refused(sql).contains(why), "{sql}: {}", refused(sql));
+        }
+        assert!(check_condition("query_to_xml('select 1', true, false, '') IS NOT NULL").is_err());
+
+        for sql in [
+            "SELECT * FROM crosstab('SELECT u, ''k'', n FROM t ORDER BY 1, 2', $$VALUES ('k')$$) AS ct(u text, k int)",
+            "SELECT * FROM public.crosstab3($q$SELECT u, k, n FROM t$q$)",
+            "SELECT * FROM crosstab('SELECT u, k, n FROM t', 3) AS ct(u text, k int)",
+            "SELECT ts_rewrite('a & b'::tsquery, to_tsquery('english', 'a'), 'c'::tsquery)",
+            "SELECT 'query_to_xml(1)', query_to_xml FROM table_to_xml('users', true, false, '')",
+        ] {
+            assert!(matches!(analyze(sql).unwrap(), Analysis::Read { .. }), "{sql}");
+        }
     }
 
     #[test]

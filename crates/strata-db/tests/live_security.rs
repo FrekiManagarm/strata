@@ -72,6 +72,7 @@ fn nothing_writes_outside_apply() {
         format!("INSERT INTO {S}.audit (what) VALUES ('x') RETURNING *"),
         "VALUES (pg_terminate_backend(pg_backend_pid()))".into(),
         "SELECT ARRAY[pg_sleep(0)]".into(),
+        "SELECT query_to_xml('select pg_terminate_backend(pg_backend_pid())', true, false, '')".into(),
         format!("INSERT INTO {S}.items VALUES (9999, pg_sleep(0)::text)"),
         format!("UPDATE {S}.items SET name = 'x'"),
         format!("DELETE FROM {S}.items"),

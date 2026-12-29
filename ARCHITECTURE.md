@@ -68,6 +68,13 @@ to their column's type, and nothing is inserted. Columns left out or given as
 `DEFAULT` stay up to Postgres. `ON CONFLICT`, `RETURNING`, `OVERRIDING` and
 `nextval()` are refused.
 
+A read-only transaction doesn't stop everything: `strata-drafts` also refuses
+functions that act outside it (`pg_terminate_backend()`, `pg_sleep()`,
+`dblink()`…) and those that run SQL given as text (`query_to_xml()`,
+`ts_stat()`…), wherever they are called. `crosstab()` is allowed when its
+queries are plain string constants, checked in turn. A function written by the
+user that runs such SQL itself isn't detected.
+
 ## Releases and self-update
 
 All crates share `[workspace.package] version`. Work lands on `dev`, and
