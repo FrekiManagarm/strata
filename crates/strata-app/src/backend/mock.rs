@@ -578,6 +578,10 @@ impl Backend for MockBackend {
         Ok(())
     }
 
+    fn explores_vectors(&self) -> bool {
+        true
+    }
+
     fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
         if *table != fixtures::documents_table() {
             return Err(no_data(table));

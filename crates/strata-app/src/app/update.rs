@@ -4,9 +4,7 @@
 //! `strata-vX.Y.Z-<target>.tar.gz` per target plus a `SHA256SUMS` asset, built
 //! by `.github/workflows/release-plz.yml`. At startup [`UpdateNotice`] asks
 //! GitHub, off the UI thread, whether a newer version exists. If one does, a
-//! small notice offers to install it. Installing replaces the `strata`
-//! executable on disk, once the archive's signature and checksum check out.
-//! The running process keeps the old code until the user restarts.
+//! small notice offers to install it, then to restart into the new version.
 //!
 //! ## Signature
 //!
@@ -22,14 +20,35 @@
 //! The current version is the workspace version (`[workspace.package]`),
 //! baked in at compile time.
 //!
-//! Self-update only applies to the portable binary. It is off in debug builds,
-//! inside a macOS `.app` bundle (replacing the executable would break the
-//! bundle's signature), and when `STRATA_NO_UPDATE_CHECK` is set.
+//! Self-update is off in debug builds, when `STRATA_NO_UPDATE_CHECK` is set,
+//! and inside a `.app` that isn't laid out as `X.app/Contents/MacOS/<bin>`.
+//! There are two paths:
+//!
+//! - A portable binary is replaced in place from its
+//!   `strata-vX.Y.Z-<target>.tar.gz`, once the archive's signature and
+//!   checksum check out, and restarting re-executes it.
+//! - A `Strata.app` is replaced as a whole (replacing only its executable
+//!   would break the bundle's code signature) from
+//!   `Strata-vX.Y.Z-<arm64|x86_64>.app.tar.gz`. The archive must carry the
+//!   zipsign signature above, and the unpacked bundle must pass `codesign`
+//!   against `bundle::BUNDLE_REQUIREMENT` (Developer ID, Strata's
+//!   identifier, our team) and be exactly the version offered before it
+//!   takes the old one's place. Restarting quits, and a detached helper
+//!   opens the new bundle once this process is gone. When the folder holding
+//!   the app can't be written to (a mounted DMG, an `/Applications` the user
+//!   can't write to), or the install fails, the notice links to the release
+//!   page.
+//!
+//! The running process keeps the old code until the user restarts.
+
+use std::path::{Path, PathBuf};
 
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::ui::*;
+
+mod bundle;
 
 const REPO_OWNER: &str = "FrekiManagarm";
 const REPO_NAME: &str = "strata";
@@ -38,30 +57,43 @@ const BIN_NAME: &str = "strata";
 /// The ed25519 key release archives are signed with (raw, 32 bytes). The
 /// signing key is the `STRATA_RELEASE_SIGNING_KEY` secret of the release
 /// workflow.
-const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/release.pub");
+pub(super) const RELEASE_KEY: self_update::VerifyingKey = *include_bytes!("../../keys/release.pub");
 
 /// The version this binary was built as.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Whether this build should look for updates at all.
-fn enabled() -> bool {
+/// How this copy of Strata was installed, which decides what an update replaces.
+#[derive(Clone, Debug, PartialEq)]
+enum InstallKind {
+    /// A portable `strata` executable, replaced in place.
+    Binary,
+    /// A macOS app bundle (the path of `X.app`), replaced as a whole.
+    Bundle(PathBuf),
+}
+
+/// How this build was installed, or `None` when it should not look for updates at all.
+fn installation() -> Option<InstallKind> {
     let exe = std::env::current_exe().ok();
-    should_check(
+    install_kind(
         cfg!(debug_assertions),
         std::env::var_os("STRATA_NO_UPDATE_CHECK").is_some(),
         exe.as_deref(),
     )
 }
 
-fn should_check(debug_build: bool, opted_out: bool, exe: Option<&std::path::Path>) -> bool {
+fn install_kind(debug_build: bool, opted_out: bool, exe: Option<&Path>) -> Option<InstallKind> {
     if debug_build || opted_out {
-        return false;
+        return None;
     }
-    match exe {
-        // Inside `Foo.app/Contents/MacOS/`: the bundle is updated as a whole, not by us.
-        Some(path) => !path.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")),
-        None => false,
+    let exe = exe?;
+    if let Some(root) = bundle::bundle_root(exe) {
+        return Some(InstallKind::Bundle(root));
     }
+    // Inside a `.app` but not laid out as `X.app/Contents/MacOS/<bin>`: unknown layout, touch nothing.
+    if exe.components().any(|c| c.as_os_str().to_string_lossy().ends_with(".app")) {
+        return None;
+    }
+    Some(InstallKind::Binary)
 }
 
 fn updater(tag: Option<&str>) -> self_update::errors::Result<self_update::backends::github::Update> {
@@ -99,26 +131,41 @@ fn install(version: &str) -> anyhow::Result<()> {
 enum State {
     Idle,
     Available(String),
+    /// A newer version exists, but the app's folder can't be written to: offer the release page.
+    Download(String),
     Installing(String),
     ReadyToRestart(String),
-    Failed(String),
+    /// The error, and for a bundle the version whose release page is the way forward.
+    Failed(String, Option<String>),
+}
+
+/// A button opening the release page of `version`.
+fn download_button(version: &str, cx: &mut Context<UpdateNotice>) -> AnyElement {
+    let url = format!("https://github.com/{REPO_OWNER}/{REPO_NAME}/releases/tag/v{version}");
+    btn_primary("update-download", "Download").on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))).into_any_element()
 }
 
 /// The bottom-right notice: hidden unless an update is available or underway.
 pub struct UpdateNotice {
     state: State,
+    kind: Option<InstallKind>,
 }
 
 impl UpdateNotice {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let notice = Self { state: State::Idle };
-        if enabled() {
+        let notice = Self { state: State::Idle, kind: installation() };
+        if notice.kind.is_some() {
             let task = crate::backend::blocking(cx, check);
             cx.spawn(async move |this, cx| {
                 let Some(result) = task.await else { return };
                 this.update(cx, |this, cx| {
                     match result {
-                        Ok(Some(version)) => this.state = State::Available(version),
+                        Ok(Some(version)) => {
+                            this.state = match &this.kind {
+                                Some(InstallKind::Bundle(app)) if !bundle::can_replace(app) => State::Download(version),
+                                _ => State::Available(version),
+                            }
+                        }
                         Ok(None) => {}
                         // A failed check (offline, rate limit…) is not worth bothering the user.
                         Err(e) => tracing::warn!("update check failed: {e:#}"),
@@ -139,7 +186,12 @@ impl UpdateNotice {
         self.state = State::Installing(version.clone());
         cx.notify();
         let v = version.clone();
-        let task = crate::backend::blocking(cx, move || install(&v));
+        let kind = self.kind.clone();
+        let is_bundle = matches!(kind, Some(InstallKind::Bundle(_)));
+        let task = crate::backend::blocking(cx, move || match kind {
+            Some(InstallKind::Bundle(app)) => bundle::install_bundle(&v, &app),
+            _ => install(&v),
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await.unwrap_or_else(|| Err(anyhow::anyhow!("the update stopped unexpectedly")));
             this.update(cx, |this, cx| {
@@ -147,7 +199,7 @@ impl UpdateNotice {
                     Ok(()) => State::ReadyToRestart(version),
                     Err(e) => {
                         tracing::warn!("update to {version} failed: {e:#}");
-                        State::Failed(format!("{e:#}"))
+                        State::Failed(format!("{e:#}"), is_bundle.then_some(version))
                     }
                 };
                 cx.notify();
@@ -158,9 +210,19 @@ impl UpdateNotice {
     }
 
     fn restart(&mut self, cx: &mut Context<Self>) {
+        if let Some(InstallKind::Bundle(app)) = &self.kind {
+            match bundle::relaunch(app) {
+                Ok(()) => cx.quit(),
+                Err(e) => {
+                    self.state = State::Failed(format!("couldn't restart: {e}"), None);
+                    cx.notify();
+                }
+            }
+            return;
+        }
         // Replaces this process with the new executable; returns only on failure.
         let Err(e) = self_update::restart::restart();
-        self.state = State::Failed(format!("couldn't restart: {e}"));
+        self.state = State::Failed(format!("couldn't restart: {e}"), None);
         cx.notify();
     }
 
@@ -182,6 +244,7 @@ impl Render for UpdateNotice {
                         .into_any_element(),
                 ),
             ),
+            State::Download(v) => (format!("Strata {v} is available"), Some(download_button(v, cx))),
             State::Installing(v) => (format!("Installing Strata {v}…"), None),
             State::ReadyToRestart(v) => (
                 format!("Strata {v} is installed"),
@@ -191,7 +254,7 @@ impl Render for UpdateNotice {
                         .into_any_element(),
                 ),
             ),
-            State::Failed(e) => (format!("Update failed: {e}"), None),
+            State::Failed(e, download) => (format!("Update failed: {e}"), download.as_deref().map(|v| download_button(v, cx))),
         };
         let dismissable = !matches!(self.state, State::Installing(_));
 
@@ -222,25 +285,31 @@ impl Render for UpdateNotice {
 
 #[cfg(test)]
 mod tests {
-    use super::should_check;
+    use super::{install_kind, InstallKind};
     use std::path::Path;
 
     #[test]
     fn checks_a_portable_release_binary() {
-        assert!(should_check(false, false, Some(Path::new("/Users/me/.local/bin/strata"))));
+        assert_eq!(install_kind(false, false, Some(Path::new("/Users/me/.local/bin/strata"))), Some(InstallKind::Binary));
     }
 
     #[test]
     fn never_checks_debug_builds_or_when_opted_out() {
         let exe = Some(Path::new("/usr/local/bin/strata"));
-        assert!(!should_check(true, false, exe));
-        assert!(!should_check(false, true, exe));
+        assert_eq!(install_kind(true, false, exe), None);
+        assert_eq!(install_kind(false, true, exe), None);
     }
 
     #[test]
-    fn leaves_app_bundles_alone() {
-        let exe = Some(Path::new("/Applications/Strata.app/Contents/MacOS/strata"));
-        assert!(!should_check(false, false, exe));
+    fn updates_app_bundles_as_a_whole() {
+        let exe = Path::new("/Applications/Strata.app/Contents/MacOS/strata");
+        assert_eq!(install_kind(false, false, Some(exe)), Some(InstallKind::Bundle("/Applications/Strata.app".into())));
+    }
+
+    #[test]
+    fn leaves_unknown_bundle_layouts_alone() {
+        let exe = Path::new("/Applications/Strata.app/Contents/Resources/strata");
+        assert_eq!(install_kind(false, false, Some(exe)), None);
     }
 
     /// Signed with the release signing key: proves `keys/release.pub` is
@@ -272,6 +341,6 @@ mod tests {
 
     #[test]
     fn does_not_check_without_a_known_executable() {
-        assert!(!should_check(false, false, None));
+        assert_eq!(install_kind(false, false, None), None);
     }
 }

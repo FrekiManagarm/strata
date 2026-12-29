@@ -15,7 +15,8 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 ## 2. Explorateur de vecteurs
 
 - [ ] Remplacer le mock de `nearest_neighbors` par une vraie requête pgvector : détection des colonnes `vector`,
-      choix de l'opérateur de distance (`<->`, `<=>`, `<#>`).
+      choix de l'opérateur de distance (`<->`, `<=>`, `<#>`). D'ici là, l'écran est masqué sur une vraie base
+      (`Backend::explores_vectors`).
 
 ## 3. Console SQL
 
