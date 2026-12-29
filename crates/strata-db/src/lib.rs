@@ -40,6 +40,7 @@ use tokio_postgres::Client;
 
 pub use error::{Error, Result};
 pub use tunnel::SshParams;
+pub use write::Applied;
 
 /// Everything needed to open a session.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -326,9 +327,8 @@ impl Db {
         })
     }
 
-    /// Run `changes` in one `READ WRITE` transaction. Returns
-    /// `(updated, deleted)`.
-    pub fn apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<(usize, usize)> {
+    /// Run `changes` in one `READ WRITE` transaction.
+    pub fn apply(&self, params: &ConnectParams, table: &TableRef, changes: &ChangeSet) -> Result<Applied> {
         let session = self.session(params);
         let (table, changes) = (table.clone(), changes.clone());
         self.run(async move {
@@ -340,8 +340,8 @@ impl Db {
 
     /// Run changes to several tables in one `READ WRITE` transaction: all
     /// of them, or nothing. A row changed since it was read fails with
-    /// [`Error::Conflict`]. Returns `(updated, deleted)`.
-    pub fn apply_all(&self, params: &ConnectParams, changes: &[(TableRef, ChangeSet)]) -> Result<(usize, usize)> {
+    /// [`Error::Conflict`].
+    pub fn apply_all(&self, params: &ConnectParams, changes: &[(TableRef, ChangeSet)]) -> Result<Applied> {
         let session = self.session(params);
         let changes = changes.to_vec();
         self.run(async move {

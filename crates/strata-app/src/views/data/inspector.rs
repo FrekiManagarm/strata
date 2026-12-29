@@ -17,6 +17,7 @@ use super::tabs::Side;
 use super::{DataEvent, DataView};
 use crate::ui::*;
 use strata_core::catalog;
+use strata_core::changeset::{NewRow, is_new_key};
 use strata_core::json;
 use strata_core::table::{Column, ColumnKind, ReadOnly, Row, RowKey, TableRef, Value};
 
@@ -77,11 +78,19 @@ fn parse(col: &Column, text: &str, stored: &Value, stored_text: &str) -> Result<
     if text == stored_text {
         return Ok(stored.clone());
     }
+    parse_text(col, text)
+}
+
+/// The value `text` is for `col`, or why it can't be one.
+pub(super) fn parse_text(col: &Column, text: &str) -> Result<Value, String> {
     if text.trim().is_empty() && !holds_empty_text(col) {
         return Ok(None);
     }
     match &col.kind {
         ColumnKind::Json => json::compact(text).map(Some).map_err(|e| format!("Invalid JSON: {e}")),
+        // Postgres files these with the numbers, but writes them otherwise
+        // (`$1,234.50`, `public.users`): it is the judge of them.
+        ColumnKind::Number if col.ty == "money" || col.ty.starts_with("reg") => Ok(Some(text.trim().to_string())),
         ColumnKind::Number => {
             let t = text.trim();
             if t.parse::<f64>().is_ok() {
@@ -94,6 +103,18 @@ fn parse(col: &Column, text: &str, stored: &Value, stored_text: &str) -> Result<
     }
 }
 
+/// What an empty field stands for. `given` is the draft of a new row's
+/// column: left out, or a value.
+fn placeholder(col: &Column, stored: &Value, given: Option<Option<&Value>>) -> SharedString {
+    match given {
+        Some(None) => col.when_omitted().into(),
+        Some(Some(None)) => "NULL".into(),
+        Some(Some(Some(_))) => "empty".into(),
+        None if stored.is_none() || !holds_empty_text(col) => "NULL".into(),
+        None => "empty".into(),
+    }
+}
+
 /// The editors of the row in the inspector.
 pub(super) struct RowEditor {
     pub key: RowKey,
@@ -103,33 +124,35 @@ pub(super) struct RowEditor {
 
 impl RowEditor {
     /// Editors for the editable columns of a row, showing `shown` (drafts
-    /// applied) over `stored`.
-    fn new(key: RowKey, stored: &Row, shown: &Row, columns: &[Column], window: &mut Window, cx: &mut Context<DataView>) -> Self {
+    /// applied) over `stored`. A new row (`new`) has one for every column
+    /// Postgres lets it set, its key included.
+    fn new(key: RowKey, new: Option<&NewRow>, stored: &Row, shown: &Row, columns: &[Column], window: &mut Window, cx: &mut Context<DataView>) -> Self {
         let mut fields = vec![];
         let mut subscriptions = vec![];
-        for (i, col) in columns.iter().enumerate().filter(|(_, c)| c.editable) {
+        for (i, col) in columns.iter().enumerate().filter(|(_, c)| if new.is_some() { !c.generated } else { c.editable }) {
             let text = editor_text(col, &shown.values[i]);
-            let placeholder = if stored.values[i].is_none() || !holds_empty_text(col) { "NULL" } else { "empty" };
-            let on_change = move |this: &mut DataView, event: &InputEvent, cx: &mut Context<DataView>| {
+            let placeholder = placeholder(col, &stored.values[i], new.map(|row| row.cells.get(&col.name)));
+            let on_change = move |this: &mut DataView, event: &InputEvent, window: &mut Window, cx: &mut Context<DataView>| {
                 if matches!(event, InputEvent::Change) {
                     this.stage_field(i, cx);
+                    this.sync_placeholder(i, window, cx);
                 }
             };
             let editor = match &col.kind {
                 ColumnKind::Enum(options) => FieldEditor::Choice { options: options.clone(), value: text },
                 ColumnKind::Json => {
                     let editor = cx.new(|cx| EditorState::new(window, cx).language("json").line_number(false).indent_guides(false).default_value(text));
-                    subscriptions.push(cx.subscribe(&editor, move |this, _, e: &InputEvent, cx| on_change(this, e, cx)));
+                    subscriptions.push(cx.subscribe_in(&editor, window, move |this, _, e: &InputEvent, window, cx| on_change(this, e, window, cx)));
                     FieldEditor::Json(editor)
                 }
                 ColumnKind::Text if text.contains('\n') || text.chars().count() > ONE_LINE_CHARS => {
                     let input = cx.new(|cx| TextareaState::new(window, cx).auto_grow(1, 8).placeholder(placeholder).default_value(text));
-                    subscriptions.push(cx.subscribe(&input, move |this, _, e: &InputEvent, cx| on_change(this, e, cx)));
+                    subscriptions.push(cx.subscribe_in(&input, window, move |this, _, e: &InputEvent, window, cx| on_change(this, e, window, cx)));
                     FieldEditor::Long(input)
                 }
                 _ => {
                     let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder).default_value(text));
-                    subscriptions.push(cx.subscribe(&input, move |this, _, e: &InputEvent, cx| on_change(this, e, cx)));
+                    subscriptions.push(cx.subscribe_in(&input, window, move |this, _, e: &InputEvent, window, cx| on_change(this, e, window, cx)));
                     FieldEditor::Text(input)
                 }
             };
@@ -163,6 +186,16 @@ impl RowEditor {
         match self.field(column).map(|f| &f.editor) {
             Some(FieldEditor::Text(input)) => input.clone(),
             _ => panic!("column {column} has no one-line field"),
+        }
+    }
+
+    /// Put the cursor in the field of `column`, if it takes text.
+    pub(super) fn focus_column(&self, column: usize, window: &mut Window, cx: &mut App) {
+        match self.field(column).map(|f| &f.editor) {
+            Some(FieldEditor::Text(input)) => input.update(cx, |s, cx| s.focus(window, cx)),
+            Some(FieldEditor::Long(input)) => input.update(cx, |s, cx| s.focus(window, cx)),
+            Some(FieldEditor::Json(editor)) => editor.update(cx, |s, cx| s.focus(window, cx)),
+            _ => {}
         }
     }
 
@@ -222,6 +255,8 @@ struct Shown<'a> {
     row: Row,
     drafted: Vec<usize>,
     deleted: bool,
+    /// Not stored yet.
+    new: bool,
 }
 
 impl DataView {
@@ -247,34 +282,29 @@ impl DataView {
 
     /// Select the row `delta` places away in the loaded rows.
     fn step_row(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let Some(data) = self.data.as_ref() else { return };
-        let Some(key) = self.selected.as_ref() else { return };
-        let Some(pos) = (0..data.rows.len()).position(|i| data.key_at(i) == *key) else { return };
-        let next = pos as isize + delta;
-        if next < 0 || next as usize >= data.rows.len() {
-            return;
-        }
-        let key = data.key_at(next as usize);
-        self.grid_scroll.scroll_to_item(next as usize, ScrollStrategy::Center);
+        let Some(pos) = self.selected.as_ref().and_then(|key| self.position_of(key)) else { return };
+        let Some(next) = pos.checked_add_signed(delta).filter(|&i| i < self.row_count()) else { return };
+        let Some(key) = self.key_at(next) else { return };
+        self.grid_scroll.scroll_to_item(next, ScrollStrategy::Center);
         self.select(key, cx);
     }
 
     /// The row the inspector shows: the selected one, or the first when the
     /// selection is filtered out.
-    fn shown_key(&self) -> Option<RowKey> {
-        let data = self.data.as_ref()?;
+    pub(super) fn shown_key(&self) -> Option<RowKey> {
+        self.data.as_ref()?;
         self.selected
             .clone()
             .filter(|k| self.stored_row(k).is_some())
-            .or_else(|| (!data.rows.is_empty()).then(|| data.key_at(0)))
+            .or_else(|| self.key_at(0))
     }
 
     /// Keep the editors in step with the row on screen. Rows that can't be
-    /// edited, or marked for deletion, have none.
+    /// edited, are marked for deletion or are being applied have none.
     pub(super) fn sync_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self
             .shown_key()
-            .filter(|k| self.inspector_open && self.read_only().is_none() && !self.changes.is_deleted(k));
+            .filter(|k| self.inspector_open && self.read_only().is_none() && !self.is_applying() && !self.changes.is_deleted(k));
         if self.editor.as_ref().map(|e| &e.key) == key.as_ref() {
             return;
         }
@@ -284,7 +314,8 @@ impl DataView {
         let columns = data.columns.clone();
         let mut shown = stored.clone();
         self.changes.apply_to(&key, &mut shown, &columns);
-        self.editor = Some(RowEditor::new(key, &stored, &shown, &columns, window, cx));
+        let new = self.changes.new_row(&key);
+        self.editor = Some(RowEditor::new(key.clone(), new, &stored, &shown, &columns, window, cx));
     }
 
     /// Open the inspector with the cursor in the row's first field.
@@ -303,13 +334,17 @@ impl DataView {
     /// Draft what is typed in the field of `column`. A value that can't be
     /// stored takes the field out of the draft (the inspector says why).
     fn stage_field(&mut self, column: usize, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
+        if self.read_only().is_some() || self.locked(cx) {
             return;
         }
         let (Some(editor), Some(data)) = (self.editor.as_ref(), self.data.as_ref()) else { return };
         let Some(typed) = editor.parsed(column, &data.columns, cx) else { return };
         let key = editor.key.clone();
         let columns = data.columns.clone();
+        if is_new_key(&key) {
+            let text = editor.field(column).map(|f| f.text(cx)).unwrap_or_default();
+            return self.stage_new_field(&key, &columns[column], text, typed, cx);
+        }
         self.remember_original(&key);
         let Some(stored) = self.stored_row(&key).cloned() else { return };
         let value = typed.unwrap_or_else(|_| stored.values[column].clone());
@@ -321,10 +356,54 @@ impl DataView {
         cx.notify();
     }
 
+    /// Emptying a field of a new row leaves its column to Postgres, whatever
+    /// it stood for before: say so.
+    fn sync_placeholder(&self, column: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(editor), Some(data)) = (&self.editor, &self.data) else { return };
+        let (Some(row), Some(field)) = (self.changes.new_row(&editor.key), editor.field(column)) else { return };
+        let col = &data.columns[column];
+        let shown = placeholder(col, &field.stored, Some(row.cells.get(&col.name)));
+        match &field.editor {
+            FieldEditor::Text(input) => input.update(cx, |s, cx| s.set_placeholder(shown, window, cx)),
+            FieldEditor::Long(input) => input.update(cx, |s, cx| s.set_placeholder(shown, window, cx)),
+            FieldEditor::Choice { .. } | FieldEditor::Json(_) => {}
+        }
+    }
+
+    /// Set a column of a new row to what is typed. An emptied field goes
+    /// back to Postgres, unless `NULL` or an empty text was asked for. What
+    /// can't be a value of the column is kept as typed: the review stops on
+    /// it, even once another row is selected.
+    fn stage_new_field(&mut self, key: &str, column: &Column, text: String, typed: Result<Value, String>, cx: &mut Context<Self>) {
+        let given = self.changes.new_row(key).and_then(|r| r.cells.get(&column.name));
+        let asked = given.is_some_and(|v| v.as_deref().unwrap_or_default().is_empty());
+        let empty = text.is_empty() || matches!(typed, Ok(None));
+        if empty && asked {
+            return;
+        }
+        let value = (!empty).then(|| typed.unwrap_or(Some(text)));
+        self.changes.set_new_cell(key, &column.name, value);
+        self.toast = None;
+        cx.notify();
+    }
+
+    /// Set a column of the new row in the inspector to `value`, or leave it
+    /// to Postgres (`None`).
+    fn set_new_cell(&mut self, column: &str, value: Option<Value>, cx: &mut Context<Self>) {
+        let Some(key) = self.shown_key().filter(|_| !self.is_applying()) else { return };
+        self.changes.set_new_cell(&key, column, value);
+        // Its fields are built again, with what they now stand for.
+        self.editor = None;
+        self.toast = None;
+        cx.notify();
+    }
+
     fn pick_choice(&mut self, column: usize, choice: String, cx: &mut Context<Self>) {
+        // In a new row, a second click leaves the column to Postgres again.
+        let new = self.editor.as_ref().is_some_and(|e| is_new_key(&e.key));
         let field = self.editor.as_mut().and_then(|e| e.fields.iter_mut().find(|f| f.column == column));
         if let Some(Field { editor: FieldEditor::Choice { value, .. }, .. }) = field {
-            *value = choice;
+            *value = if new && *value == choice { String::new() } else { choice };
             self.stage_field(column, cx);
         }
     }
@@ -342,22 +421,6 @@ impl DataView {
             FieldEditor::Choice { value, .. } => *value = text,
         }
         self.stage_field(column, cx);
-    }
-
-    /// Show the pending changes for confirmation, unless a field on screen
-    /// can't be drafted as typed: it would be left out without a word.
-    pub(super) fn review(&mut self, cx: &mut Context<Self>) {
-        let error = match (&self.editor, &self.data) {
-            (Some(editor), Some(data)) => editor.error(&data.columns, cx),
-            _ => None,
-        };
-        match error {
-            Some(e) => {
-                self.toast = Some(super::Toast::Error(e));
-                cx.notify();
-            }
-            None => cx.emit(DataEvent::ConfirmApply),
-        }
     }
 
     /// Open `table` in the left pane, narrowed to `column = value`.
@@ -451,6 +514,7 @@ impl DataView {
             row,
             drafted,
             deleted: self.changes.is_deleted(&key),
+            new: is_new_key(&key),
         };
         let groups = Group::ALL.into_iter().filter_map(|group| {
             let fields: Vec<usize> = (0..columns.len()).filter(|&i| Group::of(&columns[i]) == group).collect();
@@ -467,7 +531,7 @@ impl DataView {
                     .into_any_element()
             })
             .collect();
-        let related = data.single_key().map(|_| self.render_related(&key, cx).into_any_element());
+        let related = data.single_key().filter(|_| !shown.new).map(|_| self.render_related(&key, cx).into_any_element());
         panel
             .child(self.render_row_header(&shown, cx))
             .child(
@@ -487,11 +551,12 @@ impl DataView {
         let title_index = self.title_column_index(columns);
         let title = title_index
             .and_then(|i| shown.row.values[i].clone().filter(|v| !v.is_empty()))
-            .map_or_else(|| key.clone().into(), |v| cell_preview(&v));
+            .map_or_else(|| if shown.new { "New row".into() } else { key.clone().into() }, |v| cell_preview(&v));
         let can_cycle = columns.iter().filter(|c| c.kind == ColumnKind::Text).count() > 1;
-        let pos = data.position_of(&key);
-        let total = data.rows.len();
+        let pos = self.position_of(&key);
+        let total = self.row_count();
         let place = match data.single_key() {
+            _ if shown.new => format!("{} · new row", self.table.name),
             Some(k) => format!("{}.{} = {key}", self.table.name, columns[k].name),
             None => format!("{} · row {}", self.table.name, pos.unwrap_or(0) + 1),
         };
@@ -534,12 +599,14 @@ impl DataView {
                     )
                     .child(
                         icon_btn("insp-prev", IconName::ChevronUp)
+                            .test_support()
                             .when(pos.is_none_or(|p| p == 0), |d| d.opacity(0.35))
                             .tooltip(tip(format!("Previous row{at}")))
                             .on_click(cx.listener(|this, _, _, cx| this.step_row(-1, cx))),
                     )
                     .child(
                         icon_btn("insp-next", IconName::ChevronDown)
+                            .test_support()
                             .when(pos.is_none_or(|p| p + 1 >= total), |d| d.opacity(0.35))
                             .tooltip(tip(format!("Next row{at}")))
                             .on_click(cx.listener(|this, _, _, cx| this.step_row(1, cx))),
@@ -555,7 +622,7 @@ impl DataView {
                     .items_center()
                     .gap(px(2.))
                     .child(mono_text(place, 11.5, SUBTLE).min_w_0().truncate())
-                    .when(data.single_key().is_some(), |d| {
+                    .when(data.single_key().is_some() && !shown.new, |d| {
                         d.child(
                             row_icon_btn("insp-copy-key", IconName::Copy, false)
                                 .flex_none()
@@ -564,18 +631,27 @@ impl DataView {
                         )
                     })
                     .child(div().flex_1())
-                    .child(
-                        row_icon_btn("insp-copy", IconName::Braces, false)
-                            .flex_none()
-                            .tooltip(tip("Copy the row as JSON"))
-                            .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
-                    )
+                    .when(!shown.new, |d| {
+                        d.child(
+                            row_icon_btn("insp-copy", IconName::Braces, false)
+                                .flex_none()
+                                .tooltip(tip("Copy the row as JSON"))
+                                .on_click(cx.listener(move |this, _, _, cx| this.copy_row_json(&copy_json, cx))),
+                        )
+                    })
                     .when(can_delete, |d| {
                         d.child(
+                            row_icon_btn("insp-duplicate", IconName::CopyPlus, false)
+                                .flex_none()
+                                .test_support()
+                                .tooltip(tip("Duplicate this row  ⌘D"))
+                                .on_click(cx.listener(|this, _, window, cx| this.duplicate_row(window, cx))),
+                        )
+                        .child(
                             row_icon_btn("insp-del", IconName::Trash, true)
                                 .flex_none()
                                 .test_support()
-                                .tooltip(tip("Delete this row"))
+                                .tooltip(tip(if shown.new { "Remove this new row" } else { "Delete this row" }))
                                 .on_click(cx.listener(move |this, _, _, cx| this.toggle_delete(&del, cx))),
                         )
                     }),
@@ -643,6 +719,8 @@ impl DataView {
                     .child(Editor::new(state).appearance(false).h_full().font_family(mono()).text_size(px(11.5)))
                     .into_any_element()
             }
+            // Computed by Postgres, or left to it.
+            None if shown.new && !changed => self.render_value(i, col, &Some(col.when_omitted()), false),
             None => self.render_value(i, col, value, shown.deleted),
         };
         let mut about = col.ty.clone();
@@ -651,7 +729,12 @@ impl DataView {
         } else if col.unique {
             about.push_str(" · unique");
         }
-        let was = changed.then(|| shown.stored.values[i].as_deref().map_or("NULL".into(), cell_preview));
+        // Fields with no placeholder to say what Postgres will store.
+        if shown.new && !changed && matches!(field.map(|f| &f.editor), Some(FieldEditor::Choice { .. } | FieldEditor::Json(_))) {
+            about.push_str(&format!(" · {}", col.when_omitted()));
+        }
+        let options = if shown.new && field.is_some() { self.render_new_cell_options(col, changed, cx) } else { vec![] };
+        let was = (changed && !shown.new).then(|| shown.stored.values[i].as_deref().map_or("NULL".into(), cell_preview));
         let follow = col.foreign_key.clone().zip(value.clone()).map(|(fk, v)| {
             let target = TableRef::new(fk.schema, fk.table).on(&self.table.connection);
             div()
@@ -688,7 +771,8 @@ impl DataView {
                     .text_size(px(11.5))
                     .text_color(c(DIM))
                     .child(div().min_w_0().truncate().text_size(px(12.)).font_weight(FontWeight::MEDIUM).text_color(c(TEXT)).child(col.name.clone()))
-                    .child(div().flex_none().max_w(px(150.)).truncate().when(was.is_none(), |d| d.ml_auto()).child(about))
+                    .child(div().flex_none().max_w(px(150.)).truncate().when(was.is_none() && !shown.new, |d| d.ml_auto()).child(about))
+                    .when(!options.is_empty(), |d| d.child(div().ml_auto().flex().flex_none().gap(px(8.)).children(options)))
                     .children(was.map(|w| {
                         div()
                             .id(SharedString::from(format!("was-{}", col.name)))
@@ -706,8 +790,36 @@ impl DataView {
                     })),
             )
             .child(div().flex().items_start().gap(px(6.)).child(div().flex_1().min_w_0().flex().child(input)).children(follow))
-            .children(error.map(|e| text(format!("{e}. Not in the draft."), 11., RED_SOFT)))
+            .children(error.map(|e| text(if shown.new { format!("{e}.") } else { format!("{e}. Not in the draft.") }, 11., RED_SOFT)))
             .into_any_element()
+    }
+
+    /// What typing can't say about a column of a new row: `NULL` or an empty
+    /// text, instead of what Postgres would store; or neither, again.
+    fn render_new_cell_options(&self, col: &Column, given: bool, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let option = |id: &str, label: &'static str, hint: String, value: Option<Value>| {
+            let name = col.name.clone();
+            div()
+                .id(SharedString::from(format!("{id}-{name}")))
+                .test_support()
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(STRONG)))
+                .child(label)
+                .tooltip(tip(hint))
+                .on_click(cx.listener(move |this, _, _, cx| this.set_new_cell(&name, value.clone(), cx)))
+                .into_any_element()
+        };
+        if given {
+            return vec![option("reset", "Reset", format!("Leave it to Postgres: {}", col.when_omitted()), None)];
+        }
+        let mut out = vec![];
+        if !col.not_null && col.default.is_some() {
+            out.push(option("set-null", "NULL", "Store NULL instead of the default".into(), Some(None)));
+        }
+        if holds_empty_text(col) {
+            out.push(option("set-empty", "Empty", "Store an empty text".into(), Some(Some(String::new()))));
+        }
+        out
     }
 
     /// A value that can't be edited, whole, with a copy button on hover.
@@ -840,6 +952,7 @@ impl DataView {
             Some((RED, "Marked for deletion".to_string()))
         } else {
             match shown.drafted.len() {
+                _ if shown.new => Some((ACCENT, "New row, not saved yet".to_string())),
                 0 => None,
                 1 => Some((ACCENT, "1 field changed".to_string())),
                 n => Some((ACCENT, format!("{n} fields changed"))),
@@ -868,7 +981,7 @@ impl DataView {
                         small_btn("insp-review", "Review…", true)
                             .test_support()
                             .tooltip(tip("Check every pending change of this table, then apply  ⌘S"))
-                            .on_click(cx.listener(|this, _, _, cx| this.review(cx))),
+                            .on_click(cx.listener(|this, _, window, cx| this.review(window, cx))),
                     ),
             })
     }

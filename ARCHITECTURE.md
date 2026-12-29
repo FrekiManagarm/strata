@@ -53,6 +53,14 @@ sent with `Backend::apply` in one transaction after the user confirms in
 by the backend the same way. Agents' changes arrive as `AgentSession`s and are
 applied or rejected from the agent review screen.
 
+New rows (`views/data/new_rows.rs`) are a list of their own in the
+`ChangeSet`, under provisional keys no stored row can have (`is_new_key`);
+`apply_statements` refuses such a key in an `UPDATE` or a `DELETE`. Only the
+values given are sent: a column left alone is absent from the `INSERT`, and
+the screen shows what Postgres will store (`Column::when_omitted`). Apply runs
+updates, deletes, then inserts, and each `INSERT` returns the row as stored,
+which the inspector shows even when the page or the filters leave it out.
+
 ## Releases and self-update
 
 All crates share `[workspace.package] version`. Work lands on `dev`, and
@@ -126,6 +134,9 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   data-modifying CTE) and the whole query by `analyze`, then runs in a
   `READ ONLY` transaction. The statement shown above the grid is
   `TableQuery::to_sql`.
+- **New rows.** They are listed above the loaded rows, whatever the sort and
+  the filters, until Apply writes them. Grid positions count them first
+  (`DataView::key_at`, `position_of`).
 - **Read-only tables.** Rows are edited by their primary key, so only
   tables with a single-column one are editable (`TableData::read_only_reason`).
   Composite keys, no key, no columns, or a read-only connection (prod): the

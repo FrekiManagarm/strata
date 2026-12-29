@@ -1,5 +1,6 @@
 //! The data grid: a sortable header and one line per row, with drafts shown
-//! in place (edited cells tinted, deleted rows struck through).
+//! in place (edited cells tinted, deleted rows struck through). Rows to insert
+//! come first, whatever the sort and the filters.
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Icon;
@@ -148,7 +149,8 @@ impl DataView {
             }))
             .child(div().w(px(ACTIONS_W)).flex_none());
 
-        let row_count = data.rows.len();
+        let new_rows = self.changes.insert_count();
+        let row_count = self.row_count();
         let empty = row_count == 0;
         // Horizontal scroll on the outside, vertical inside the list: only
         // the rows on screen are built, however many pages are loaded.
@@ -185,9 +187,9 @@ impl DataView {
                                     uniform_list(
                                         "grid-rows",
                                         row_count,
-                                        cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                                            this.load_more_if_needed(range.end, cx);
-                                            range.map(|i| this.render_row(i, cx)).collect::<Vec<_>>()
+                                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                                            this.load_more_if_needed(range.end.saturating_sub(new_rows), cx);
+                                            range.filter_map(|i| this.render_row(i, cx)).collect::<Vec<_>>()
                                         }),
                                     )
                                     .size_full()
@@ -199,14 +201,16 @@ impl DataView {
             )
     }
 
-    /// Row `i` of the loaded rows, with its drafts overlaid.
+    /// Row `i` of the grid, new rows first, with its drafts overlaid.
     // `use<>`: the row owns its data and borrows neither `self` nor `cx`
     // (edition 2024 would otherwise assume it captures both).
-    fn render_row(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement + use<> {
-        let data = self.data.as_ref().expect("row rendered without data");
+    fn render_row(&self, i: usize, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let data = self.data.as_ref()?;
         let columns = &data.columns;
-        let stored = &data.rows[i];
-        let key = data.key_at(i);
+        let key = self.key_at(i)?;
+        let new_rows = self.changes.insert_count();
+        let is_new = i < new_rows;
+        let stored = if is_new { self.originals.get(&key)? } else { &data.rows[i - new_rows] };
         let editable = data.read_only_reason().is_none();
         let is_selected = self.selected.as_deref() == Some(&key);
         let deleted = self.changes.is_deleted(&key);
@@ -222,10 +226,10 @@ impl DataView {
         };
         let row = drafted.as_ref().unwrap_or(stored);
 
-        // Left accent: red for a pending delete, accent for an edit.
+        // Left accent: red for a pending delete, accent for an edit or a new row.
         let mark = if deleted {
             Some(RED)
-        } else if !edited.is_empty() {
+        } else if is_new || !edited.is_empty() {
             Some(ACCENT)
         } else {
             None
@@ -233,8 +237,11 @@ impl DataView {
         let group: SharedString = format!("row-{key}").into();
 
         let cells = columns.iter().enumerate().map(|(ci, col)| {
-            let is_edited = edited.contains(&ci) && !deleted;
+            let given = edited.contains(&ci);
+            let is_edited = given && !deleted && !is_new;
             let (value, base_color, is_null) = match &row.values[ci] {
+                // Nothing given: what Postgres will store.
+                None if is_new && !given => (col.when_omitted().into(), if col.required() { RED_SOFT } else { FAINT }, true),
                 None => (SharedString::from("NULL"), FAINT, true),
                 Some(v) => {
                     let color = if col.is_json() {
@@ -327,12 +334,12 @@ impl DataView {
         };
 
         let clicked = key.clone();
-        div()
+        let row = div()
             .id(SharedString::from(format!("r-{key}")))
             .group(group)
             .flex()
             .h(px(ROW_H))
-            .bg(if is_selected { c(SEL) } else { ca(0) })
+            .bg(if is_selected { c(SEL) } else if is_new { c(DRAFT_BG) } else { ca(0) })
             .cursor_pointer()
             .when(!is_selected, |d| d.hover(|s| s.bg(c(SHEET))))
             .font_family(mono())
@@ -352,13 +359,14 @@ impl DataView {
                     .text_size(px(11.))
                     .text_color(c(if is_selected { TEXT } else { FAINT }))
                     .children(mark.map(|m| div().absolute().left(px(5.)).top(px(9.)).bottom(px(8.)).w(px(3.)).rounded_full().bg(c(m))))
-                    .child((i + 1).to_string()),
+                    .child(if is_new { "new".to_string() } else { (i + 1 - new_rows).to_string() }),
             )
             .children(cells)
             .child(actions)
             .on_click(cx.listener(move |this, _, _, cx| this.select(clicked.clone(), cx)))
             // Visible to UI tests (`gpui_kit::test`); inert in normal builds.
-            .test_support()
+            .test_support();
+        Some(row)
     }
 }
 

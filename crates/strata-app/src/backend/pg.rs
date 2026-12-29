@@ -260,8 +260,8 @@ impl Backend for PgBackend {
                 saved.environment().tag()
             );
         }
-        let (updated, deleted) = self.db.apply(&params, table, changes)?;
-        Ok(ApplyReport { updated, deleted })
+        let strata_db::Applied { inserted, updated, deleted } = self.db.apply(&params, table, changes)?;
+        Ok(ApplyReport { inserted, updated, deleted })
     }
 
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome> {
@@ -860,10 +860,14 @@ pub(crate) mod tests {
         let (backend, dir) = offline_backend(CONNECTIONS);
         let mut changes = ChangeSet::default();
         changes.toggle_delete("1");
+        let mut new_row = ChangeSet::default();
+        new_row.add_row(Default::default());
         for name in ["prod-db", "mystery", "dev"] {
             let table = TableRef::new("public", "users").on(name);
-            let err = backend.apply(&table, &changes).unwrap_err().to_string();
-            assert!(err.contains("read-only") && err.contains("nothing was written"), "{name}: {err}");
+            for changes in [&changes, &new_row] {
+                let err = backend.apply(&table, changes).unwrap_err().to_string();
+                assert!(err.contains("read-only") && err.contains("nothing was written"), "{name}: {err}");
+            }
         }
         // A writable connection gets past the rule (and fails to connect).
         let err = backend.apply(&TableRef::new("public", "users").on("staging"), &changes).unwrap_err().to_string();

@@ -4,7 +4,7 @@
 use strata_core::agent::{AgentKind, AgentSession, Cell, ChangeKind, ProposedChange, SessionStatus};
 use strata_core::catalog::{Badge, CatalogNode, NodeKind};
 use strata_core::connection::Environment;
-use strata_core::table::{Column, ColumnKind, Row, TableRef};
+use strata_core::table::{Column, ColumnDefault, ColumnKind, Row, TableRef};
 use strata_core::vectors::CloudPoint;
 
 use super::{HistoryEntry, HistoryStatus};
@@ -21,14 +21,15 @@ pub fn documents_table() -> TableRef {
 
 pub fn users_columns() -> Vec<Column> {
     use ColumnKind::*;
+    let expression = |sql: &str| ColumnDefault::Expression(sql.into());
     vec![
-        Column::new("id", "int8", Number).primary_key(),
-        Column::new("email", "text", Text).unique().editable(),
+        Column::new("id", "int8", Number).primary_key().not_null().default(ColumnDefault::Auto),
+        Column::new("email", "text", Text).unique().not_null().editable(),
         Column::new("full_name", "text", Text).editable(),
-        Column::new("plan", "plan_t", Enum(vec!["free".into(), "pro".into(), "team".into()])).editable(),
+        Column::new("plan", "plan_t", Enum(vec!["free".into(), "pro".into(), "team".into()])).not_null().default(expression("'free'::plan_t")).editable(),
         Column::new("country", "char(2)", Text).editable(),
-        Column::new("mrr_cents", "int4", Number).editable(),
-        Column::new("created_at", "timestamptz", Timestamp),
+        Column::new("mrr_cents", "int4", Number).not_null().default(expression("0")).editable(),
+        Column::new("created_at", "timestamptz", Timestamp).not_null().default(expression("now()")),
         Column::new("last_seen_at", "timestamptz", Timestamp),
         Column::new("metadata", "jsonb", Json).editable(),
     ]

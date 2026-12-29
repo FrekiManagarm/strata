@@ -62,7 +62,7 @@ Strata is an early preview. Here's where each part stands:
 
 | Area | State |
 | --- | --- |
-| Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
+| Data viewer: browse, filter, sort, paginate, add, edit and delete rows, Apply | Works against real Postgres |
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
 | Agent review and per-connection access | Works: sessions and access are saved |
@@ -126,6 +126,8 @@ Strata isn't running; it works as soon as you open Strata, without restarting th
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
+| <kbd>⌘I</kbd> | New row in the table |
+| <kbd>⌘D</kbd> | Duplicate the selected row |
 | <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any connection |
 | <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection |
 | <kbd>⌘N</kbd> | New connection |

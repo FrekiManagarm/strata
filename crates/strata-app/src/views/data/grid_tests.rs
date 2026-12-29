@@ -8,6 +8,8 @@ use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, ScrollDelta, TestAppContext, WindowBounds, WindowOptions, point, px, size};
 
 use super::DataView;
+use crate::app::keymap::Command;
+use crate::views::CommandTarget;
 use crate::backend::{self, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::CatalogNode;
@@ -15,7 +17,7 @@ use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::QueryOutcome;
 use strata_core::query::{Page, Sort, TableQuery};
-use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats};
+use strata_core::table::{Column, ColumnDefault, ColumnKind, Reference, Row, StoredRow, TableData, TableRef, TableStats};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 const TOTAL: usize = 1200;
@@ -27,6 +29,30 @@ const TOTAL: usize = 1200;
 struct BigTable {
     queries: Mutex<Vec<TableQuery>>,
     start: Option<StartView>,
+    /// What Apply was asked to write, when the test lets it.
+    applied: Option<Applies>,
+    /// The columns `people` has now, once someone altered it.
+    altered: std::sync::Arc<Mutex<Option<Vec<Column>>>>,
+    /// The connection breaks while Apply commits.
+    lost: bool,
+}
+
+type Applies = std::sync::Arc<Mutex<Vec<(TableRef, ChangeSet)>>>;
+
+/// A table with every kind of column a new row can meet. `people` has a row,
+/// `fresh` has none.
+fn people() -> Vec<Column> {
+    let expr = |sql: &str| ColumnDefault::Expression(sql.into());
+    let mut slug = Column::new("slug", "text", ColumnKind::Text);
+    slug.generated = true;
+    vec![
+        Column::new("id", "int4", ColumnKind::Number).primary_key().not_null().default(ColumnDefault::Auto),
+        Column::new("email", "text", ColumnKind::Text).unique().not_null().editable(),
+        Column::new("seats", "int4", ColumnKind::Number).default(expr("1")).editable(),
+        Column::new("plan", "plan_t", ColumnKind::Enum(vec!["free".into(), "pro".into()])).not_null().default(expr("'free'")).editable(),
+        Column::new("note", "text", ColumnKind::Text).editable(),
+        slug,
+    ]
 }
 
 /// Tables Postgres allows but the grid can't edit: `pair` (composite key,
@@ -48,6 +74,12 @@ fn awkward(table: &TableRef) -> Option<TableData> {
             rows.iter_mut().for_each(|r| r.values[3] = None);
             (columns, rows, false)
         }
+        "people" => {
+            let mut row: Vec<Row> = rows(&[&["1", "ana@x.y", "3", "pro", "vip", "ana"]]);
+            row[0].values[2] = None;
+            (people(), row, false)
+        }
+        "fresh" => (people(), vec![], false),
         _ => return None,
     };
     Some(TableData { table: table.clone(), columns, rows, stats: TableStats::default(), elapsed_ms: 1, has_more: false, read_only })
@@ -62,7 +94,14 @@ impl Backend for BigTable {
     }
     fn fetch_table(&self, table: &TableRef, query: &TableQuery) -> Result<TableData> {
         self.queries.lock().unwrap().push(query.clone());
-        if let Some(data) = awkward(table) {
+        if let Some(mut data) = awkward(table) {
+            if let Some(now) = self.altered.lock().unwrap().clone().filter(|_| table.name == "people") {
+                for row in &mut data.rows {
+                    let old = |c: &Column| data.columns.iter().position(|o| o.name == c.name).and_then(|i| row.values[i].clone());
+                    row.values = now.iter().map(old).collect();
+                }
+                data.columns = now;
+            }
             return Ok(data);
         }
         let mut id = Column::new("id", "int8", ColumnKind::Number).primary_key();
@@ -107,8 +146,31 @@ impl Backend for BigTable {
     fn preview_apply(&self, _: &TableRef, _: &ChangeSet) -> Result<ApplyPreview> {
         Ok(ApplyPreview::default())
     }
-    fn apply(&self, _: &TableRef, _: &ChangeSet) -> Result<ApplyReport> {
-        bail!("not in this test")
+    /// Stores nothing the grid could load: inserted rows only come back in
+    /// the report, with ids from 900 and their defaults as `stored`.
+    fn apply(&self, table: &TableRef, changes: &ChangeSet) -> Result<ApplyReport> {
+        let Some(applied) = &self.applied else { bail!("not in this test") };
+        applied.lock().unwrap().push((table.clone(), changes.clone()));
+        if self.lost {
+            return Err(strata_db::Error::Unknown("connection closed".into()).into());
+        }
+        let columns = self.altered.lock().unwrap().clone().unwrap_or_else(|| awkward(table).unwrap().columns);
+        let stored = |i: usize, cells: &std::collections::BTreeMap<String, Option<String>>| StoredRow {
+            columns: columns.iter().map(|c| c.name.clone()).collect(),
+            values: columns
+                .iter()
+                .map(|c| match cells.get(&c.name) {
+                    Some(v) => v.clone(),
+                    None if c.primary_key => Some((900 + i).to_string()),
+                    None => Some("stored".into()),
+                })
+                .collect(),
+        };
+        Ok(ApplyReport {
+            inserted: changes.new_rows().iter().enumerate().map(|(i, r)| stored(i, &r.cells)).collect(),
+            updated: changes.update_count(),
+            deleted: changes.delete_count(),
+        })
     }
     fn run_sql(&self, _: &str, _: &str) -> Result<QueryOutcome> {
         bail!("not in this test")
@@ -622,11 +684,14 @@ fn typing_in_the_inspector_drafts_only_that_field(cx: &mut TestAppContext) {
 
     // A value the column can't hold leaves the draft, and blocks the review.
     type_in(handle, &view, 1, "42x", cx);
-    view.update(cx, |v, cx| {
-        assert_eq!(v.changes.changes(&v.data.as_ref().unwrap().columns).len(), 1);
-        v.review(cx);
-        assert!(matches!(&v.toast, Some(super::Toast::Error(e)) if e.contains("user_id must be a number")));
-    });
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            assert_eq!(v.changes.changes(&v.data.as_ref().unwrap().columns).len(), 1);
+            v.review(window, cx);
+            assert!(matches!(&v.toast, Some(super::Toast::Error(e)) if e.contains("user_id must be a number")));
+        })
+    })
+    .unwrap();
     type_in(handle, &view, 1, "42", cx);
 
     // The struck-through value puts it back: nothing is pending any more.
@@ -766,4 +831,371 @@ fn the_grid_stops_loading_at_its_row_limit() {
     assert!(super::next_query(&query, &page(500), 500).is_some());
     let full = page(super::MAX_LOADED_ROWS);
     assert!(super::next_query(&query, &full, super::MAX_LOADED_ROWS).is_none());
+}
+
+// ---------------------------------------------------------------- new rows
+
+/// The data screen on `table`, with a backend that lets Apply through.
+fn open_writable(table: &str, cx: &mut TestAppContext) -> (gpui_kit::AnyWindowHandle, Entity<DataView>, Applies) {
+    let applies = Applies::default();
+    let (handle, view) = launch(BigTable { applied: Some(applies.clone()), ..Default::default() }, cx);
+    open_table(handle, &view, table, cx);
+    (handle, view, applies)
+}
+
+/// Run `f` on the view between two frames, then let the backend answer.
+fn with_view<R>(
+    handle: gpui_kit::AnyWindowHandle,
+    view: &Entity<DataView>,
+    cx: &mut TestAppContext,
+    f: impl FnOnce(&mut DataView, &mut gpui_kit::Window, &mut gpui_kit::Context<DataView>) -> R,
+) -> R {
+    let out = cx
+        .update_window(handle, |_, window, cx| {
+            window.render_frame(cx);
+            let out = view.update(cx, |v, cx| f(v, window, cx));
+            window.render_frame(cx);
+            out
+        })
+        .unwrap();
+    cx.run_until_parked();
+    out
+}
+
+fn press(handle: gpui_kit::AnyWindowHandle, view: &Entity<DataView>, command: Command, cx: &mut TestAppContext) -> bool {
+    with_view(handle, view, cx, |v, window, cx| v.handle_command(command, window, cx))
+}
+
+fn click(handle: gpui_kit::AnyWindowHandle, id: &str, cx: &mut TestAppContext) {
+    let id = gpui_kit::SharedString::from(id.to_string());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.click(id, cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// The values given to each new row, by column.
+fn given(view: &Entity<DataView>, cx: &mut TestAppContext) -> Vec<Vec<(String, Option<String>)>> {
+    view.read_with(cx, |v, _| v.changes.new_rows().iter().map(|r| r.cells.clone().into_iter().collect()).collect())
+}
+
+fn cell(name: &str, value: &str) -> (String, Option<String>) {
+    (name.to_string(), Some(value.to_string()))
+}
+
+fn error(view: &Entity<DataView>, cx: &mut TestAppContext) -> Option<String> {
+    view.read_with(cx, |v, _| match &v.toast {
+        Some(super::Toast::Error(e)) => Some(e.clone()),
+        _ => None,
+    })
+}
+
+#[gpui_kit::test]
+fn a_new_row_is_typed_reviewed_applied_and_shown(cx: &mut TestAppContext) {
+    use std::{cell::Cell, rc::Rc};
+    let (handle, view, applies) = open_writable("people", cx);
+    let asked = Rc::new(Cell::new(0));
+    let count = asked.clone();
+    cx.update(|cx| {
+        cx.subscribe(&view, move |_, event: &super::DataEvent, _| {
+            if matches!(event, super::DataEvent::ConfirmApply) {
+                count.set(count.get() + 1);
+            }
+        })
+        .detach()
+    });
+
+    assert!(press(handle, &view, Command::InsertRow, cx));
+    let key = view.read_with(cx, |v, _| v.selected.clone().unwrap());
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(gpui_kit::SharedString::from(format!("r-{key}"))).visible());
+        // The cursor waits in the first required field.
+        window.input("new@x.y", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(given(&view, cx), [vec![cell("email", "new@x.y")]], "nothing else is sent");
+
+    // An emptied field goes back to Postgres; here it is then missing.
+    type_in(handle, &view, 1, "", cx);
+    assert_eq!(given(&view, cx), [vec![]]);
+    press(handle, &view, Command::Apply, cx);
+    assert_eq!((error(&view, cx).as_deref(), asked.get()), (Some("email is required"), 0));
+    cx.update_window(handle, |_, window, cx| window.input("new@x.y", cx)).unwrap();
+    cx.run_until_parked();
+    assert_eq!(given(&view, cx), [vec![cell("email", "new@x.y")]], "the cursor was put back in the field");
+
+    // The key can be chosen too.
+    type_in(handle, &view, 0, "77", cx);
+    press(handle, &view, Command::Apply, cx);
+    assert_eq!((error(&view, cx), asked.get()), (None, 1));
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+
+    assert_eq!(applies.lock().unwrap().len(), 1);
+    view.read_with(cx, |v, _| {
+        assert!(v.changes.is_empty() && v.originals.is_empty());
+        assert!(matches!(&v.toast, Some(super::Toast::Success(m)) if m == "Applied: 1 row added."));
+        // The page doesn't hold the row, the inspector shows it all the same.
+        assert_eq!(v.data.as_ref().unwrap().rows.len(), 1);
+        assert_eq!(v.shown_key().as_deref(), Some("77"));
+        assert_eq!(v.stored_row("77").unwrap().values[3].as_deref(), Some("stored"));
+    });
+
+    // It can be edited there, and shows the edit once applied.
+    type_in(handle, &view, 4, "hello", cx);
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+    view.read_with(cx, |v, _| {
+        assert_eq!(v.shown_key().as_deref(), Some("77"));
+        assert_eq!(v.stored_row("77").unwrap().values[4].as_deref(), Some("hello"));
+    });
+    // A refresh reads the table again: the row isn't there.
+    with_view(handle, &view, cx, |v, _, cx| v.reload(cx));
+    assert_eq!(view.read_with(cx, |v, _| v.shown_key()).as_deref(), Some("1"));
+}
+
+#[gpui_kit::test]
+fn a_bad_value_blocks_even_on_a_row_no_longer_selected(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("people", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    type_in(handle, &view, 1, "a@x.y", cx);
+    type_in(handle, &view, 2, "12a", cx);
+    let bad = view.read_with(cx, |v, _| v.selected.clone().unwrap());
+    click(handle, "r-1", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.selected.clone()).as_deref(), Some("1"));
+
+    press(handle, &view, Command::Apply, cx);
+    assert_eq!(error(&view, cx).as_deref(), Some("seats must be a number"));
+    assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), Some(bad), "back on the row to fix");
+    let typed = view.read_with(cx, |v, cx| v.editor.as_ref().unwrap().text_input(2).read(cx).value().to_string());
+    assert_eq!(typed, "12a", "what was typed is still there");
+}
+
+#[gpui_kit::test]
+fn a_new_row_can_ask_for_null_an_empty_text_or_nothing(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("fresh", cx);
+    // An empty table: the button adds its first row.
+    click(handle, "insert-row", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.row_count()), 1);
+
+    click(handle, "set-null-seats", cx);
+    click(handle, "set-empty-note", cx);
+    click(handle, "choice-3-pro", cx);
+    let null = |name: &str| (name.to_string(), None);
+    assert_eq!(given(&view, cx), [vec![cell("note", ""), cell("plan", "pro"), null("seats")]]);
+
+    click(handle, "reset-seats", cx);
+    click(handle, "reset-note", cx);
+    click(handle, "choice-3-pro", cx);
+    assert_eq!(given(&view, cx), [vec![]], "all left to Postgres again");
+}
+
+#[gpui_kit::test]
+fn duplicating_copies_what_is_shown_but_the_key_and_unique_values(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("people", cx);
+    type_in(handle, &view, 4, "drafted", cx);
+    click(handle, "insp-duplicate", cx);
+    let null = |name: &str| (name.to_string(), None);
+    let copy = vec![cell("note", "drafted"), cell("plan", "pro"), null("seats")];
+    assert_eq!(given(&view, cx), std::slice::from_ref(&copy));
+
+    // A copy of a new row leaves to Postgres what it did.
+    click(handle, "reset-seats", cx);
+    type_in(handle, &view, 1, "b@x.y", cx);
+    assert!(press(handle, &view, Command::DuplicateRow, cx));
+    assert_eq!(given(&view, cx)[1], copy[..2]);
+
+    // Removing one keeps the other, and the edit; Discard drops them all.
+    click(handle, "insp-del", cx);
+    view.read_with(cx, |v, _| {
+        assert_eq!((v.changes.insert_count(), v.changes.update_count(), v.changes.delete_count()), (1, 1, 0));
+        assert_eq!(v.shown_key().as_deref(), Some("1"));
+    });
+    with_view(handle, &view, cx, |v, _, cx| v.discard_all(cx));
+    view.read_with(cx, |v, _| assert!(v.changes.is_empty() && v.originals.is_empty() && v.row_count() == 1));
+}
+
+#[gpui_kit::test]
+fn rows_are_never_inserted_twice(cx: &mut TestAppContext) {
+    let (handle, view, applies) = open_writable("people", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    type_in(handle, &view, 1, "a@x.y", cx);
+
+    // Confirmed twice, then another tab, all before the server answers.
+    cx.update_window(handle, |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply(cx);
+            v.review(window, cx);
+            assert!(matches!(&v.toast, Some(super::Toast::Error(e)) if e.contains("still being applied")));
+            v.apply(cx);
+            v.insert_row(window, cx);
+            assert_eq!(v.changes.insert_count(), 1, "it would be dropped with the others");
+            v.open_table(TableRef::new("public", "orders"), window, cx);
+            v.toggle_delete("1", cx);
+        })
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(applies.lock().unwrap().len(), 1);
+    let (people, orders) = (TableRef::new("public", "people"), TableRef::new("public", "orders"));
+    view.read_with(cx, |v, _| assert!(!v.has_drafts(&people), "applied, though its tab was left"));
+
+    view.read_with(cx, |v, _| assert!(v.has_drafts(&orders), "these weren't the ones applied"));
+}
+
+#[gpui_kit::test]
+fn new_rows_stay_through_filters_sorts_and_tabs(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("big", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    let key = view.read_with(cx, |v, _| v.selected.clone().unwrap());
+    let row = gpui_kit::SharedString::from(format!("r-{key}"));
+    with_view(handle, &view, cx, |v, _, cx| v.apply_where("id > 1190".into(), cx));
+    assert_eq!(view.read_with(cx, |v, _| (v.row_count(), v.key_at(0), v.key_at(1))), (11, Some(key.clone()), Some("1191".into())));
+
+    // Up and down go through both kinds of rows.
+    click(handle, "insp-next", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.selected.clone()).as_deref(), Some("1191"));
+    click(handle, "insp-prev", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.selected.clone()), Some(key));
+
+    open_table(handle, &view, "orders", cx);
+    assert_eq!(view.read_with(cx, |v, _| v.changes.insert_count()), 0);
+    open_table(handle, &view, "big", cx);
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(row).visible());
+    })
+    .unwrap();
+
+    // Pages still load at the end of the loaded rows, each row once.
+    with_view(handle, &view, cx, |v, _, cx| v.apply_where(String::new(), cx));
+    scroll_down(handle, 450., cx);
+    assert_eq!(loaded(&view, cx), 1000);
+}
+
+#[gpui_kit::test]
+fn read_only_tables_take_no_new_row(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("people", cx);
+    for name in ["pair", "nokey", "nocols", "locked"] {
+        open_table(handle, &view, name, cx);
+        assert!(!press(handle, &view, Command::InsertRow, cx) && !press(handle, &view, Command::DuplicateRow, cx), "{name}");
+        with_view(handle, &view, cx, |v, window, cx| {
+            v.insert_row(window, cx);
+            v.duplicate_row(window, cx);
+            assert!(v.changes.is_empty(), "{name}");
+            assert!(window.try_find("insert-row").is_none(), "{name}");
+        });
+    }
+}
+
+/// `people`, after someone dropped `note` and added `extra` in front.
+fn altered_people() -> Vec<Column> {
+    let mut columns = people();
+    columns.retain(|c| c.name != "note");
+    columns.insert(0, Column::new("extra", "text", ColumnKind::Text).editable());
+    columns
+}
+
+#[gpui_kit::test]
+fn drafts_survive_a_table_altered_meanwhile(cx: &mut TestAppContext) {
+    let altered = std::sync::Arc::<Mutex<Option<Vec<Column>>>>::default();
+    let (handle, view) = launch(BigTable { applied: Some(Applies::default()), altered: altered.clone(), ..Default::default() }, cx);
+    open_table(handle, &view, "people", cx);
+    type_in(handle, &view, 1, "edited@x.y", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    type_in(handle, &view, 1, "new@x.y", cx);
+    type_in(handle, &view, 4, "gone", cx);
+
+    *altered.lock().unwrap() = Some(altered_people());
+    with_view(handle, &view, cx, |v, _, cx| v.reload(cx));
+    assert_eq!(given(&view, cx), [vec![cell("email", "new@x.y")]]);
+    assert!(error(&view, cx).unwrap().contains("note"), "said, not dropped quietly");
+    // Both rows are drawn, each value under its column.
+    with_view(handle, &view, cx, |v, _, cx| {
+        assert_eq!(v.originals["1"].values[..3], [None, Some("1".into()), Some("ana@x.y".into())]);
+        v.select("1".into(), cx);
+    });
+    assert_eq!(view.read_with(cx, |v, _| v.changes.update_count()), 1);
+}
+
+#[gpui_kit::test]
+fn a_table_altered_before_apply_doesnt_misplace_the_new_row(cx: &mut TestAppContext) {
+    let altered = std::sync::Arc::<Mutex<Option<Vec<Column>>>>::default();
+    let (handle, view) = launch(BigTable { applied: Some(Applies::default()), altered: altered.clone(), ..Default::default() }, cx);
+    open_table(handle, &view, "people", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    type_in(handle, &view, 1, "new@x.y", cx);
+    *altered.lock().unwrap() = Some(altered_people());
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+    with_view(handle, &view, cx, |v, _, _| {
+        assert!(v.changes.is_empty());
+        assert_eq!(v.shown_key().as_deref(), Some("1"));
+    });
+}
+
+#[gpui_kit::test]
+fn a_lost_answer_is_not_called_a_failure(cx: &mut TestAppContext) {
+    let (handle, view) = launch(BigTable { applied: Some(Applies::default()), lost: true, ..Default::default() }, cx);
+    open_table(handle, &view, "people", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    type_in(handle, &view, 1, "new@x.y", cx);
+    with_view(handle, &view, cx, |v, _, cx| v.apply(cx));
+    let said = error(&view, cx).unwrap();
+    assert!(said.contains("check the table") && !said.contains("nothing changed"), "{said}");
+    assert_eq!(given(&view, cx).len(), 1, "the draft is kept");
+}
+
+#[gpui_kit::test]
+fn drafts_are_locked_while_they_are_applied(cx: &mut TestAppContext) {
+    let (handle, view, applies) = open_writable("people", cx);
+    type_in(handle, &view, 4, "sent", cx);
+    cx.update_window(handle, |_, window, cx| {
+        let input = view.read(cx).editor.as_ref().unwrap().text_input(4);
+        view.update(cx, |v, cx| {
+            v.apply(cx);
+            v.toggle_delete("1", cx);
+            v.discard_all(cx);
+        });
+        input.update(cx, |s, cx| s.set_value("too late", window, cx));
+        window.render_frame(cx);
+        assert!(view.read(cx).editor.is_none(), "nothing to type in");
+        assert_eq!((view.read(cx).changes.update_count(), view.read(cx).changes.delete_count()), (1, 0));
+    })
+    .unwrap();
+    cx.run_until_parked();
+    assert_eq!(applies.lock().unwrap().len(), 1);
+    with_view(handle, &view, cx, |v, _, _| assert!(v.changes.is_empty() && v.applying.is_none()));
+    view.read_with(cx, |v, _| assert!(v.editor.is_some(), "editable again"));
+}
+
+#[gpui_kit::test]
+fn an_emptied_field_says_what_will_be_stored(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("fresh", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    let says = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.editor.as_ref().unwrap().text_input(2).read(cx).presentation().placeholder().to_string());
+    assert_eq!(says(cx), "1");
+    click(handle, "set-null-seats", cx);
+    assert_eq!(says(cx), "NULL");
+    type_in(handle, &view, 2, "5", cx);
+    type_in(handle, &view, 2, "", cx);
+    assert_eq!((says(cx).as_str(), given(&view, cx)), ("1", vec![vec![]]), "the default again");
+}
+
+#[gpui_kit::test]
+fn removing_a_new_row_loads_the_references_of_the_row_shown(cx: &mut TestAppContext) {
+    let (handle, view, _) = open_writable("people", cx);
+    press(handle, &view, Command::InsertRow, cx);
+    click(handle, "insp-del", cx);
+    view.read_with(cx, |v, _| assert_eq!(v.references.as_ref().map(|(k, _)| k.as_str()), Some("1")));
+}
+
+#[test]
+fn money_and_names_are_left_to_postgres_to_check() {
+    let col = |ty: &str| Column::new("c", ty, ColumnKind::Number);
+    assert_eq!(super::inspector::parse_text(&col("money"), "$1,234.50"), Ok(Some("$1,234.50".into())));
+    assert_eq!(super::inspector::parse_text(&col("regclass"), "users"), Ok(Some("users".into())));
+    assert!(super::inspector::parse_text(&col("int4"), "users").is_err());
 }
