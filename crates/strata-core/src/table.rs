@@ -71,6 +71,9 @@ pub struct Column {
     /// Type as SQL can cast to it (`format_type` output: `bigint`,
     /// `public.plan_t`, `timestamp with time zone`). Defaults to `ty`.
     pub sql_type: String,
+    /// The same with the length or precision the column declares:
+    /// `numeric(6,2)`, `character varying(5)`.
+    pub declared_type: String,
     pub kind: ColumnKind,
     pub primary_key: bool,
     pub unique: bool,
@@ -85,6 +88,9 @@ pub struct Column {
     /// Always written by Postgres (`GENERATED ALWAYS`, identity or
     /// computed): no `INSERT` can give it a value.
     pub generated: bool,
+    /// A trigger runs on each new row before it is stored: it may fill a
+    /// column left out, only Postgres can tell.
+    pub insert_trigger: bool,
 }
 
 /// The value Postgres gives a column left out of an `INSERT`.
@@ -110,6 +116,7 @@ impl Column {
         Self {
             name: name.into(),
             sql_type: ty.clone(),
+            declared_type: ty.clone(),
             ty,
             kind,
             primary_key: false,
@@ -119,6 +126,7 @@ impl Column {
             not_null: false,
             default: None,
             generated: false,
+            insert_trigger: false,
         }
     }
 
@@ -149,7 +157,7 @@ impl Column {
 
     /// Whether a new row must give it a value.
     pub fn required(&self) -> bool {
-        self.not_null && self.default.is_none() && !self.generated
+        self.not_null && self.default.is_none() && !self.generated && !self.insert_trigger
     }
 
     /// What a new row that doesn't set it shows: what Postgres will store,
@@ -159,9 +167,34 @@ impl Column {
             _ if self.generated => "auto".into(),
             Some(ColumnDefault::Auto) => "auto".into(),
             Some(ColumnDefault::Expression(sql)) => without_cast(sql).into(),
-            None if self.not_null => "required".into(),
+            None if self.required() => "required".into(),
+            None if self.not_null => "by trigger".into(),
             None => "NULL".into(),
         }
+    }
+
+    /// The type to compute a value of a new row with, so it is reviewed as
+    /// the column will store it: `1.555` is `1.56` in a `numeric(6,2)`. Not
+    /// for text and bits, which such a cast cuts without a word.
+    pub fn rounded_type(&self) -> &str {
+        match self.ty.trim_end_matches("[]") {
+            "numeric" | "time" | "timetz" | "timestamp" | "timestamptz" | "interval" => &self.declared_type,
+            _ => &self.sql_type,
+        }
+    }
+
+    /// Why the column can't hold `value`, too long for the length it
+    /// declares.
+    pub fn too_long(&self, value: &str) -> Option<String> {
+        let length: usize = self.declared_type.strip_suffix(')')?.rsplit_once('(')?.1.parse().ok()?;
+        let fits = match self.ty.as_str() {
+            // Postgres drops the spaces past the end.
+            "varchar" | "bpchar" => value.trim_end_matches(' ').chars().count() <= length,
+            "varbit" => value.len() <= length,
+            "bit" => value.len() == length,
+            _ => true,
+        };
+        (!fits).then(|| format!("a value of {} doesn't fit {}", self.name, self.declared_type))
     }
 
     pub fn references(mut self, schema: impl Into<String>, table: impl Into<String>, column: impl Into<String>) -> Self {
@@ -370,6 +403,8 @@ mod tests {
         assert_eq!(col("c").when_omitted(), "NULL");
         let needed = col("c").not_null();
         assert!(needed.required() && needed.when_omitted() == "required");
+        let filled = Column { insert_trigger: true, ..needed };
+        assert!(!filled.required() && filled.when_omitted() == "by trigger");
         let mut computed = col("c").not_null();
         computed.generated = true;
         assert!(!computed.required() && computed.when_omitted() == "auto");

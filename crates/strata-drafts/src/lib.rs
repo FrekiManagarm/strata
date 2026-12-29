@@ -26,6 +26,8 @@ pub enum Analysis {
     Read { sql: String, cursor: bool },
     /// An `UPDATE` or `DELETE`: it becomes a draft, see [`WritePlan`].
     Write(WritePlan),
+    /// An `INSERT`: its rows become new rows of the draft, see [`InsertPlan`].
+    Insert(InsertPlan),
     /// Anything else. Nothing runs; the message says why.
     Refused(String),
 }
@@ -50,6 +52,111 @@ pub struct WritePlan {
     /// one column per entry of `set_columns` holding the new value. Capped
     /// at `MAX_DRAFT_ROWS + 1` rows so the caller can detect overflow.
     pub preview_sql: String,
+}
+
+/// How to turn an `INSERT` into new rows of a draft: read the values it
+/// would give with [`InsertPlan::preview_sql`]. What it leaves out, or gives
+/// as `DEFAULT`, stays up to Postgres.
+#[derive(Debug, PartialEq)]
+pub struct InsertPlan {
+    /// The target table, like [`WritePlan::relation`].
+    pub relation: String,
+    /// The columns listed after the table, if any.
+    columns: Option<Vec<String>>,
+    pub source: InsertSource,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum InsertSource {
+    /// `DEFAULT VALUES`: one row, nothing given.
+    Defaults,
+    /// One expression per column, `None` for `DEFAULT`.
+    Values(Vec<Vec<Option<Node>>>),
+    /// A query. How many columns it gives, only the server knows.
+    Select(String),
+}
+
+impl InsertPlan {
+    /// The columns the values go to, `width` of them, among the table's
+    /// `columns`.
+    pub fn targets<'a>(&self, columns: &'a [Column], width: usize) -> Result<Vec<&'a Column>, String> {
+        let targets: Vec<&Column> = match &self.columns {
+            Some(names) => names
+                .iter()
+                .map(|n| columns.iter().find(|c| c.name == *n).ok_or_else(|| format!("column \"{n}\" of relation {} does not exist", self.relation)))
+                .collect::<Result<_, _>>()?,
+            // Like Postgres: the first ones, in table order.
+            None => columns.iter().take(width).collect(),
+        };
+        if width != targets.len() {
+            let more = if width > targets.len() { "more expressions than target columns" } else { "more target columns than expressions" };
+            return Err(format!("INSERT has {more}"));
+        }
+        for (i, column) in targets.iter().enumerate() {
+            let given = match &self.source {
+                InsertSource::Defaults => false,
+                InsertSource::Values(rows) => rows.iter().any(|r| r[i].is_some()),
+                InsertSource::Select(_) => true,
+            };
+            if given && column.generated {
+                return Err(format!("Postgres computes {}: a new row can't set it", column.name));
+            }
+        }
+        Ok(targets)
+    }
+
+    /// The `SELECT` that computes the values for `targets`, converted to the
+    /// type of their column, in the order of the rows. At most
+    /// `MAX_DRAFT_ROWS + 1` of them, so the caller can detect overflow.
+    /// `None` when there is nothing to compute.
+    pub fn preview_sql(&self, targets: &[&Column]) -> Result<Option<String>, String> {
+        match &self.source {
+            InsertSource::Defaults => Ok(None),
+            InsertSource::Values(rows) => {
+                let types = targets.iter().map(|c| type_name(c.rounded_type())).collect::<Result<Vec<_>, _>>()?;
+                let cell = |(value, ty): (&Option<Node>, &protobuf::TypeName)| match value {
+                    // Left to Postgres: the caller knows which ones.
+                    None => null(),
+                    Some(value) => node(NodeEnum::TypeCast(Box::new(protobuf::TypeCast {
+                        arg: Some(Box::new(value.clone())),
+                        type_name: Some(ty.clone()),
+                        ..Default::default()
+                    }))),
+                };
+                let list = |row: &Vec<Option<Node>>| node(NodeEnum::List(protobuf::List { items: row.iter().zip(&types).map(cell).collect() }));
+                let select = protobuf::SelectStmt {
+                    values_lists: rows.iter().map(list).collect(),
+                    limit_option: protobuf::LimitOption::Default as i32,
+                    op: protobuf::SetOperation::SetopNone as i32,
+                    ..Default::default()
+                };
+                deparse(NodeEnum::SelectStmt(Box::new(select))).map(Some)
+            }
+            InsertSource::Select(sql) => {
+                let names: Vec<String> = (0..targets.len()).map(|i| format!("c{i}")).collect();
+                let casts: Vec<String> = targets.iter().zip(&names).map(|(c, n)| format!("CAST(s.{n} AS {})", c.rounded_type())).collect();
+                Ok(Some(format!("SELECT {} FROM ({sql}) AS s ({}) LIMIT {}", casts.join(", "), names.join(", "), MAX_DRAFT_ROWS + 1)))
+            }
+        }
+    }
+}
+
+/// The syntax tree of the type written `sql`.
+fn type_name(sql: &str) -> Result<protobuf::TypeName, String> {
+    let parsed = pg_query::parse(&format!("SELECT NULL::{sql}"), 0).map_err(|e| e.to_string())?;
+    let select = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_ref()?.node.as_ref());
+    let Some(NodeEnum::SelectStmt(select)) = select else { return Err(format!("unknown type {sql}")) };
+    let Some(NodeEnum::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else {
+        return Err(format!("unknown type {sql}"));
+    };
+    match target.val.as_ref().and_then(|v| v.node.as_ref()) {
+        Some(NodeEnum::TypeCast(cast)) => cast.type_name.clone().ok_or_else(|| format!("unknown type {sql}")),
+        _ => Err(format!("unknown type {sql}")),
+    }
+}
+
+fn null() -> Node {
+    node(NodeEnum::AConst(protobuf::AConst { isnull: true, ..Default::default() }))
 }
 
 /// Functions whose effects escape a rolled-back `READ ONLY` transaction
@@ -256,7 +363,7 @@ pub fn analyze(sql: &str) -> Result<Analysis, String> {
         NodeEnum::VariableShowStmt(_) => Analysis::Read { sql: text, cursor: false },
         NodeEnum::UpdateStmt(update) => plan_update(update),
         NodeEnum::DeleteStmt(delete) => plan_delete(delete),
-        NodeEnum::InsertStmt(_) => refuse("INSERT can't become a draft yet"),
+        NodeEnum::InsertStmt(insert) => plan_insert(insert, &called_functions(sql, &parsed)),
         _ => refuse(&format!("{} statements never run from Strata", statement_label(node))),
     })
 }
@@ -342,6 +449,88 @@ fn plan_update(update: &protobuf::UpdateStmt) -> Analysis {
     }
 }
 
+fn plan_insert(insert: &protobuf::InsertStmt, called: &[String]) -> Analysis {
+    if insert.with_clause.is_some() {
+        return refuse("INSERT with a WITH clause can't become a draft yet; put the WITH after INSERT INTO …, before its SELECT");
+    }
+    if insert.on_conflict_clause.is_some() {
+        return refuse("INSERT … ON CONFLICT can't become a draft: what it does depends on the rows there when it runs");
+    }
+    if insert.returning_clause.as_ref().is_some_and(|r| !r.exprs.is_empty()) {
+        return refuse("INSERT … RETURNING can't become a draft");
+    }
+    if ![protobuf::OverridingKind::OverridingNotSet as i32, protobuf::OverridingKind::Undefined as i32].contains(&insert.r#override) {
+        return refuse("INSERT … OVERRIDING can't become a draft yet");
+    }
+    if called.iter().any(|f| f.rsplit('.').next() == Some("nextval")) {
+        return refuse("nextval() would advance the sequence before you review the rows; leave the column out, or give DEFAULT");
+    }
+    let Some(relation) = &insert.relation else {
+        return refuse("INSERT without a table");
+    };
+    let mut columns = vec![];
+    for target in &insert.cols {
+        let Some(NodeEnum::ResTarget(t)) = &target.node else {
+            return refuse("Unsupported column list");
+        };
+        if !t.indirection.is_empty() {
+            return refuse("INSERT into an array element or field can't become a draft yet");
+        }
+        if columns.contains(&t.name) {
+            return refuse(&format!("Column {} is given twice", t.name));
+        }
+        columns.push(t.name.clone());
+    }
+    let source = match insert.select_stmt.as_ref().and_then(|s| s.node.as_ref()) {
+        None => InsertSource::Defaults,
+        Some(NodeEnum::SelectStmt(select)) if is_plain_values(select) => match values(select) {
+            Ok(rows) => InsertSource::Values(rows),
+            Err(why) => return refuse(&why),
+        },
+        Some(select) => {
+            let sql = match deparse(select.clone()) {
+                Ok(sql) => sql,
+                Err(e) => return Analysis::Refused(format!("Couldn't prepare the draft: {e}")),
+            };
+            // A read of its own: no data-modifying CTE inside.
+            match analyze(&sql) {
+                Ok(Analysis::Read { sql, cursor: true }) => InsertSource::Select(sql),
+                Ok(Analysis::Refused(why)) => return Analysis::Refused(why),
+                _ => return refuse("Only INSERT … VALUES and INSERT … SELECT can become drafts"),
+            }
+        }
+    };
+    Analysis::Insert(InsertPlan { relation: relation_sql(relation), columns: (!columns.is_empty()).then_some(columns), source })
+}
+
+/// `VALUES (…), (…)` and nothing else (it can take an `ORDER BY`, a
+/// `LIMIT`…).
+fn is_plain_values(select: &protobuf::SelectStmt) -> bool {
+    !select.values_lists.is_empty()
+        && select.sort_clause.is_empty()
+        && select.limit_count.is_none()
+        && select.limit_offset.is_none()
+        && select.with_clause.is_none()
+        && select.locking_clause.is_empty()
+}
+
+/// The rows of a `VALUES`, all of the same length.
+fn values(select: &protobuf::SelectStmt) -> Result<Vec<Vec<Option<Node>>>, String> {
+    if select.values_lists.len() > MAX_DRAFT_ROWS {
+        return Err(format!("This would add more than {MAX_DRAFT_ROWS} rows, too many to review as a draft"));
+    }
+    let mut rows: Vec<Vec<Option<Node>>> = vec![];
+    for list in &select.values_lists {
+        let Some(NodeEnum::List(list)) = &list.node else { return Err("Unsupported VALUES".into()) };
+        let cell = |n: &Node| (!matches!(n.node, Some(NodeEnum::SetToDefault(_)))).then(|| n.clone());
+        rows.push(list.items.iter().map(cell).collect());
+    }
+    if rows.iter().any(|r| r.len() != rows[0].len()) {
+        return Err("VALUES lists must all be the same length".into());
+    }
+    Ok(rows)
+}
+
 fn plan_delete(delete: &protobuf::DeleteStmt) -> Analysis {
     if delete.with_clause.is_some() {
         return refuse("DELETE with a WITH clause can't become a draft yet");
@@ -413,16 +602,21 @@ fn preview(targets: Vec<Node>, from: Vec<Node>, where_clause: Option<Box<Node>>)
         op: protobuf::SetOperation::SetopNone as i32,
         ..Default::default()
     };
+    let sql = deparse(NodeEnum::SelectStmt(Box::new(select)))?;
+    Ok(format!("{sql} LIMIT {}", MAX_DRAFT_ROWS + 1))
+}
+
+/// The SQL of one statement's syntax tree.
+fn deparse(statement: NodeEnum) -> Result<String, String> {
     let tree = protobuf::ParseResult {
         version: pg_query::parse("SELECT 1", 0).map_err(|e| e.to_string())?.protobuf.version,
         stmts: vec![protobuf::RawStmt {
-            stmt: Some(Box::new(node(NodeEnum::SelectStmt(Box::new(select))))),
+            stmt: Some(Box::new(node(statement))),
             stmt_location: 0,
             stmt_len: 0,
         }],
     };
-    let sql = pg_query::deparse(&tree, Default::default()).map_err(|e| e.to_string())?;
-    Ok(format!("{sql} LIMIT {}", MAX_DRAFT_ROWS + 1))
+    pg_query::deparse(&tree, Default::default()).map_err(|e| e.to_string())
 }
 
 /// One statement of the Apply transaction. Values are bound as text
@@ -618,7 +812,6 @@ mod tests {
         assert!(refused("SELECT 1; DROP TABLE users").contains("one statement"));
         assert!(refused("DROP TABLE users").contains("DROP"));
         assert!(refused("TRUNCATE users").contains("TRUNCATE"));
-        assert!(refused("INSERT INTO users (id) VALUES (1)").contains("INSERT"));
         assert!(refused("COMMIT").contains("never run"));
     }
 

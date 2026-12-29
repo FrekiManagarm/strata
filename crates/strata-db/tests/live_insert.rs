@@ -10,7 +10,8 @@ use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use strata_core::changeset::{ChangeSet, duplicate};
+use strata_core::changeset::{ChangeSet, DraftAction, duplicate};
+use strata_core::console::QueryOutcome;
 use strata_core::query::TableQuery;
 use strata_core::table::{TableData, TableRef, Value};
 use strata_db::{ConnectParams, Db};
@@ -231,4 +232,111 @@ fn a_commit_without_an_answer_is_not_called_a_failure() {
     let err = Db::new().unwrap().apply(&losing_the_commit(&p), &TableRef::new(S, "t").on("live"), &changes).unwrap_err();
     assert!(matches!(err, strata_db::Error::Unknown(_)), "{err}");
     assert_eq!(common::value(&p, &format!("SELECT count(*) FROM {S}.t")).as_deref(), Some("1"), "it was stored all the same");
+}
+
+#[test]
+fn a_typed_insert_becomes_new_rows_and_runs_nothing() {
+    let Some(p) = common::params() else { return eprintln!("STRATA_TEST_DATABASE_URL not set: skipping") };
+    const S: &str = "strata_typed_insert";
+    common::fresh_schema(
+        &p,
+        S,
+        r#"CREATE TYPE plan_t AS ENUM ('free', 'pro');
+        CREATE TABLE people (id serial PRIMARY KEY, email text NOT NULL, plan plan_t DEFAULT 'free', code char(4), joined timestamptz,
+                             short varchar(5), at timestamp(0), rates numeric(4,1)[], flags bit(3), tags text[], meta jsonb, price numeric(10,2), seats int, active boolean, shout text GENERATED ALWAYS AS (upper(email)) STORED);
+        CREATE TABLE leads (mail text, n int);
+        INSERT INTO leads SELECT 'lead' || g || '@x.y', g FROM generate_series(1, 5001) g;
+        CREATE TABLE "Odd Table" ("Id" int PRIMARY KEY, "user" text);
+        CREATE TABLE pairs (a int, b int, PRIMARY KEY (a, b));
+        CREATE FUNCTION take() RETURNS int LANGUAGE sql AS $$ SELECT nextval('strata_typed_insert.people_id_seq')::int $$;"#,
+    );
+    let db = Db::new().unwrap();
+    let run = |sql: &str| db.run_sql(&p, &sql.replace("@", &format!("{S}.")).replace("#", "@")).unwrap();
+    let draft = |sql: &str| match run(sql) {
+        QueryOutcome::Intercepted { draft, .. } => draft,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let refused = |sql: &str| match run(sql) {
+        QueryOutcome::Failed(e) => e.message,
+        other => panic!("{sql}: {other:?}"),
+    };
+    let given = |sql: &str| -> Vec<Vec<(String, Value)>> {
+        let rows = draft(sql).rows.into_iter();
+        rows.map(|r| match r.action {
+            DraftAction::Insert(cells) => cells,
+            other => panic!("{other:?}"),
+        })
+        .collect()
+    };
+    let row = |given: &[(&str, Value)]| -> Vec<(String, Value)> { given.iter().map(|(n, v)| (n.to_string(), v.clone())).collect() };
+
+    // ---- values are computed by Postgres, as the column would hold them
+    let sql = "INSERT INTO @people (plan, email, code, joined, tags, meta, price, seats, active, id) VALUES
+        ('pro', lower('A#B.C'), 'ab', '2026-01-02 03:04:05+00', '{a,\"b c\"}', '{\"a\": 1}', 1.5, (SELECT max(n) FROM @leads WHERE n < 10), true, DEFAULT),
+        (DEFAULT, 'it''s', NULL, NULL, ARRAY['x'], NULL, '7', 2.6, 'no', 40)";
+    let rows = given(sql);
+    assert_eq!(rows[0].iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>(), ["email", "plan", "code", "joined", "tags", "meta", "price", "seats", "active"]);
+    let value = |i: usize, name: &str| rows[i].iter().find(|(n, _)| n == name).map(|(_, v)| v.as_deref());
+    assert_eq!((value(0, "email"), value(0, "seats"), value(0, "active")), (Some(Some("a@b.c")), Some(Some("9")), Some(Some("t"))));
+    assert_eq!((value(1, "email"), value(1, "seats"), value(1, "active"), value(1, "id")), (Some(Some("it's")), Some(Some("3")), Some(Some("f")), Some(Some("40"))));
+    assert_eq!((value(1, "plan"), value(1, "code")), (None, Some(None)), "DEFAULT is left out, NULL is given");
+
+    // ---- what was reviewed is what is stored
+    let proposal = draft(sql);
+    let mut changes = ChangeSet::default();
+    proposal.stage_into(&mut changes);
+    assert_eq!(common::value(&p, &format!("SELECT count(*) || ' ' || (SELECT is_called FROM {S}.people_id_seq) FROM {S}.people")).as_deref(), Some("0 false"), "nothing ran");
+    let applied = db.apply(&p, &TableRef::new(S, "people").on("live"), &changes).unwrap();
+    assert_eq!(applied.counts(), (2, 0, 0));
+    for (stored, given) in applied.inserted.iter().zip(&rows) {
+        for (name, value) in given.iter().filter(|(n, _)| n != "code") {
+            let at = stored.columns.iter().position(|c| c == name).unwrap();
+            assert_eq!(stored.values[at], *value, "{name}");
+        }
+    }
+
+    // rounded to the precision of the column, before the review too
+    let sql = "INSERT INTO @people (email, short, at, rates, flags, price)";
+    let values = "'p', 'héllo  ', '2026-01-02 03:04:05.6', '{1.25,2}', B'101', 1.555";
+    for sql in [format!("{sql} VALUES ({values})"), format!("{sql} SELECT {values}")] {
+        let mut changes = ChangeSet::default();
+        draft(&sql).stage_into(&mut changes);
+        let expected = [("at", "2026-01-02 03:04:06"), ("rates", "{1.3,2.0}"), ("flags", "101"), ("price", "1.56")];
+        let reviewed = given(&sql).remove(0);
+        let stored = db.apply(&p, &TableRef::new(S, "people").on("live"), &changes).unwrap().inserted.remove(0);
+        for (name, value) in expected {
+            assert_eq!(reviewed.iter().find(|(n, _)| n == name).unwrap().1.as_deref(), Some(value), "{name}");
+            assert_eq!(stored.values[stored.columns.iter().position(|c| c == name).unwrap()].as_deref(), Some(value), "{name}");
+        }
+    }
+
+    // ---- the other forms
+    assert_eq!(given("INSERT INTO @people DEFAULT VALUES"), [vec![]]);
+    assert_eq!(given("INSERT INTO @people (email) SELECT mail FROM @leads ORDER BY n DESC LIMIT 2"), ["lead5001@x.y", "lead5000@x.y"].map(|m| row(&[("email", some(m))])));
+    assert_eq!(given("INSERT INTO @people SELECT n, mail FROM @leads WHERE n = 7"), [row(&[("id", some("7")), ("email", some("lead7@x.y"))])], "the first columns");
+    assert_eq!(given("INSERT INTO @people (email) SELECT mail FROM @leads WHERE false").len(), 0);
+    assert_eq!(given("INSERT INTO @\"Odd Table\" (\"user\", \"Id\") VALUES ('', 1)"), [row(&[("Id", some("1")), ("user", some(""))])]);
+
+    // ---- refused, with nothing run
+    for (sql, why) in [
+        ("INSERT INTO @people (email) SELECT mail FROM @leads", "too many"),
+        ("INSERT INTO @people (nope) VALUES (1)", "does not exist"),
+        ("INSERT INTO @people (email, plan) VALUES ('x')", "more target columns"),
+        ("INSERT INTO @people (email) SELECT mail, n FROM @leads", "more expressions"),
+        ("INSERT INTO @people (email, shout) VALUES ('x', 'X')", "computes shout"),
+        ("INSERT INTO @people (email, plan) VALUES ('x', 'gold')", "plan_t"),
+        ("INSERT INTO @people (email, seats) VALUES ('x', 'many')", "integer"),
+        ("INSERT INTO @people (email, short) VALUES ('x', 'toolong')", "character varying(5)"),
+        ("INSERT INTO @people (email, code) SELECT 'x', 'abcde'", "character(4)"),
+        ("INSERT INTO @people (email, flags) VALUES ('x', B'10')", "bit(3)"),
+        ("INSERT INTO @people (email, price) VALUES ('x', 1e9)", "overflow"),
+        ("INSERT INTO @people (email, id) VALUES ('x', @take())", "read-only"),
+        ("INSERT INTO @pairs VALUES (1, 2)", "primary key"),
+        ("INSERT INTO @leads VALUES ('x', 2)", "primary key"),
+        ("INSERT INTO @ghosts VALUES (1)", "does not exist"),
+    ] {
+        let said = refused(sql);
+        assert!(said.contains(why), "{sql}: {said}");
+    }
+    assert_eq!(common::value(&p, &format!("SELECT count(*) FROM {S}.people")).as_deref(), Some("4"));
 }

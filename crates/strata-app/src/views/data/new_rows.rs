@@ -158,7 +158,7 @@ impl DataView {
         self.layout = names;
         self.written = None;
         let gone = self.changes.forget_missing_columns(&data.columns);
-        self.originals.retain(|key, _| self.changes.is_edited(key) || self.changes.is_deleted(key));
+        self.originals.retain(|key, _| is_new_key(key) || self.changes.is_edited(key) || self.changes.is_deleted(key));
         if !gone.is_empty() {
             let (gone, table) = (gone.join(", "), &self.table.name);
             self.toast = Some(Toast::Error(format!("No longer in {table}, so dropped from your changes: {gone}.")));

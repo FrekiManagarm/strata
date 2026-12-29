@@ -263,6 +263,7 @@ pub fn sessions() -> Vec<AgentSession> {
         summary: summary.into(),
         columns: columns.iter().map(|c| c.to_string()).collect(),
         rows,
+        created_keys: vec![],
     };
     let p = Cell::plain;
     vec![

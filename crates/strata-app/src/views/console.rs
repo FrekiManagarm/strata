@@ -13,7 +13,7 @@ use gpui_kit::*;
 use crate::app::keymap::Command;
 use crate::backend::{self, HistoryEntry, HistoryStatus};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
-use strata_core::changeset::DraftProposal;
+use strata_core::changeset::{DraftAction, DraftProposal};
 use strata_core::sql::{StatementKind, classify};
 use strata_core::table::{Column, ColumnKind, TableRef};
 use crate::ui::*;
@@ -38,6 +38,9 @@ pub struct ConsoleView {
     running: bool,
     /// Outcome of the last statement that finished.
     outcome: Option<QueryOutcome>,
+    /// New rows waiting in the table the last write was for, its own
+    /// included.
+    waiting: usize,
     tab: Tab,
     history: Vec<HistoryEntry>,
     saved: Vec<String>,
@@ -80,6 +83,7 @@ impl ConsoleView {
             editor,
             running: false,
             outcome: None,
+            waiting: 0,
             tab: Tab::Result,
             history: vec![],
             saved: vec![],
@@ -157,6 +161,13 @@ impl ConsoleView {
             this.rows_scroll.scroll_to_item(0, ScrollStrategy::Top);
             cx.notify();
         });
+    }
+
+    /// The last write joined the drafts of its table, where `new_rows` rows
+    /// now wait to be inserted.
+    pub fn draft_staged(&mut self, new_rows: usize, cx: &mut Context<Self>) {
+        self.waiting = new_rows;
+        cx.notify();
     }
 
     /// The last write couldn't join the drafts of its table: say why instead.
@@ -326,12 +337,22 @@ impl ConsoleView {
     }
 
     fn render_intercepted(&self, table: &TableRef, draft: &DraftProposal, cx: &mut Context<Self>) -> AnyElement {
+        let added = draft.rows.iter().filter(|r| matches!(r.action, DraftAction::Insert(_))).count();
         let (title, about) = match draft.changed_rows() {
-            0 => ("Nothing to change", format!("No row of {table} matches, or they already hold these values. No draft was made.")),
+            n if added > 0 => {
+                let rows = if n == 1 { "1 new row is".into() } else { format!("{n} new rows are") };
+                let mut about = format!("The console never writes directly. {rows} in the {table} draft, waiting for you to apply {}.", if n == 1 { "it" } else { "them" });
+                // Run twice, an INSERT adds its rows twice.
+                if self.waiting > added {
+                    about.push_str(&format!(" With the ones already there, {} new rows wait.", self.waiting));
+                }
+                ("This write is now a draft", about)
+            }
+            0 => ("Nothing to change", format!("This would change no row of {table}: none matches, or they already hold these values. No draft was made.")),
             n => (
                 "This write is now a draft",
                 format!(
-                    "The console never runs UPDATE or DELETE directly. {} in the {table} draft, waiting for you to apply {}.",
+                    "The console never writes directly. {} in the {table} draft, waiting for you to apply {}.",
                     if n == 1 { "1 row is".into() } else { format!("{n} rows are") },
                     if n == 1 { "it" } else { "them" },
                 ),
@@ -416,7 +437,10 @@ impl ConsoleView {
             (Tab::Plan, QueryOutcome::Rows(rs)) => results.child(self.render_plan(rs)),
             (_, QueryOutcome::Failed(e)) => results.child(self.render_error(e, cx)),
             (_, QueryOutcome::Intercepted { table, draft, .. }) => {
-                results.child(self.render_intercepted(table, draft, cx))
+                // Never sideways: a long message wraps instead of pushing the
+                // button out.
+                let message = self.render_intercepted(table, draft, cx);
+                return div().id("results").flex_1().min_h_0().overflow_y_scrollbar().child(message).into_any_element();
             }
         };
         results.into_any_element()

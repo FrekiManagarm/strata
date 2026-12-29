@@ -358,10 +358,9 @@ impl Backend for PgBackend {
         let current = sessions::to_session(&session, 0).status;
         let status = match resolution {
             Resolution::Reject(message) => {
-                if !matches!(current, SessionStatus::Pending | SessionStatus::Blocked) {
-                    bail!("This session is already {}.", current.label());
-                }
-                SessionStatus::Rejected(message)
+                let status = SessionStatus::Rejected(message);
+                self.sessions.close(session_id, &status)?;
+                return Ok(status);
             }
             Resolution::Apply(ids) => {
                 if current != SessionStatus::Pending {
@@ -376,13 +375,28 @@ impl Backend for PgBackend {
                     bail!("“{}” is a read-only {} connection: nothing was written.", saved.name, saved.environment().tag());
                 }
                 let batches = sessions::change_sets(&saved.name, &chosen)?;
+                // From here a second Apply is refused: it would add the new
+                // rows twice.
+                self.sessions.begin_apply(session_id)?;
                 match self.db.apply_all(&params, &batches) {
-                    Ok(_) => SessionStatus::Applied,
+                    Ok(applied) => {
+                        let created = sessions::created_keys(&chosen, &applied.inserted);
+                        self.sessions.set_applied(session_id, created)?;
+                        return Ok(SessionStatus::Applied);
+                    }
                     Err(strata_db::Error::Conflict(why)) => {
                         tracing::info!(session = session_id, "agent session stale: {why}");
                         SessionStatus::Stale
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(strata_db::Error::Unknown(why)) => {
+                        tracing::warn!(session = session_id, "agent session not confirmed: {why}");
+                        SessionStatus::Unknown
+                    }
+                    Err(e) => {
+                        // Nothing was written: the user can try again.
+                        self.sessions.set_status(session_id, &SessionStatus::Pending)?;
+                        return Err(e.into());
+                    }
                 }
             }
         };
@@ -403,7 +417,7 @@ impl Backend for PgBackend {
             return Err(unknown());
         }
         if proposal.statements.is_empty() {
-            bail!("Propose at least one UPDATE or DELETE.");
+            bail!("Propose at least one INSERT, UPDATE or DELETE.");
         }
         let mut session = SavedSession {
             id: self.sessions.new_id(),
@@ -427,9 +441,9 @@ impl Backend for PgBackend {
             let n = i + 1;
             // Only writes are drafted: a read here would run for nothing.
             match strata_drafts::analyze(&statement.sql) {
-                Ok(strata_drafts::Analysis::Write(_)) => {}
+                Ok(strata_drafts::Analysis::Write(_) | strata_drafts::Analysis::Insert(_)) => {}
                 Ok(strata_drafts::Analysis::Read { .. }) => {
-                    bail!("Statement {n} is a read, not a write: only UPDATE and DELETE can be proposed. Nothing was proposed.")
+                    bail!("Statement {n} is a read, not a write: only INSERT, UPDATE and DELETE can be proposed. Nothing was proposed.")
                 }
                 Ok(strata_drafts::Analysis::Refused(why)) => bail!("Statement {n}: {why} Nothing was proposed."),
                 Err(e) => bail!("Statement {n}: {e}. Nothing was proposed."),
@@ -456,11 +470,7 @@ impl Backend for PgBackend {
         let unknown = || anyhow!("Unknown session {session_id}.");
         let session = self.sessions.get(session_id).filter(|s| s.agent == agent.tag()).ok_or_else(unknown)?;
         super::agent_connection(&self.agent_access(), &session.connection).map_err(|_| unknown())?;
-        let current = sessions::to_session(&session, 0).status;
-        if !current.is_open() {
-            bail!("This session is already {}.", current.label());
-        }
-        self.sessions.set_status(session_id, &SessionStatus::Withdrawn)?;
+        self.sessions.close(session_id, &SessionStatus::Withdrawn)?;
         Ok(SessionStatus::Withdrawn)
     }
 
@@ -628,9 +638,51 @@ pub(crate) mod tests {
         let err = backend.propose_changes(&proposal(vec![statement("DELETE FROM strata_app.users WHERE id = 99")])).unwrap_err();
         assert!(err.to_string().contains("matches no row"), "{err}");
 
+        // New rows: a parent and the child that points at it, one with a key
+        // Postgres makes. The agent gets the keys once they are applied.
+        exec("CREATE TABLE strata_app.z_teams (id int PRIMARY KEY, name text NOT NULL);
+              CREATE TABLE strata_app.a_members (id serial PRIMARY KEY, team int NOT NULL REFERENCES strata_app.z_teams, role text DEFAULT 'member')");
+        let session = backend
+            .propose_changes(&proposal(vec![
+                statement("INSERT INTO strata_app.z_teams VALUES (1, 'core'), (2, 'ops')"),
+                statement("INSERT INTO strata_app.a_members (team) SELECT 1 FROM generate_series(1, 2)"),
+                statement("INSERT INTO strata_app.a_members (team, role) VALUES (2, 'lead')"),
+            ]))
+            .unwrap();
+        assert_eq!(session.changes[1].to_sql(), "INSERT INTO strata_app.a_members (team) VALUES (1), (1);");
+        assert_eq!(session.changes[1].rows[0][0], strata_core::agent::Cell::Omitted("auto".into()));
+        let ids = session.changes.iter().take(2).map(|c| c.id.clone()).collect();
+        assert_eq!(backend.resolve_session(&session.id, Resolution::Apply(ids)).unwrap(), SessionStatus::Applied);
+        let seen = crate::mcp::tools::session(&backend, &session.agent, serde_json::json!({ "session_id": session.id }).as_object().unwrap()).unwrap().0;
+        let keys: Vec<_> = seen["changes"].as_array().unwrap().iter().map(|c| c["created_keys"].clone()).collect();
+        assert_eq!(keys, [serde_json::json!(["1", "2"]), serde_json::json!(["1", "2"]), serde_json::Value::Null], "the last one wasn't kept");
+        let err = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.a_members (role) VALUES ('x')")])).unwrap_err();
+        assert!(err.to_string().contains("team of strata_app.a_members is required"), "{err}");
+
+        // A trigger fills a required column. Applied twice at once, the rows
+        // are added once.
+        exec("CREATE TABLE strata_app.posts (id serial PRIMARY KEY, title text NOT NULL, slug text NOT NULL);
+              CREATE FUNCTION strata_app.slug() RETURNS trigger LANGUAGE plpgsql AS
+                  $$ BEGIN PERFORM pg_sleep(0.5); NEW.slug := lower(NEW.title); RETURN NEW; END $$;
+              CREATE TRIGGER slug BEFORE INSERT ON strata_app.posts FOR EACH ROW EXECUTE FUNCTION strata_app.slug()");
+        let session = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.posts (title) VALUES ('Hello')")])).unwrap();
+        let apply = || backend.resolve_session(&session.id, Resolution::Apply(vec![session.changes[0].id.clone()]));
+        let results = std::thread::scope(|s| [s.spawn(apply), s.spawn(apply)].map(|t| t.join().unwrap()));
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        let rows = backend.fetch_table(&TableRef::new("strata_app", "posts").on("live"), &TableQuery::default()).unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.values[2].as_deref()).collect::<Vec<_>>(), [Some("hello")]);
+
+        // A failed Apply wrote nothing and can be tried again.
+        let session = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.posts (id, title) VALUES (1, 'Again')")])).unwrap();
+        for _ in 0..2 {
+            let err = backend.resolve_session(&session.id, Resolution::Apply(vec![session.changes[0].id.clone()])).unwrap_err();
+            assert!(err.to_string().contains("duplicate key"), "{err}");
+        }
+        assert_eq!(backend.withdraw_session(&session.id, &session.agent).unwrap(), SessionStatus::Withdrawn);
+
         // Refused proposals leave nothing behind; the history is newest first.
         let sessions = backend.agent_sessions().unwrap();
-        assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["stale", "applied"]);
+        assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["withdrawn", "applied", "applied", "stale", "applied"]);
 
         // ---- the MCP tools agents call, over the same backend
         use crate::mcp::tools;

@@ -662,9 +662,11 @@ impl Workspace {
     fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             ConsoleEvent::Drafted(draft) => {
-                if let Err(why) = self.data.update(cx, |v, cx| v.stage_draft(draft, window, cx)) {
-                    self.console.update(cx, |v, cx| v.draft_refused(why, cx));
-                }
+                let staged = self.data.update(cx, |v, cx| v.stage_draft(draft, window, cx));
+                self.console.update(cx, |v, cx| match staged {
+                    Ok(new_rows) => v.draft_staged(new_rows, cx),
+                    Err(why) => v.draft_refused(why, cx),
+                });
             }
             ConsoleEvent::ViewDrafts(table) => {
                 self.data.update(cx, |v, cx| v.open_editable(table.clone(), window, cx));

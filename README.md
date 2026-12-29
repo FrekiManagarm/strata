@@ -21,7 +21,7 @@ Nothing touches your database until you've seen the diff and pressed Apply.
 Coding agents are good at SQL. Letting them run it against a real database is a different story.
 Strata sits between them and Postgres:
 
-- **Drafts, not writes.** Edits in the grid, `UPDATE`s typed in the console and changes from agents all go into a change set.
+- **Drafts, not writes.** Edits in the grid, rows added there, `INSERT`s, `UPDATE`s and `DELETE`s typed in the console, and changes from agents all go into a change set.
   You review the diff row by row, then Apply runs it in one transaction.
 - **Prod is read-only.** Every connection has an environment (`local`, `staging`, `prod`). Prod, or any connection
   with no environment, can't be written to, and agents can never be given write access to it.

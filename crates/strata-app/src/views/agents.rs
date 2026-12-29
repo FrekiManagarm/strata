@@ -35,6 +35,9 @@ pub struct AgentsView {
     reject_open: bool,
     reject_message: Entity<TextareaState>,
     access: Vec<AgentAccessEntry>,
+    /// The session whose decision is being sent. One at a time: applying
+    /// twice would add new rows twice.
+    resolving: Option<String>,
     /// Last backend error, shown above the session.
     error: Option<String>,
     _subscriptions: Vec<Subscription>,
@@ -57,6 +60,7 @@ impl AgentsView {
             reject_open: false,
             reject_message,
             access: vec![],
+            resolving: None,
             error: None,
             _subscriptions: subscriptions,
         };
@@ -103,7 +107,8 @@ impl AgentsView {
     }
 
     fn toggle_change(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.current().is_some_and(|s| s.status == SessionStatus::Pending) && !self.excluded.remove(id) {
+        let sent = self.resolving.is_some() && self.resolving == self.selected;
+        if !sent && self.current().is_some_and(|s| s.status == SessionStatus::Pending) && !self.excluded.remove(id) {
             self.excluded.insert(id.to_string());
         }
         cx.notify();
@@ -111,9 +116,12 @@ impl AgentsView {
 
     /// Send the user's decision, then mirror it locally.
     fn resolve(&mut self, resolution: Resolution, cx: &mut Context<Self>) {
-        let Some(id) = self.selected.clone() else { return };
+        let Some(id) = self.selected.clone().filter(|_| self.resolving.is_none()) else { return };
         let sid = id.clone();
+        self.resolving = Some(id.clone());
+        cx.notify();
         backend::spawn(cx, move |b| b.resolve_session(&sid, resolution), move |this, result, cx| {
+            this.resolving = None;
             match result {
                 Ok(status) => {
                     if let Some(s) = this.sessions.iter_mut().find(|s| s.id == id) {
@@ -166,6 +174,7 @@ impl AgentsView {
         let (kind, kind_color) = match change.kind {
             ChangeKind::Update => ("Update", ACCENT2),
             ChangeKind::Delete => ("Delete", RED_SOFT),
+            ChangeKind::Insert => ("Insert", GREEN_SOFT),
         };
         let widths = column_widths(change);
         let id = change.id.clone();
@@ -244,6 +253,17 @@ impl AgentsView {
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .child(display(to).to_string()),
                                         ),
+                                    Cell::Given(v) => el.child(
+                                        div()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_color(c(if v.is_some() { DIFF_NEW } else { SUBTLE }))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .child(display(v).to_string()),
+                                    ),
+                                    Cell::Omitted(stored) => {
+                                        el.child(div().min_w_0().truncate().italic().text_color(c(FAINT)).child(stored.clone()))
+                                    }
                                     Cell::Plain(v) => el.child(
                                         div()
                                             .min_w_0()
@@ -342,6 +362,13 @@ impl AgentsView {
                     CELL,
                 )))
             })
+            .when(session.status == SessionStatus::Unknown, |el| {
+                el.child(notice(RED_WASH, Some(RED_EDGE)).child(text(
+                    "Not confirmed: the connection dropped before Postgres answered. The changes may or may not be written: check the tables. The agent is told to do the same.",
+                    13.,
+                    RED_SOFT,
+                )))
+            })
             .children(match &session.status {
                 SessionStatus::Rejected(message) => Some(
                     notice(WELL << 8 | 0xFF, None).child(
@@ -387,6 +414,7 @@ impl AgentsView {
         let chosen = self.chosen();
         let rows: usize = chosen.iter().map(|c| c.rows.len()).sum();
         let none = chosen.is_empty();
+        let applying = self.resolving.as_deref() == Some(session.id.as_str());
         action_bar()
             .px(px(20.))
             .child(text(
@@ -400,9 +428,9 @@ impl AgentsView {
                 cx.notify();
             })))
             .child(
-                btn_primary("apply-agent", format!("Apply {}", plural(chosen.len(), "change")))
+                btn_primary("apply-agent", if applying { "Applying…".to_string() } else { format!("Apply {}", plural(chosen.len(), "change")) })
                     .tooltip("⌘↵")
-                    .disabled(none)
+                    .disabled(none || self.resolving.is_some())
                     .on_click(cx.listener(|this, _, _, cx| this.apply_selected(cx))),
             )
     }
@@ -665,6 +693,7 @@ fn status_tag(status: &SessionStatus) -> Div {
         SessionStatus::Applied => ("Applied", GREEN_SOFT),
         SessionStatus::Rejected(_) => ("Rejected", MUTED),
         SessionStatus::Stale => ("Out of date", MUTED),
+        SessionStatus::Unknown => ("Not confirmed", RED_SOFT),
         SessionStatus::Withdrawn => ("Withdrawn", MUTED),
     };
     tag(label, color)
@@ -717,7 +746,8 @@ fn column_widths(change: &ProposedChange) -> Vec<f32> {
                 .iter()
                 .filter_map(|row| row.get(i))
                 .map(|cell| match cell {
-                    Cell::Plain(v) => chars(display(v)),
+                    Cell::Plain(v) | Cell::Given(v) => chars(display(v)),
+                    Cell::Omitted(stored) => chars(stored),
                     Cell::Diff { from, to } => chars(display(from)) + chars(display(to)) + ARROW_CHARS,
                 })
                 .fold(chars(name), usize::max);
@@ -741,6 +771,7 @@ mod tests {
             summary: String::new(),
             columns: vec!["id".into(), "name".into(), "notes".into()],
             rows: vec![vec![Cell::plain(uuid), Cell::diff("Nala", "Nala (test)"), Cell::plain("x".repeat(500))]],
+            created_keys: vec![],
         };
         let widths = column_widths(&change);
         // The key fits whole, the change shows both values, the long text is capped.

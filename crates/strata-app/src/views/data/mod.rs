@@ -695,9 +695,9 @@ impl DataView {
     }
 
     /// Add the rows of a console write to the drafts of its table, which is
-    /// opened: drafts never wait where nothing shows them. `Err` says why
-    /// they can't be added.
-    pub fn stage_draft(&mut self, draft: &DraftProposal, window: &mut Window, cx: &mut Context<Self>) -> Result<(), String> {
+    /// opened: drafts never wait where nothing shows them. Returns how many
+    /// new rows wait there in all; `Err` says why these can't be added.
+    pub fn stage_draft(&mut self, draft: &DraftProposal, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
         let Some(key_index) = paging_key(&draft.columns).and_then(|k| draft.columns.iter().position(|c| c.name == k.name)) else {
             return Err(format!("{} needs a single-column primary key for its rows to become a draft.", draft.table));
         };
@@ -714,7 +714,7 @@ impl DataView {
         if self.layout.is_empty() {
             self.layout = names.clone();
         }
-        for row in &draft.rows {
+        for row in draft.rows.iter().filter(|r| !matches!(r.action, DraftAction::Insert(_))) {
             let key = row.stored.values[key_index].clone().unwrap_or_default();
             let fresh = |name: &String| names.iter().position(|n| n == name).and_then(|i| row.stored.values[i].clone());
             match self.originals.entry(key) {
@@ -732,19 +732,27 @@ impl DataView {
                 }
             }
         }
+        let new_before = self.changes.insert_count();
         draft.stage_into(&mut self.changes);
-        self.originals.retain(|key, _| self.changes.is_edited(key) || self.changes.is_deleted(key));
+        for row in &self.changes.new_rows()[new_before..] {
+            self.originals.insert(row.key.clone(), Row { values: vec![None; self.layout.len()] });
+        }
+        self.originals.retain(|key, _| is_new_key(key) || self.changes.is_edited(key) || self.changes.is_deleted(key));
         self.editor = None;
         self.toast = None;
-        let first = draft.rows.iter().filter_map(|r| r.stored.values[key_index].clone()).find(|k| self.originals.contains_key(k));
+        let added = self.changes.new_rows().get(new_before).map(|r| r.key.clone());
+        let first = added.or_else(|| draft.rows.iter().filter_map(|r| r.stored.values[key_index].clone()).find(|k| self.originals.contains_key(k)));
         if let Some(key) = first {
+            if let Some(at) = self.position_of(&key).filter(|_| is_new_key(&key)) {
+                self.grid_scroll.scroll_to_item(at, ScrollStrategy::Center);
+            }
             self.select(key, cx);
         }
         if self.layout != names {
             self.reload(cx);
         }
         cx.notify();
-        Ok(())
+        Ok(self.changes.insert_count())
     }
 
     fn discard_all(&mut self, cx: &mut Context<Self>) {

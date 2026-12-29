@@ -49,8 +49,8 @@ pub fn socket_path(dir: &Path) -> PathBuf {
 
 /// What the server tells the agent once connected.
 pub const INSTRUCTIONS: &str = "Strata is the user's Postgres client. Read freely where the user allows it \
-(list_connections, list_tables, describe_table, query). Writes never run directly: propose UPDATEs and \
-DELETEs with propose_changes, then call get_session to learn whether the user applied or rejected them.";
+(list_connections, list_tables, describe_table, query). Writes never run directly: propose INSERTs, \
+UPDATEs and DELETEs with propose_changes, then call get_session to learn whether the user applied or rejected them.";
 
 /// The tools the server offers, as `tools/list` returns them.
 pub fn tools() -> Vec<Value> {
@@ -113,10 +113,14 @@ pub fn tools() -> Vec<Value> {
         }),
         json!({
             "name": "propose_changes",
-            "description": "Propose UPDATE and DELETE statements on one connection. Nothing runs: they become one \
+            "description": "Propose INSERT, UPDATE and DELETE statements on one connection. Nothing runs: they become one \
                 session the user reviews in Strata, then applies (all or some, in one transaction) or rejects \
                 with a message. Strata reads the rows each statement touches now; if they change before the \
-                user applies, nothing is written and the session is stale. Call get_session for the outcome.",
+                user applies, nothing is written and the session is stale. Each statement is read against the \
+                database as it is now, without the others; tables are written in the order the statements name \
+                them. INSERT takes VALUES or SELECT, without ON CONFLICT or RETURNING: leave generated keys out, \
+                get_session gives them back once applied. To add rows that point at them, propose again then. \
+                Call get_session for the outcome.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -129,7 +133,7 @@ pub fn tools() -> Vec<Value> {
                         "items": {
                             "type": "object",
                             "properties": {
-                                "sql": { "type": "string", "description": "One UPDATE or DELETE." },
+                                "sql": { "type": "string", "description": "One INSERT, UPDATE or DELETE." },
                                 "summary": { "type": "string", "description": "One line on what it does." }
                             },
                             "required": ["sql", "summary"]
@@ -143,8 +147,9 @@ pub fn tools() -> Vec<Value> {
         json!({
             "name": "get_session",
             "description": format!(
-                "The state of a session you proposed: pending, applied, rejected (with the user's message), stale \
-                 or withdrawn. With wait_seconds (at most {WAIT_SECONDS_MAX}), waits that long for the user to \
+                "The state of a session you proposed: pending, applied, rejected (with the user's message), stale, \
+                 withdrawn, or unknown (applied, but never confirmed: read the tables). Once applied, each INSERT the user kept has created_keys, the primary keys of its \
+                 rows in order. With wait_seconds (at most {WAIT_SECONDS_MAX}), waits that long for the user to \
                  decide."
             ),
             "inputSchema": {

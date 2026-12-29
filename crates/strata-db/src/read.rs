@@ -12,7 +12,7 @@ use strata_core::changeset::{DraftAction, DraftProposal, DraftRow};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
 use strata_core::query::{Page, TableQuery};
 use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats, paging_key};
-use strata_drafts::{Analysis, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
+use strata_drafts::{Analysis, InsertPlan, InsertSource, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
 use tokio_postgres::error::ErrorPosition;
 use tokio_postgres::types::Kind;
 use tokio_postgres::{Client, GenericClient, SimpleQueryMessage};
@@ -62,7 +62,7 @@ pub async fn fetch_table(
     let sql = match analyze(&query.page_sql(table, paging_key(&columns))) {
         Ok(Analysis::Read { sql, .. }) => sql,
         Ok(Analysis::Refused(why)) => return Err(Error::Refused(why)),
-        Ok(Analysis::Write(_)) | Err(_) => {
+        Ok(Analysis::Write(_) | Analysis::Insert(_)) | Err(_) => {
             return Err(Error::Refused("The filters don't form a valid read query. Nothing was run.".into()));
         }
     };
@@ -134,7 +134,7 @@ pub async fn column_values(
     let sql = match analyze(&query.without_column(column).values_sql(table, col, search, COLUMN_VALUES)) {
         Ok(Analysis::Read { sql, .. }) => sql,
         Ok(Analysis::Refused(why)) => return Err(Error::Refused(why)),
-        Ok(Analysis::Write(_)) | Err(_) => {
+        Ok(Analysis::Write(_) | Analysis::Insert(_)) | Err(_) => {
             return Err(Error::Refused("The filters don't form a valid read query. Nothing was run.".into()));
         }
     };
@@ -246,6 +246,10 @@ pub async fn run_sql(client: &mut Client, connection: &str, sql: &str) -> Result
             // user's statement: drop it.
             Err(e) => server_failure(e, None, ms(started)),
         },
+        Ok(Analysis::Insert(plan)) => match draft_insert(client, connection, &plan, started).await {
+            Ok(outcome) => Ok(outcome),
+            Err(e) => server_failure(e, None, ms(started)),
+        },
     }
 }
 
@@ -349,6 +353,71 @@ async fn draft(client: &mut Client, connection: &str, plan: &WritePlan, started:
             columns,
             rows: draft_rows,
         },
+    })
+}
+
+/// Turn an `INSERT` into new rows of a draft: compute the values it gives
+/// without inserting anything.
+async fn draft_insert(client: &mut Client, connection: &str, plan: &InsertPlan, started: Instant) -> Result<QueryOutcome> {
+    let refused = |why: String| Ok(failure(format!("{why}. Nothing was run."), ms(started)));
+    let table = match resolve_table(client, &plan.relation, connection).await {
+        Ok(t) => t,
+        Err(Error::Refused(why)) => return Ok(failure(why, ms(started))),
+        Err(e) => return Err(e),
+    };
+    let columns = table_columns(client, &table).await?;
+    if columns.iter().filter(|c| c.primary_key).count() != 1 {
+        return refused(format!("{table} needs a single-column primary key for its rows to become a draft"));
+    }
+
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let read = async {
+        let width = match &plan.source {
+            InsertSource::Defaults => 0,
+            InsertSource::Values(rows) => rows[0].len(),
+            InsertSource::Select(sql) => tx.prepare(sql).await?.columns().len(),
+        };
+        let targets = plan.targets(&columns, width).map_err(Error::Refused)?;
+        let rows = match plan.preview_sql(&targets).map_err(Error::Refused)? {
+            Some(sql) => text_rows(&tx, &sql).await?,
+            None => vec![Row { values: vec![] }],
+        };
+        let too_long = |row: &Row| targets.iter().zip(&row.values).find_map(|(c, v)| c.too_long(v.as_deref()?));
+        if let Some(why) = rows.iter().find_map(too_long) {
+            return Err(Error::Refused(why));
+        }
+        Ok::<_, Error>((targets, rows))
+    }
+    .await;
+    let _ = tx.rollback().await;
+    let (targets, rows) = match read {
+        Ok(read) => read,
+        Err(Error::Refused(why)) => return refused(why),
+        Err(e) => return Err(e),
+    };
+    if rows.len() > MAX_DRAFT_ROWS {
+        return refused(format!("This would add more than {MAX_DRAFT_ROWS} rows, too many to review as a draft"));
+    }
+
+    let given = |row: usize, i: usize| match &plan.source {
+        InsertSource::Values(rows) => rows[row][i].is_some(),
+        _ => true,
+    };
+    let draft_rows: Vec<DraftRow> = rows
+        .iter()
+        .enumerate()
+        .map(|(n, row)| {
+            let cell = |c: &Column| {
+                let i = targets.iter().position(|t| t.name == c.name).filter(|&i| given(n, i))?;
+                Some((c.name.clone(), row.values[i].clone()))
+            };
+            DraftRow { stored: Row { values: vec![None; columns.len()] }, action: DraftAction::Insert(columns.iter().filter_map(cell).collect()) }
+        })
+        .collect();
+    Ok(QueryOutcome::Intercepted {
+        table: table.clone(),
+        affected: draft_rows.len() as u64,
+        draft: DraftProposal { table, columns, rows: draft_rows },
     })
 }
 
