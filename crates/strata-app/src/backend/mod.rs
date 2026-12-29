@@ -30,7 +30,7 @@ use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Sort, TableQuery};
-use strata_core::table::{Reference, RowKey, TableData, TableRef, Value};
+use strata_core::table::{Reference, RowKey, StoredRow, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub use mock::MockBackend;
@@ -64,6 +64,8 @@ pub struct ApplyPreview {
 
 #[derive(Clone, Debug)]
 pub struct ApplyReport {
+    /// The new rows as stored, in the order they were added.
+    pub inserted: Vec<StoredRow>,
     pub updated: usize,
     pub deleted: usize,
 }

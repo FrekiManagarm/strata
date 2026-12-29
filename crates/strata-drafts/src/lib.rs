@@ -11,7 +11,7 @@
 
 use pg_query::NodeEnum;
 use pg_query::protobuf::{self, Node};
-use strata_core::changeset::{ChangeSet, RowChange};
+use strata_core::changeset::{ChangeSet, RowChange, is_new_key};
 use strata_core::sql::ident;
 use strata_core::table::{Column, TableRef};
 
@@ -390,9 +390,26 @@ pub struct Statement {
     pub params: Vec<Option<String>>,
     /// The primary key it targets, for error messages.
     pub key: String,
+    pub kind: ChangeKind,
 }
 
-/// The statements Apply runs for `changes`, updates first then deletes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeKind {
+    Update,
+    Delete,
+    /// Returns the row as stored, one text per column, in column order.
+    Insert,
+}
+
+/// The value of a column in the exact text the grid reads it as: the type's
+/// output function, which `format('%s', …)` calls and a `::text` cast
+/// doesn't. NULL is kept apart because format() prints it as ''.
+fn as_read(column: &str) -> String {
+    let c = ident(column);
+    format!("(CASE WHEN {c} IS NULL THEN NULL ELSE format('%s', {c}) END)")
+}
+
+/// The statements Apply runs for `changes`: updates, deletes, then inserts.
 /// Each must affect exactly one row, or the transaction is rolled back.
 pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSet) -> Result<Vec<Statement>, String> {
     let keys: Vec<&Column> = columns.iter().filter(|c| c.primary_key).collect();
@@ -403,7 +420,21 @@ pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSe
     };
     let cast = |n: usize, column: &Column| format!("${n}::text::{}", column.sql_type);
     let mut out = vec![];
+    // `changes` only lists known columns: a value for one that is gone must
+    // not be dropped without a word.
+    for name in changes.new_rows().iter().flat_map(|r| r.cells.keys()) {
+        match columns.iter().find(|c| c.name == *name) {
+            None => return Err(format!("{table} has no column {name} any more. Reload the table")),
+            Some(c) if c.generated => return Err(format!("Postgres computes {name}: a new row can't set it")),
+            Some(_) => {}
+        }
+    }
     for change in changes.changes(columns) {
+        if let RowChange::Update { key, .. } | RowChange::Delete { key } = &change
+            && is_new_key(key)
+        {
+            return Err("A row that isn't stored yet can't be updated or deleted".into());
+        }
         match change {
             RowChange::Update { key, cells, expected } => {
                 let mut params = vec![];
@@ -418,31 +449,48 @@ pub fn apply_statements(table: &TableRef, columns: &[Column], changes: &ChangeSe
                 let mut conds = vec![format!("{} = {}", ident(&key_column.name), cast(params.len(), key_column))];
                 // Optimistic concurrency: each edited cell must still hold
                 // the value the user saw, compared in the exact text Strata
-                // read it as. `format('%s', …)` uses the type's output
-                // function (what the grid showed: `t` for a bool, `ab ` for
-                // a char(3)), unlike a `::text` cast; it also works for types
-                // without `=` (json, xml, point). NULL is kept apart because
-                // format() prints it as ''.
+                // read it as (`t` for a bool, `ab ` for a char(3)). It also
+                // works for types without `=` (json, xml, point).
                 for (name, old) in expected {
                     column(&name)?;
                     params.push(old);
-                    let c = ident(&name);
-                    conds.push(format!(
-                        "(CASE WHEN {c} IS NULL THEN NULL ELSE format('%s', {c}) END) IS NOT DISTINCT FROM ${}::text",
-                        params.len()
-                    ));
+                    conds.push(format!("{} IS NOT DISTINCT FROM ${}::text", as_read(&name), params.len()));
                 }
                 out.push(Statement {
                     sql: format!("UPDATE {} SET {} WHERE {}", table.sql(), set.join(", "), conds.join(" AND ")),
                     params,
                     key,
+                    kind: ChangeKind::Update,
                 });
             }
             RowChange::Delete { key } => out.push(Statement {
                 sql: format!("DELETE FROM {} WHERE {} = {}", table.sql(), ident(&key_column.name), cast(1, key_column)),
                 params: vec![Some(key.clone())],
                 key,
+                kind: ChangeKind::Delete,
             }),
+            RowChange::Insert { key, cells } => {
+                let (mut names, mut values, mut params) = (vec![], vec![], vec![]);
+                for column in columns {
+                    if let Some((_, value)) = cells.iter().find(|(name, _)| *name == column.name) {
+                        params.push(value.clone());
+                        names.push(ident(&column.name));
+                        values.push(cast(params.len(), column));
+                    }
+                }
+                let given = if names.is_empty() {
+                    "DEFAULT VALUES".to_string()
+                } else {
+                    format!("({}) VALUES ({})", names.join(", "), values.join(", "))
+                };
+                let stored: Vec<String> = columns.iter().map(|c| as_read(&c.name)).collect();
+                out.push(Statement {
+                    sql: format!("INSERT INTO {} {given} RETURNING {}", table.sql(), stored.join(", ")),
+                    params,
+                    key,
+                    kind: ChangeKind::Insert,
+                });
+            }
         }
     }
     Ok(out)
@@ -579,11 +627,13 @@ mod tests {
                     sql: r#"UPDATE public."user" SET plan = $1::text::public.plan_t WHERE id = $2::text::bigint AND (CASE WHEN plan IS NULL THEN NULL ELSE format('%s', plan) END) IS NOT DISTINCT FROM $3::text"#.into(),
                     params: vec![None, Some("7".into()), Some("pro".into())],
                     key: "7".into(),
+                    kind: ChangeKind::Update,
                 },
                 Statement {
                     sql: r#"DELETE FROM public."user" WHERE id = $1::text::bigint"#.into(),
                     params: vec![Some("9".into())],
                     key: "9".into(),
+                    kind: ChangeKind::Delete,
                 },
             ]
         );

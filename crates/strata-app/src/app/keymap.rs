@@ -36,6 +36,10 @@ pub enum Command {
     OpenConsole,
     /// `⌘\`: split the data viewer, or close the split.
     ToggleSplit,
+    /// `⌘I`: add a row to the table (data viewer).
+    InsertRow,
+    /// `⌘D`: add a copy of the selected row (data viewer).
+    DuplicateRow,
 }
 
 /// The command bound to `keystroke`, if any.
@@ -55,6 +59,8 @@ pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
         "p" if cmd => Some(Command::JumpToTable),
         "e" if cmd => Some(Command::OpenConsole),
         "\\" if cmd => Some(Command::ToggleSplit),
+        "i" if cmd => Some(Command::InsertRow),
+        "d" if cmd => Some(Command::DuplicateRow),
         _ => None,
     }
 }
@@ -82,5 +88,7 @@ mod tests {
         assert_eq!(key("ctrl-shift-tab"), Some(Command::Recent { back: true }));
         assert_eq!(key("tab"), None);
         assert_eq!(key("cmd-n"), Some(Command::NewConnection));
+        assert_eq!((key("cmd-i"), key("cmd-d")), (Some(Command::InsertRow), Some(Command::DuplicateRow)));
+        assert_eq!((key("i"), key("d")), (None, None));
     }
 }

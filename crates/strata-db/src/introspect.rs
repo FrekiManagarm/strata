@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use strata_core::catalog::{Badge, CatalogNode, NodeKind};
 use strata_core::graph::{self, CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, Parent, RowGraph};
 use strata_core::sql::{ident, quote};
-use strata_core::table::{Column, ColumnKind, ForeignKey, Reference, RowKey, TableRef};
+use strata_core::table::{Column, ColumnDefault, ColumnKind, ForeignKey, Reference, RowKey, TableRef};
 use tokio_postgres::Client;
 
 use crate::{Error, Result};
@@ -44,10 +44,25 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
                      THEN ARRAY(SELECT e.enumlabel::text FROM pg_enum e WHERE e.enumtypid = t.oid ORDER BY e.enumsortorder)
                      ELSE '{{}}'::text[] END,
                 EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'p' AND a.attnum = ANY (k.conkey)),
-                EXISTS (SELECT 1 FROM pg_constraint k WHERE k.conrelid = c.oid AND k.contype = 'u' AND k.conkey = ARRAY[a.attnum]::int2[]),
+                -- An index is enough: many tools never declare a constraint.
+                EXISTS (SELECT 1 FROM pg_index x WHERE x.indrelid = c.oid AND x.indisunique AND NOT x.indisprimary
+                        AND x.indpred IS NULL AND x.indnkeyatts = 1 AND x.indkey[0] = a.attnum),
                 a.attgenerated <> '' OR a.attidentity = 'a',
                 c.relkind IN ('r', 'p'),
-                fk.target
+                fk.target,
+                -- A domain can refuse NULL and carry a default as well.
+                a.attnotnull OR CASE WHEN t.typtype = 'd' THEN
+                     (WITH RECURSIVE up AS (
+                          SELECT t.typnotnull AS nn, t.typbasetype AS base
+                          UNION ALL SELECT b.typnotnull, b.typbasetype FROM up JOIN pg_type b ON b.oid = up.base)
+                      SELECT bool_or(nn) FROM up)
+                     ELSE false END,
+                a.attidentity <> '',
+                -- Only read for one table: the catalog doesn't show it.
+                CASE WHEN $1::text IS NOT NULL AND a.attgenerated = '' THEN
+                     COALESCE((SELECT pg_get_expr(d.adbin, d.adrelid) FROM pg_attrdef d WHERE d.adrelid = c.oid AND d.adnum = a.attnum),
+                              t.typdefault)
+                END
          FROM pg_attribute a
          JOIN pg_class c ON c.oid = a.attrelid
          JOIN pg_namespace n ON n.oid = c.relnamespace
@@ -97,6 +112,13 @@ async fn load_columns(client: &Client, only: Option<&str>) -> Result<Vec<Catalog
                     column: target.clone(),
                 });
             }
+            column.not_null = r.get(13);
+            column.generated = generated;
+            column.default = match r.get::<_, Option<String>>(15) {
+                _ if r.get(14) => Some(ColumnDefault::Auto),
+                Some(sql) if sql.starts_with("nextval(") => Some(ColumnDefault::Auto),
+                sql => sql.map(ColumnDefault::Expression),
+            };
             // Provisional: tables without a primary key are fixed up below.
             column.editable = real_table && !column.primary_key && !generated;
             CatalogColumn {

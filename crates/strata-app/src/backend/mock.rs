@@ -21,7 +21,7 @@ use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
-use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, Value, paging_key};
+use strata_core::table::{Column, ColumnKind, Reference, Row, StoredRow, TableData, TableRef, TableStats, Value, paging_key};
 use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
 
 /// Mutable state behind the mock, as a server would hold it.
@@ -294,7 +294,7 @@ impl Backend for MockBackend {
         }
         let columns = fixtures::users_columns();
         let mut state = self.state();
-        let (mut updated, mut deleted) = (0, 0);
+        let (mut updated, mut deleted, mut inserted) = (0, 0, vec![]);
         for change in changes.changes(&columns) {
             match change {
                 RowChange::Update { key, cells, .. } => {
@@ -311,9 +311,25 @@ impl Backend for MockBackend {
                     state.users.retain(|u| u.row.values[0].as_deref() != Some(&key));
                     deleted += before - state.users.len();
                 }
+                RowChange::Insert { cells, .. } => {
+                    let last = state.users.iter().filter_map(|u| u.row.values[0].as_ref()?.parse::<u64>().ok()).max();
+                    let values = columns.iter().map(|col| match cells.iter().find(|(name, _)| *name == col.name) {
+                        Some((_, value)) => value.clone(),
+                        None => match col.name.as_str() {
+                            "id" => Some((last.unwrap_or(100_223) + 1).to_string()),
+                            "plan" => Some("free".into()),
+                            "mrr_cents" => Some("0".into()),
+                            "created_at" => Some("2026-12-01 09:00:00+01".into()),
+                            _ => None,
+                        },
+                    });
+                    let row = Row { values: values.collect() };
+                    inserted.push(StoredRow { columns: columns.iter().map(|c| c.name.clone()).collect(), values: row.values.clone() });
+                    state.users.push(fixtures::UserFixture { row, orders: 0, sessions: 0 });
+                }
             }
         }
-        Ok(ApplyReport { updated, deleted })
+        Ok(ApplyReport { inserted, updated, deleted })
     }
 
     fn run_sql(&self, _connection: &str, statement: &str) -> Result<QueryOutcome> {

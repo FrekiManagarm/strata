@@ -78,6 +78,22 @@ pub struct Column {
     pub editable: bool,
     /// What it points at, when it is a foreign key of its own (one column).
     pub foreign_key: Option<ForeignKey>,
+    /// Refuses `NULL`.
+    pub not_null: bool,
+    /// What Postgres stores when an `INSERT` leaves the column out.
+    pub default: Option<ColumnDefault>,
+    /// Always written by Postgres (`GENERATED ALWAYS`, identity or
+    /// computed): no `INSERT` can give it a value.
+    pub generated: bool,
+}
+
+/// The value Postgres gives a column left out of an `INSERT`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ColumnDefault {
+    /// The next number of an identity or a sequence, or a computed value.
+    Auto,
+    /// An SQL expression, as `pg_get_expr` prints it: `now()`, `'free'::plan_t`.
+    Expression(String),
 }
 
 /// The column a foreign key points at.
@@ -100,6 +116,9 @@ impl Column {
             unique: false,
             editable: false,
             foreign_key: None,
+            not_null: false,
+            default: None,
+            generated: false,
         }
     }
 
@@ -116,6 +135,33 @@ impl Column {
     pub fn editable(mut self) -> Self {
         self.editable = true;
         self
+    }
+
+    pub fn not_null(mut self) -> Self {
+        self.not_null = true;
+        self
+    }
+
+    pub fn default(mut self, default: ColumnDefault) -> Self {
+        self.default = Some(default);
+        self
+    }
+
+    /// Whether a new row must give it a value.
+    pub fn required(&self) -> bool {
+        self.not_null && self.default.is_none() && !self.generated
+    }
+
+    /// What a new row that doesn't set it shows: what Postgres will store,
+    /// or `required`.
+    pub fn when_omitted(&self) -> String {
+        match &self.default {
+            _ if self.generated => "auto".into(),
+            Some(ColumnDefault::Auto) => "auto".into(),
+            Some(ColumnDefault::Expression(sql)) => without_cast(sql).into(),
+            None if self.not_null => "required".into(),
+            None => "NULL".into(),
+        }
     }
 
     pub fn references(mut self, schema: impl Into<String>, table: impl Into<String>, column: impl Into<String>) -> Self {
@@ -136,10 +182,46 @@ impl Column {
     }
 }
 
+/// `'free'::plan_t` → `'free'`: the type a lone literal is cast to is the
+/// column's own. Anything else is left as it is.
+fn without_cast(sql: &str) -> &str {
+    let Some(rest) = sql.strip_prefix('\'') else { return sql };
+    let mut chars = rest.char_indices().peekable();
+    while let Some((i, ch)) = chars.next() {
+        if ch != '\'' {
+            continue;
+        }
+        if chars.next_if(|(_, next)| *next == '\'').is_some() {
+            continue; // a doubled quote
+        }
+        let (end, cast) = (i + 2, &rest[i + 1..]);
+        let is_type = |c: char| c.is_alphanumeric() || " _.\"()[],".contains(c);
+        return if cast.strip_prefix("::").is_some_and(|t| t.chars().all(is_type)) { &sql[..end] } else { sql };
+    }
+    sql
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Row {
     /// One value per column, in column order.
     pub values: Vec<Value>,
+}
+
+/// A row as Postgres stored it, with the names its values go by: the table
+/// may have changed since its columns were loaded.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StoredRow {
+    pub columns: Vec<String>,
+    pub values: Vec<Value>,
+}
+
+impl StoredRow {
+    /// The row laid out as `columns`, or `None` if they aren't its own.
+    pub fn arranged(&self, columns: &[Column]) -> Option<Row> {
+        let value = |c: &Column| Some(self.values[self.columns.iter().position(|n| *n == c.name)?].clone());
+        let values = columns.iter().map(value).collect::<Option<Vec<Value>>>()?;
+        (values.len() == self.values.len()).then_some(Row { values })
+    }
 }
 
 /// Size information shown in the data viewer header.
@@ -274,6 +356,23 @@ mod tests {
 
     fn col(name: &str) -> Column {
         Column::new(name, "int4", ColumnKind::Number).editable()
+    }
+
+    #[test]
+    fn a_new_row_shows_what_postgres_will_store() {
+        let expr = |sql: &str| col("c").not_null().default(ColumnDefault::Expression(sql.into())).when_omitted();
+        assert_eq!(expr("'free'::plan_t"), "'free'");
+        assert_eq!(expr("'it''s'::character varying(20)"), "'it''s'");
+        assert_eq!(expr("now()"), "now()");
+        assert_eq!(expr("'a'::text || 'b'::text"), "'a'::text || 'b'::text");
+        assert_eq!(expr("('now'::text)::date"), "('now'::text)::date");
+        assert_eq!(col("c").not_null().default(ColumnDefault::Auto).when_omitted(), "auto");
+        assert_eq!(col("c").when_omitted(), "NULL");
+        let needed = col("c").not_null();
+        assert!(needed.required() && needed.when_omitted() == "required");
+        let mut computed = col("c").not_null();
+        computed.generated = true;
+        assert!(!computed.required() && computed.when_omitted() == "auto");
     }
 
     #[test]

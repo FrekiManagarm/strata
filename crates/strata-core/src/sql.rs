@@ -62,7 +62,8 @@ const QUOTED_KEYWORDS: &[&str] = &[
 pub fn literal(column: &Column, value: &Value) -> String {
     match (value, &column.kind) {
         (None, _) => "NULL".into(),
-        (Some(v), ColumnKind::Number) => v.clone(),
+        // `NaN`, or money (`$1,234.50`), needs quotes.
+        (Some(v), ColumnKind::Number) if v.parse::<f64>().is_ok_and(f64::is_finite) => v.clone(),
         (Some(v), ColumnKind::Json) => format!("{}::jsonb", quote(v)),
         (Some(v), _) => quote(v),
     }
@@ -110,6 +111,7 @@ mod tests {
         let json = Column::new("j", "jsonb", ColumnKind::Json);
         let text = Column::new("t", "text", ColumnKind::Text);
         assert_eq!(literal(&num, &Some("42".into())), "42");
+        assert_eq!(literal(&num, &Some("$1,234.50".into())), "'$1,234.50'");
         assert_eq!(literal(&json, &Some("{}".into())), "'{}'::jsonb");
         assert_eq!(literal(&text, &None), "NULL");
         assert_eq!(literal(&text, &Some("a'b".into())), "'a''b'");

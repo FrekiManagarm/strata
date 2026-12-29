@@ -44,7 +44,7 @@ fn concurrent_changes_are_never_overwritten() {
     let page = load();
     let mut changes = ChangeSet::default();
     changes.stage_row("1", [("note".into(), Some("hello".into()))], &page.rows[0], &page.columns);
-    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap(), (1, 0), "NULL → value applies");
+    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap().counts(), (0, 1, 0), "NULL → value applies");
     let page = load();
     let mut changes = ChangeSet::default();
     changes.stage_row("1", [("note".into(), None)], &page.rows[0], &page.columns);
@@ -58,7 +58,7 @@ fn concurrent_changes_are_never_overwritten() {
     let mut changes = ChangeSet::default();
     changes.stage_row("2", [("plan".into(), Some("pro".into()))], &page.rows[1], &page.columns);
     common::exec(&p, &format!("UPDATE {S}.accounts SET seats = 9 WHERE id = 2"));
-    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap(), (1, 0));
+    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap().counts(), (0, 1, 0));
     assert_eq!(common::value(&p, &format!("SELECT plan || ',' || seats FROM {S}.accounts WHERE id = 2")).as_deref(), Some("pro,9"));
 
     // ---- one conflict rolls back the whole batch
@@ -87,7 +87,7 @@ fn concurrent_changes_are_never_overwritten() {
     let mut changes = ChangeSet::default();
     changes.stage_row("1", [("plan".into(), Some("pro".into())), ("seats".into(), Some("3".into()))], &page.rows[0], &page.columns);
     changes.toggle_delete("2");
-    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap(), (1, 1));
+    assert_eq!(db.apply(&p, &accounts(), &changes).unwrap().counts(), (0, 1, 1));
     assert_eq!(common::value(&p, &format!("SELECT plan || ',' || seats FROM {S}.accounts WHERE id = 1")).as_deref(), Some("pro,3"));
 }
 
@@ -123,7 +123,7 @@ fn changes_to_several_tables_apply_together_or_not_at_all() {
     assert_eq!(common::value(&p, &format!("SELECT string_agg(v, ',' ORDER BY id) FROM {schema}.a")).as_deref(), Some("x,y"), "a untouched");
 
     reset();
-    assert_eq!(db.apply_all(&p, &batch()).unwrap(), (2, 1));
+    assert_eq!(db.apply_all(&p, &batch()).unwrap().counts(), (0, 2, 1));
     assert_eq!(common::value(&p, &format!("SELECT v FROM {schema}.a")).as_deref(), Some("x2"));
     assert_eq!(common::value(&p, &format!("SELECT v FROM {schema}.b")).as_deref(), Some("set"));
 }

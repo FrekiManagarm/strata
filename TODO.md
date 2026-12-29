@@ -32,7 +32,9 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 - [ ] Ne pas rapatrier en entier les grosses valeurs (`bytea`, longs textes, JSON) : tronquer côté serveur et
       charger la valeur complète à la demande dans l'inspecteur.
 - [ ] Rouvrir au démarrage la dernière table consultée (via `Backend::start_view`).
-- [ ] Insertion de lignes depuis la grille (seuls la modification et la suppression existent).
+- [x] Insertion et duplication de lignes depuis la grille, en brouillon comme le reste.
+- [ ] `INSERT` depuis la console et les agents, sur les mêmes brouillons (refusés aujourd'hui).
+- [ ] Insertion dans les tables sans clé primaire ou à clé composite (en lecture seule aujourd'hui).
 
 ## 5. Grandes fonctionnalités : la confiance entre l'agent, l'utilisateur et la base
 
