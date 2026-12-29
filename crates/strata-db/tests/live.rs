@@ -121,6 +121,13 @@ fn live_round_trip() {
     let odd = TableRef::new("strata_live", "Order Items").on("live");
     assert_eq!(db.fetch_table(&p, &odd, &TableQuery::default()).unwrap().rows.len(), 1);
 
+    // ---- foreign keys lead to the row they point at
+    let orders = db.fetch_table(&p, &TableRef::new("strata_live", "orders").on("live"), &TableQuery::default()).unwrap();
+    let target = |name: &str| orders.columns.iter().find(|c| c.name == name).unwrap().foreign_key.clone();
+    let fk = target("user_id").expect("user_id references users");
+    assert_eq!((fk.schema.as_str(), fk.table.as_str(), fk.column.as_str()), ("strata_live", "users", "id"));
+    assert_eq!(target("id"), None);
+
     // ---- grid filters can't smuggle a second statement
     let sneaky = TableQuery {
         filters: vec![Filter::new("x", "true; DELETE FROM strata_live.users")],
@@ -141,6 +148,19 @@ fn live_round_trip() {
     // ---- references
     let refs = db.references(&p, &users(), "2").unwrap();
     assert!(refs.iter().any(|r| r.source == "orders.user_id" && r.count == 2), "{refs:?}");
+
+    // ---- relations graph: children with their first rows, parents
+    let g = db.row_graph(&p, &users(), "2").unwrap();
+    assert_eq!(g.center.title, "test1@example.com");
+    assert_eq!(g.key_column, "id");
+    let orders = g.children.iter().find(|c| c.table.name == "orders").expect("orders points at users");
+    assert_eq!((orders.column.as_str(), orders.count, orders.rows.len()), ("user_id", 2, 2));
+    assert!(g.parents.is_empty());
+    let order_key = orders.rows[0].key.clone();
+    let g = db.row_graph(&p, &TableRef::new("strata_live", "orders").on("live"), &order_key).unwrap();
+    assert_eq!(g.parents.len(), 1, "{:?}", g.parents);
+    assert_eq!((g.parents[0].column.as_str(), g.parents[0].row.key.as_str()), ("user_id", "2"));
+    assert_eq!(g.parents[0].row.title, "test1@example.com");
 
     // ---- console reads, and errors with a caret
     let QueryOutcome::Rows(rs) = db.run_sql(&p, "SELECT email FROM strata_live.users ORDER BY id").unwrap() else {

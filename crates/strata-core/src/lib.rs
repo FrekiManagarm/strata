@@ -22,6 +22,7 @@ pub mod catalog;
 pub mod changeset;
 pub mod connection;
 pub mod console;
+pub mod graph;
 pub mod json;
 pub mod query;
 pub mod sql;

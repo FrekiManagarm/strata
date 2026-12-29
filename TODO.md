@@ -4,17 +4,19 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 ## 1. Agents : le relais MCP (« build step 6 »)
 
-- [ ] `strata mcp` : relais stdio ↔ socket locale (socket Unix sur macOS/Linux, pipe nommé sur Windows).
-      Répondre « Open Strata » quand l'app ne tourne pas (`crates/strata-mcp`).
-- [ ] Côté app : serveur sur la socket locale et outils MCP exposés aux agents.
-- [ ] Vraies sessions d'agents : les écritures arrivent comme drafts dans la file de review, puis sont appliquées
-      ou rejetées sur la vraie base (`agent_sessions` / `resolve_session` passent encore par le mock).
-- [ ] Sauvegarder les accès des agents par connexion (aujourd'hui en mémoire, perdus au redémarrage).
+- [x] `strata mcp` : relais stdio ↔ socket Unix locale (macOS/Linux). Répond « Strata isn't running » quand
+      l'app ne tourne pas, et rejoue la poignée de main de l'agent quand elle revient (`crates/strata-mcp`).
+- [ ] `strata mcp` sur Windows : pipe nommé, côté app et côté relais.
+- [x] Côté app : serveur sur la socket locale et outils MCP exposés aux agents.
+- [x] Vraies sessions d'agents : les écritures arrivent comme drafts dans la file de review, puis sont appliquées
+      ou rejetées sur la vraie base (`propose_changes`, sessions gardées dans `agent_sessions.json`).
+- [x] Sauvegarder les accès des agents par connexion (`agent_access` dans `connections.toml`).
 
 ## 2. Explorateur de vecteurs
 
 - [ ] Remplacer le mock de `nearest_neighbors` par une vraie requête pgvector : détection des colonnes `vector`,
-      choix de l'opérateur de distance (`<->`, `<=>`, `<#>`).
+      choix de l'opérateur de distance (`<->`, `<=>`, `<#>`). D'ici là, l'écran est masqué sur une vraie base
+      (`Backend::explores_vectors`).
 
 ## 3. Console SQL
 

@@ -93,6 +93,22 @@ impl Tabs {
         self.right_active = Some(table);
     }
 
+    /// Show `table` in the right pane in place of its active tab (the right
+    /// pane's table and channel pickers). The left pane's table stays put.
+    pub fn replace_right(&mut self, table: TableRef) {
+        if table == self.left_active || self.right_active.as_ref() == Some(&table) {
+            return;
+        }
+        if !self.right.contains(&table) {
+            self.left.retain(|t| *t != table);
+            match self.right_active.as_ref().and_then(|a| self.right.iter().position(|t| t == a)) {
+                Some(i) => self.right[i] = table.clone(),
+                None => self.right.push(table.clone()),
+            }
+        }
+        self.right_active = Some(table);
+    }
+
     /// Make `table` the active tab of `side`.
     pub fn pick(&mut self, side: Side, table: &TableRef) {
         match side {
@@ -386,6 +402,19 @@ mod tests {
         tabs.pick(Side::Left, &t("b"));
         tabs.close(Side::Left, &t("b"));
         assert_eq!(tabs.left_active, t("c"));
+    }
+
+    #[test]
+    fn replacing_the_right_table_keeps_one_right_tab() {
+        let mut tabs = Tabs::new(t("users"));
+        tabs.open_split(Some(t("orders")));
+        tabs.replace_right(t("invoices"));
+        assert_eq!(tabs.right, [t("invoices")]);
+        assert_eq!(tabs.right_active, Some(t("invoices")));
+        // The left table never moves right.
+        tabs.replace_right(t("users"));
+        assert_eq!(tabs.right_active, Some(t("invoices")));
+        assert_eq!(tabs.left_active, t("users"));
     }
 
     #[test]

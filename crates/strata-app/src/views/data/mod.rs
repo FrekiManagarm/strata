@@ -2,13 +2,13 @@
 //!
 //! Flow: the view builds a [`TableQuery`] from the column filters, the
 //! typed `WHERE` condition and the sort, the backend returns a page ([`TableData`]), and the grid shows
-//! it with the [`ChangeSet`] overlaid. Edits made in the inspector and row
+//! it with the [`ChangeSet`] overlaid. What is typed in the inspector and row
 //! deletions only go into the changeset; Apply (⌘S) opens the confirmation
 //! dialog, and confirming sends everything in one transaction.
 //!
 //! - [`grid`]: the table itself
 //! - [`column_filter`]: the filter popover of a column header
-//! - [`inspector`]: the row panel and its editor
+//! - [`inspector`]: the row panel and its live fields
 //! - [`apply_dialog`]: the confirmation overlay
 //! - [`tabs`]: which tables are open in which pane
 //! - [`lens`]: tab bars, breadcrumb, actions menu and the split layout
@@ -28,8 +28,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::Sizable;
-use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -41,7 +40,7 @@ use crate::ui::*;
 use crate::views::CommandTarget;
 use apply_dialog::ApplyRequest;
 use column_filter::FilterPopover;
-use inspector::{InspectorTab, RowEditor};
+use inspector::RowEditor;
 use lens::Popup;
 use side_pane::SidePane;
 use strata_core::catalog::CatalogNode;
@@ -58,9 +57,9 @@ pub enum DataEvent {
     Navigate(Route),
     /// Show the Apply confirmation for the current changeset.
     ConfirmApply,
-    /// The table in the focused pane changed (the sidebar highlights it).
+    /// The table in the focused pane changed (the navigator highlights it).
     CurrentTable(TableRef),
-    /// Scope the schema panel (picked in the breadcrumb): a connection name,
+    /// Scope the navigator (picked in the breadcrumb): a connection name,
     /// then optional database and schema node ids.
     Scope {
         connection: String,
@@ -68,9 +67,11 @@ pub enum DataEvent {
         schema: Option<String>,
     },
     OpenPalette,
-    /// Open a table the way the sidebar does (vector tables go to the
+    /// Open a table the way the navigator does (vector tables go to the
     /// vector explorer).
     OpenTable { table: TableRef, vector: bool },
+    /// Show the relations graph of row `key` of `table` (the inspector).
+    OpenGraph { table: TableRef, key: RowKey },
 }
 
 /// What a left-pane tab keeps while another tab is shown.
@@ -172,9 +173,8 @@ pub struct DataView {
     references: Option<(RowKey, Vec<Reference>)>,
     /// Why they couldn't be loaded, for that row.
     references_error: Option<(RowKey, String)>,
-    /// Set while the inspector is in edit mode.
+    /// The fields of the row in the inspector, when it can be edited.
     editor: Option<RowEditor>,
-    inspector_tab: InspectorTab,
     /// Column whose value titles the inspector (picked by the user).
     title_column: Option<String>,
 
@@ -197,7 +197,7 @@ impl DataView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let where_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Add a condition, e.g. created_at > now() - interval '7 days'")
+                .placeholder("Filter with SQL: created_at > now() - interval '7 days'")
         });
         let _where_events = cx.subscribe(&where_input, |this, input, event: &InputEvent, cx| {
             match event {
@@ -242,7 +242,6 @@ impl DataView {
             references: None,
             references_error: None,
             editor: None,
-            inspector_tab: InspectorTab::Fields,
             title_column: None,
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
@@ -275,6 +274,23 @@ impl DataView {
     }
 
     /// The table in the focused pane, once one is open.
+    /// Open `table` on the row where `key_column = key` (back from the
+    /// relations graph): the WHERE filter narrows the grid to it, and the
+    /// inspector shows it.
+    pub fn open_row(&mut self, table: TableRef, key_column: &str, key: RowKey, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_table(table, window, cx);
+        let condition = format!("{} = {}", strata_core::sql::ident(key_column), strata_core::sql::quote(&key));
+        self.where_input.update(cx, |input, cx| input.set_value(condition.clone(), window, cx));
+        self.apply_where(condition, cx);
+        self.inspector_open = true;
+        self.select(key, cx);
+    }
+
+    /// Two panes side by side.
+    pub fn is_split(&self) -> bool {
+        self.side.is_some() && self.tabs.split()
+    }
+
     pub fn current_table(&self) -> Option<&TableRef> {
         if self.blank {
             return None;
@@ -460,6 +476,8 @@ impl DataView {
                         }
                         this.next_page = next_query(&query, &data, data.rows.len());
                         this.data = Some(data);
+                        // Its fields may hold older values.
+                        this.editor = None;
                         this.load_references(cx);
                         this.sync_side(cx);
                     }
@@ -638,47 +656,6 @@ impl DataView {
         cx.notify();
     }
 
-    fn start_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
-            return;
-        }
-        let (Some(key), Some(data)) = (self.selected.clone(), self.data.as_ref()) else {
-            return;
-        };
-        let Some(mut row) = self.stored_row(&key).cloned() else {
-            return;
-        };
-        self.changes.apply_to(&key, &mut row, &data.columns);
-        let columns = data.columns.clone();
-        self.editor = Some(RowEditor::new(key, &row, &columns, window, cx));
-        self.inspector_open = true;
-        cx.notify();
-    }
-
-    /// Move the inspector's edits into the changeset. Does nothing while a
-    /// field is invalid (the inspector shows why).
-    fn save_draft(&mut self, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
-            return;
-        }
-        let (Some(editor), Some(data)) = (self.editor.as_ref(), self.data.as_ref()) else {
-            return;
-        };
-        let Ok(draft) = editor.draft(&data.columns, cx) else {
-            return;
-        };
-        let key = editor.key.clone();
-        let columns = data.columns.clone();
-        self.remember_original(&key);
-        let Some(stored) = self.stored_row(&key).cloned() else {
-            return;
-        };
-        self.changes.stage_row(&key, draft, &stored, &columns);
-        self.editor = None;
-        self.toast = None;
-        cx.notify();
-    }
-
     fn discard_all(&mut self, cx: &mut Context<Self>) {
         self.changes.clear();
         self.originals.clear();
@@ -715,8 +692,9 @@ impl DataView {
                         this.originals.clear();
                         this.references = None;
                         this.toast = Some(Toast::Success(format!(
-                            "Transaction applied: {} update(s), {} delete(s).",
-                            report.updated, report.deleted
+                            "Applied: {} updated, {} deleted.",
+                            plural(report.updated as usize, "row"),
+                            plural(report.deleted as usize, "row")
                         )));
                         this.reload(cx);
                     }
@@ -733,117 +711,168 @@ impl DataView {
 
     // ------------------------------------------------------------ rendering
 
-    /// The `WHERE` and `ORDER BY` boxes above the grid. `WHERE` lists the
+    /// The filter field and the sort above the grid. The field lists the
     /// column filters, then takes a free condition applied with Enter.
     fn render_filters(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let column_sql: Vec<String> = self.column_filters.iter().map(|f| f.sql()).collect();
         let typed = self.where_input.read(cx).value().trim().to_string();
-        let pending = typed != self.custom_where;
-        let count = column_sql.len() + usize::from(!self.custom_where.is_empty());
-        let order = match (&self.sort, self.data.as_ref().and_then(|d| d.single_key().map(|k| d.columns[k].name.clone()))) {
-            (Some(s), _) => format!("{} {}", sql::ident(&s.column), if s.descending { "DESC" } else { "ASC" }),
-            (None, Some(key)) => format!("{} ASC", sql::ident(&key)),
-            (None, None) => "—".into(),
-        };
-        let label = |l: &'static str| {
-            div()
-                .h_full()
-                .flex()
-                .flex_none()
-                .items_center()
-                .px(px(10.))
-                .border_r_1()
-                .border_color(c(DIVIDER))
-                .text_color(c(ACCENT2))
-                .child(l)
-        };
-        let boxed = || {
-            div()
-                .h(px(30.))
-                .min_w_0()
-                .flex()
-                .items_center()
-                .overflow_hidden()
-                .rounded(px(6.))
-                .border_1()
-                .border_color(c(LINE))
-                .bg(c(PANEL))
+        let waiting = typed != self.custom_where;
+        let filtered = !self.column_filters.is_empty() || !self.custom_where.is_empty();
+        let columns = self.data.as_ref().map(|d| d.columns.as_slice()).unwrap_or_default();
+        let chips: Vec<AnyElement> = self
+            .column_filters
+            .iter()
+            .map(|f| {
+                let index = columns.iter().position(|col| col.name == f.column);
+                let column = f.column.clone();
+                let condition = f.sql();
+                div()
+                    .id(SharedString::from(format!("chip-{}", f.column)))
+                    .flex()
+                    .min_w(px(64.))
+                    .items_center()
+                    .gap(px(2.))
+                    .h(px(22.))
+                    .max_w(px(300.))
+                    .pl(px(8.))
+                    .pr(px(2.))
+                    .rounded(px(7.))
+                    .bg(ca(ACCENT_WASH))
+                    .font_family(mono())
+                    .text_size(px(12.))
+                    .text_color(c(ACCENT_SOFT))
+                    .cursor_pointer()
+                    .child(div().min_w_0().truncate().child(condition.clone()))
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("chip-remove-{}", f.column)))
+                            .flex()
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .size(px(18.))
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(ca(ACCENT_EDGE)))
+                            .child(Icon::new(IconName::X).size(px(11.)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.set_column_filter(&column, None, cx);
+                            })),
+                    )
+                    .tooltip(tip(condition))
+                    .when_some(index, |d, i| d.on_click(cx.listener(move |this, _, window, cx| this.toggle_column_filter(i, window, cx))))
+                    .into_any_element()
+            })
+            .collect();
+        let sort = match (&self.sort, self.data.as_ref().and_then(|d| d.single_key().map(|k| d.columns[k].name.clone()))) {
+            (Some(s), _) => Some((s.column.clone(), s.descending)),
+            (None, Some(key)) => Some((key, false)),
+            (None, None) => None,
         };
         div()
             .flex()
             .flex_none()
-            .flex_wrap()
             .items_center()
-            .gap(px(8.))
-            .px(px(20.))
-            .pt(px(12.))
+            .gap(px(12.))
+            .px(px(PAD))
             .pb(px(10.))
-            .font_family(mono())
-            .text_size(px(12.))
-            .opacity(if self.loading { 0.7 } else { 1. })
             .child(
-                boxed()
-                    .flex_grow(3.)
-                    .flex_basis(px(360.))
-                    .child(label("WHERE"))
-                    .when(!column_sql.is_empty(), |d| {
-                        let joined = column_sql.join(" AND ");
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(30.))
+                    .pl(px(9.))
+                    .pr(px(4.))
+                    .overflow_hidden()
+                    .rounded(px(8.))
+                    .bg(c(WELL))
+                    .child(icon(IconName::Funnel, 13., if filtered { ACCENT2 } else { DIM }))
+                    .when(!chips.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("column-filters-sql")
-                                .flex_shrink(1.)
+                                .flex()
                                 .min_w(px(60.))
-                                .max_w(relative(0.6))
-                                .pl(px(10.))
-                                .truncate()
-                                .text_color(c(TEXT))
-                                .tooltip(tip(joined.clone()))
-                                .child(joined),
+                                .max_w(relative(0.75))
+                                .gap(px(4.))
+                                .overflow_x_scroll()
+                                .children(chips),
                         )
-                        .child(div().px(px(6.)).text_color(c(FAINT)).child("AND"))
                     })
                     .child(
-                        div().flex_1().min_w(px(140.)).child(
-                            Input::new(&self.where_input)
+                        div().flex_1().min_w(px(70.)).child(
+                            input_h(Input::new(&self.where_input), 28.)
                                 .id("where")
                                 .appearance(false)
-                                .h(px(28.))
+                                .px_0()
                                 .font_family(mono())
                                 .text_size(px(12.))
-                                .when(!self.custom_where.is_empty() && !pending, |i| i.text_color(c(ACCENT_SOFT))),
+                                .when(!self.custom_where.is_empty() && !waiting, |i| i.text_color(c(ACCENT_SOFT))),
                         ),
                     )
-                    .when(pending, |d| d.child(div().flex_none().px(px(8.)).font_family(sans()).text_size(px(11.)).text_color(c(DIM)).child("↵ to apply")))
-                    .when(count > 0, |d| {
+                    .when(waiting, |d| d.child(kbd("↵ to apply").px(px(6.))))
+                    .when(filtered, |d| {
                         d.child(
-                            div()
-                                .flex_none()
-                                .px(px(6.))
-                                .font_family(sans())
-                                .text_size(px(11.))
-                                .text_color(c(SUBTLE))
-                                .child(if count > 1 { format!("{count} filters") } else { "1 filter".into() }),
-                        )
-                        .child(
-                            div().mr(px(3.)).child(
-                                row_icon_btn("clear-filters", IconName::X, false)
-                                    .tooltip(tip("Clear all filters"))
-                                    .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx))),
-                            ),
+                            row_icon_btn("clear-filters", IconName::X, false)
+                                .tooltip(tip("Clear all filters"))
+                                .on_click(cx.listener(|this, _, window, cx| this.clear_filters(window, cx))),
                         )
                     }),
             )
-            .child(
-                boxed()
-                    .flex_grow(1.)
-                    .flex_basis(px(220.))
-                    .child(label("ORDER BY"))
-                    .child(div().flex_1().min_w_0().px(px(10.)).truncate().text_color(c(TEXT)).child(order)),
-            )
+            .children(sort.map(|(column, descending)| {
+                div()
+                    .flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(px(5.))
+                    .text_size(px(12.5))
+                    .text_color(c(SUBTLE))
+                    .child("Sorted by")
+                    .child(mono_text(column, 12., TEXT))
+                    .child(icon(if descending { IconName::ArrowDown } else { IconName::ArrowUp }, 12., SUBTLE))
+            }))
     }
 
-    fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let pending = self.changes.pending_count();
+    /// The drafts not yet sent: how many, their SQL, and the way to drop or
+    /// apply them.
+    fn render_pending(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        if self.changes.is_empty() {
+            return None;
+        }
+        let (updated, deleted) = (self.changes.update_count(), self.changes.delete_count());
+        let detail = [(updated, "updated"), (deleted, "deleted")]
+            .into_iter()
+            .filter(|(n, _)| *n > 0)
+            .map(|(n, what)| format!("{} {what}", plural(n, "row")))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Some(
+            appear(
+                action_bar()
+                    .id("pending")
+                    .mx(px(GAP))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(ca(ACCENT_EDGE))
+                    .bg(c(DRAFT_BG))
+                    .child(led(ACCENT, 7.))
+                    .child(text(plural(self.changes.pending_count(), "unsaved change"), 13., STRONG).flex_none().font_weight(FontWeight::MEDIUM))
+                    .child(text(detail, 12.5, MUTED).min_w_0().truncate())
+                    .child(div().flex_1())
+                    .child(btn_ghost("toggle-sql", if self.show_pending_sql { "Hide SQL" } else { "Show SQL" }).on_click(cx.listener(|this, _, _, cx| {
+                        this.show_pending_sql = !this.show_pending_sql;
+                        cx.notify();
+                    })))
+                    .child(btn("discard", "Discard").on_click(cx.listener(|this, _, _, cx| this.discard_all(cx))))
+                    .child(btn_primary("apply", "Review and apply…").tooltip("⌘S").on_click(cx.listener(|this, _, _, cx| this.review(cx)))),
+                "pending-in",
+            ),
+        )
+    }
+
+    fn render_footer(&self) -> impl IntoElement {
         let shown = self.data.as_ref().map(|d| d.rows.len()).unwrap_or(0);
         let elapsed = self.data.as_ref().map(|d| d.elapsed_ms).unwrap_or(0);
         let capped = self.data.as_ref().is_some_and(|d| d.has_more) && shown >= MAX_LOADED_ROWS;
@@ -856,62 +885,15 @@ impl DataView {
         } else {
             "All rows loaded"
         };
-        div()
-            .flex()
-            .flex_none()
-            .flex_wrap()
-            .items_center()
-            .gap(px(16.))
-            .px(px(20.))
-            .py(px(8.))
-            .border_t_1()
-            .border_color(c(DIVIDER))
-            .text_size(px(12.))
-            .text_color(c(SUBTLE))
-            .when(pending > 0, |f| {
-                f.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .text_color(c(ACCENT_SOFT))
-                        .child(div().size(px(6.)).rounded_full().bg(c(ACCENT2)))
-                        .child(format!("{pending} pending")),
-                )
-                .child(
-                    btn_ghost(
-                        "toggle-sql",
-                        if self.show_pending_sql {
-                            "Hide SQL"
-                        } else {
-                            "Show SQL"
-                        },
-                    )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_pending_sql = !this.show_pending_sql;
-                        cx.notify();
-                    })),
-                )
-                .child(
-                    btn_ghost("discard", "Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| this.discard_all(cx))),
-                )
-                .child(
-                    Button::new("apply")
-                        .primary()
-                        .xsmall()
-                        .label("Apply ⌘S")
-                        .on_click(cx.listener(|_, _, _, cx| cx.emit(DataEvent::ConfirmApply))),
-                )
-                .child(div().w(px(1.)).h(px(14.)).bg(c(LINE)))
-            })
-            .child(div().flex().gap(px(4.)).child(div().text_color(c(TEXT)).child(shown.to_string())).child("rows"))
-            .child(div().font_family(mono()).child(format!("{elapsed} ms")))
+        let loaded = if shown == 1 { "1 row loaded".into() } else { format!("{} rows loaded", thousands(shown as u64)) };
+        status_bar()
+            .child(loaded)
+            .child(format!("{elapsed} ms"))
             .children(self.toast.as_ref().map(|t| match t {
-                Toast::Success(m) => text(m.clone(), 12., GREEN),
+                Toast::Success(m) => text(m.clone(), 12., GREEN_SOFT),
                 Toast::Error(m) => text(m.clone(), 12., RED_SOFT),
-            }))
-            .child(div().ml_auto().child(more))
+            }.min_w_0().truncate()))
+            .child(div().ml_auto().flex_none().child(more))
     }
 
     fn pending_sql(&self) -> Option<String> {
@@ -933,12 +915,7 @@ impl CommandTarget for DataView {
                 cx.notify();
             }
             Command::ToggleSplit => self.toggle_split(window, cx),
-            Command::Apply if !self.changes.is_empty() => cx.emit(DataEvent::ConfirmApply),
-            Command::Submit if self.editor.is_some() => self.save_draft(cx),
-            Command::Dismiss if self.editor.is_some() => {
-                self.editor = None;
-                cx.notify();
-            }
+            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(cx),
             Command::Dismiss if self.inspector_open => {
                 self.inspector_open = false;
                 cx.notify();
@@ -950,26 +927,21 @@ impl CommandTarget for DataView {
 }
 
 impl Render for DataView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.blank {
-            return div()
+            return pane()
+                .size_full()
+                .child(empty_state(IconName::Table2, "No table open", "Pick a table in the sidebar, or press ⌘K to search for one."))
                 .id("data-empty")
                 .test_support()
-                .size_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(6.))
-                .child(text("No table open", 14., STRONG))
-                .child(text("Pick a table in the explorer, or press ⌘K to search for one.", 13., SUBTLE))
                 .into_any_element();
         }
+        self.sync_editor(window, cx);
         let left: AnyElement = if let Some(err) = &self.load_error {
             div()
                 .flex_1()
                 .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element()
         } else if self.data.is_none() {
             div().flex_1().p(px(20.)).child(text("Loading…", 13., SUBTLE)).into_any_element()
@@ -981,18 +953,33 @@ impl Render for DataView {
             .then(|| self.pending_sql())
             .flatten();
 
-        div()
+        let screen = pane()
             .size_full()
-            .flex()
-            .flex_col()
             .child(self.render_tab_bar(Side::Left, cx))
             .child(self.render_header(cx))
             .child(self.render_filters(cx))
-            .child(div().flex_1().min_h_0().flex().flex_col().border_t_1().border_color(c(DIVIDER)).child(body))
+            .child(div().flex_1().min_h_0().flex().flex_col().child(body))
             .children(pending_sql.map(|s| {
-                div().flex_none().px(px(20.)).pb(px(8.)).child(code_block().bg(c(PANEL)).child(sql_text(s)))
+                div()
+                    .id("pending-sql")
+                    .flex_none()
+                    .max_h(px(220.))
+                    .overflow_y_scroll()
+                    .border_t_1()
+                    .border_color(c(BORDER))
+                    .child(code_block().rounded_none().px(px(PAD)).child(sql_text(s)))
             }))
-            .child(self.render_footer(cx))
+            .children(self.render_pending(cx))
+            .child(self.render_footer())
+            .into_any_element();
+        let panes = self.render_split(screen, cx);
+        let inspector = (self.inspector_open && self.data.is_some()).then(|| appear(div().flex_none().h_full().child(self.render_inspector(cx)), "inspector-in"));
+        div()
+            .size_full()
+            .flex()
+            .gap(px(GAP))
+            .child(div().flex_1().min_w_0().h_full().child(panes))
+            .children(inspector)
             .into_any_element()
     }
 }

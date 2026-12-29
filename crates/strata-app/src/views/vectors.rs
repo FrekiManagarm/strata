@@ -3,6 +3,7 @@
 //! into retrieval.
 
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Icon;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
@@ -70,6 +71,11 @@ impl VectorsView {
         };
         this.search(cx);
         this
+    }
+
+    /// The table whose embeddings are shown.
+    pub fn table(&self) -> &TableRef {
+        &self.table
     }
 
     /// Explore another table's embeddings.
@@ -144,16 +150,18 @@ impl VectorsView {
         let cycle = |id: &'static str, label: &'static str, value: String| {
             div()
                 .id(id)
-                .h(px(30.))
+                .h(px(28.))
                 .px(px(10.))
                 .flex()
                 .items_center()
-                .gap(px(4.))
-                .rounded(px(6.))
+                .gap(px(5.))
+                .rounded(px(8.))
+                .border_1()
+                .border_color(c(LINE))
                 .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(c(CELL))
-                .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
+                .text_size(px(12.5))
+                .text_color(c(TEXT))
+                .hover(|s| s.bg(c(HOVER)).text_color(c(STRONG)))
                 .child(div().text_color(c(SUBTLE)).child(label))
                 .child(value)
         };
@@ -163,27 +171,27 @@ impl VectorsView {
             .flex_wrap()
             .items_center()
             .gap(px(8.))
-            .px(px(20.))
-            .py(px(12.))
+            .px(px(PAD))
+            .py(px(10.))
             .border_b_1()
             .border_color(c(DIVIDER))
             .child(
                 div().flex_1().min_w(px(220.)).child(
-                    Input::new(&self.query_text)
-                        .h(px(36.))
-                        .prefix(icon(IconName::Search, 14., SUBTLE))
-                        .suffix(text("⌘↵", 11., SUBTLE)),
+                    input_h(Input::new(&self.query_text), 28.)
+                        .rounded(px(8.))
+                        .text_size(px(12.5))
+                        .prefix(icon(IconName::Search, 13., SUBTLE))
+                        .suffix(kbd("⌘↵")),
                 ),
             )
             .child(
                 btn_primary("vsearch", if self.busy { "Searching…" } else { "Search" })
-                    .h(px(36.))
                     .on_click(cx.listener(|this, _, _, cx| this.search(cx))),
             )
             .child(
                 div()
                     .flex()
-                    .gap(px(4.))
+                    .gap(px(6.))
                     .child(cycle("metric", "Metric", self.metric.name().into()).on_click(cx.listener(|this, _, _, cx| {
                         this.metric = this.metric.next();
                         this.search(cx);
@@ -207,7 +215,7 @@ impl VectorsView {
             let color = if self.color_by_source {
                 ca((source_color(&p.source) << 8) | 0x88)
             } else {
-                c(0x33353D)
+                c(CONTROL)
             };
             div()
                 .absolute()
@@ -225,7 +233,7 @@ impl VectorsView {
             } else if chunk.outdated.is_some() {
                 YELLOW
             } else {
-                ACCENT2
+                ACCENT
             };
             let id = chunk.id.clone();
             div()
@@ -239,37 +247,19 @@ impl VectorsView {
                 .rounded_full()
                 .border_2()
                 .border_color(c(ring))
-                .bg(c(if chunk.outdated.is_some() { BG } else { ACCENT2 }))
+                .bg(c(if chunk.outdated.is_some() { PANEL } else { ACCENT }))
                 .cursor_pointer()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.selected = Some(id.clone());
                     cx.notify();
                 }))
         });
-        let legend: Vec<(String, u32, u32)> = if self.color_by_source {
-            let mut sources: Vec<&str> = result.cloud.iter().map(|p| p.source.as_str()).collect();
-            sources.sort();
-            sources.dedup();
-            sources
-                .into_iter()
-                .map(|s| (s.to_string(), source_color(s), source_color(s)))
-                .collect()
-        } else {
-            vec![
-                ("Neighbors".into(), ACCENT2, ACCENT2),
-                ("Outdated source".into(), BG, YELLOW),
-                ("Other chunks".into(), 0x33353D, 0x33353D),
-            ]
-        };
-        // The detail card opens to the left of points on the right half.
-        let card_offset = if cur.x > 52. { -296. } else { 16. };
-
         div()
             .relative()
             .flex_1()
-            .min_h(px(420.))
+            .min_h(px(240.))
             .overflow_hidden()
-            .bg(c(BG))
+            .bg(c(SHEET))
             .opacity(if self.busy { 0.4 } else { 1. })
             .children(cloud)
             .children(neighbors)
@@ -282,57 +272,26 @@ impl VectorsView {
                     .mt(px(-8.))
                     .child(icon(IconName::Diamond, 16., STRONG)),
             )
-            .child(
-                div()
-                    .absolute()
-                    .left(relative(cur.x / 100.))
-                    .top(relative(cur.y / 100.))
-                    .ml(px(card_offset))
-                    .mt(px(12.))
-                    .w(px(280.))
-                    .px(px(14.))
-                    .py(px(12.))
-                    .rounded(px(10.))
-                    .border_1()
-                    .border_color(c(0x22242B))
-                    .bg(ca(0x0E0F12F0))
-                    .shadow_lg()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child(cur.title.clone()))
-                            .child(div().ml_auto().child(mono_text(format!("{:.3}", cur.score), 11.5, ACCENT_SOFT))),
-                    )
-                    .child(div().text_size(px(12.5)).line_height(rems(1.5)).text_color(c(CELL)).child(cur.text.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(4.))
-                            .font_family(mono())
-                            .text_size(px(11.))
-                            .text_color(c(SUBTLE))
-                            .child(format!("{} ·", cur.id))
-                            .child(
-                                div()
-                                    .text_color(c(if cur.outdated.is_some() { YELLOW } else { BRIGHT }))
-                                    .child(cur.source.clone()),
-                            )
-                            .child(format!("· {} tokens", cur.tokens)),
-                    ),
-            )
-            .child(
-                div()
-                    .absolute()
-                    .left(px(20.))
-                    .bottom(px(16.))
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
+    }
+
+    /// What the colors stand for, and the switch between the two sets.
+    fn render_legend(&self, result: &VectorSearch, cx: &mut Context<Self>) -> impl IntoElement {
+        let legend: Vec<(String, u32, u32)> = if self.color_by_source {
+            let mut sources: Vec<&str> = result.cloud.iter().map(|p| p.source.as_str()).collect();
+            sources.sort();
+            sources.dedup();
+            sources
+                .into_iter()
+                .map(|s| (s.to_string(), source_color(s), source_color(s)))
+                .collect()
+        } else {
+            vec![
+                ("Neighbors".into(), ACCENT, ACCENT),
+                ("Outdated source".into(), PANEL, YELLOW),
+                ("Other chunks".into(), CONTROL, CONTROL),
+            ]
+        };
+        status_bar()
                     .gap(px(14.))
                     .text_size(px(12.))
                     .text_color(c(MUTED))
@@ -347,14 +306,12 @@ impl VectorsView {
                     .child(
                         div()
                             .id("color-by")
-                            .h(px(26.))
-                            .px(px(10.))
+                            .h(px(20.))
+                            .ml_auto()
+                            .px(px(6.))
                             .flex()
                             .items_center()
-                            .rounded(px(6.))
-                            .border_1()
-                            .border_color(c(0x22242B))
-                            .bg(c(PANEL))
+                            .rounded(px(7.))
                             .text_color(c(CELL))
                             .cursor_pointer()
                             .hover(|s| s.bg(c(CHIP_HOVER)).text_color(c(STRONG)))
@@ -363,8 +320,34 @@ impl VectorsView {
                                 this.color_by_source = !this.color_by_source;
                                 cx.notify();
                             })),
-                    ),
+                    )
+    }
+
+    /// The selected chunk: its text, its score and where it comes from.
+    fn render_detail(&self, cur: &Chunk) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(5.))
+            .min_h(px(92.))
+            .px(px(PAD))
+            .py(px(12.))
+            .border_t_1()
+            .border_color(c(DIVIDER))
+            .child(
+                div()
+                    .flex()
+                    .items_baseline()
+                    .gap(px(10.))
+                    .child(heading(cur.title.clone(), 13.).min_w_0().truncate())
+                    .child(mono_text(format!("{:.3}", cur.score), 12., ACCENT_SOFT))
+                    .child(div().flex_1())
+                    .child(mono_text(cur.id.clone(), 11.5, SUBTLE))
+                    .child(mono_text(cur.source.clone(), 11.5, if cur.outdated.is_some() { YELLOW } else { MUTED }))
+                    .child(text(format!("{} tokens", cur.tokens), 12., SUBTLE)),
             )
+            .child(div().text_size(px(12.5)).line_height(rems(1.5)).text_color(c(CELL)).child(cur.text.clone()))
     }
 
     fn render_neighbors(&self, result: &VectorSearch, cur: &Chunk, cx: &mut Context<Self>) -> impl IntoElement {
@@ -383,18 +366,13 @@ impl VectorsView {
             "All neighbors come from current sources.".into()
         };
         let sql = self.query(cx).to_sql(&self.table.to_string(), &self.column);
-        let open_label = format!("Open {} in the data viewer →", cur.id);
+        let open_label = format!("Open {} in the grid", cur.id);
 
         div()
             .id("neighbors")
-            .w(px(330.))
-            .flex_none()
-            .h_full()
+            .size_full()
             .px(px(12.))
             .py(px(14.))
-            .border_l_1()
-            .border_color(c(DIVIDER))
-            .bg(c(PANEL))
             .flex()
             .flex_col()
             .gap(px(12.))
@@ -404,33 +382,27 @@ impl VectorsView {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(c(0x2A2C40))
-                    .bg(c(0x0F1018))
-                    .child(div().text_color(c(ACCENT_SOFT)).font_weight(FontWeight::MEDIUM).child("Diagnosis"))
-                    .child(div().text_size(px(12.5)).line_height(rems(1.5)).text_color(c(CELL)).child(diagnosis))
+                    .px(px(4.))
+                    .pb(px(14.))
+                    .border_b_1()
+                    .border_color(c(DIVIDER))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .child(if outdated > 0 { icon(IconName::TriangleAlert, 14., YELLOW) } else { icon(IconName::CircleCheck, 14., GREEN_SOFT) })
+                            .child(heading(if outdated > 0 { "Outdated sources" } else { "Sources are current" }, 13.)),
+                    )
+                    .child(text(diagnosis, 12.5, MUTED).line_height(rems(1.5)))
                     .when(outdated > 0 || !self.excluded_sources.is_empty(), |el| {
                         el.child(
                             div().flex().child(
-                                div()
-                                    .id("toggle-outdated")
-                                    .h(px(28.))
-                                    .px(px(10.))
-                                    .flex()
-                                    .items_center()
-                                    .rounded(px(6.))
-                                    .border_1()
-                                    .border_color(c(0x2A2C40))
-                                    .text_color(c(ACCENT_SOFT))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(c(CHIP_HOVER)))
-                                    .child(if self.excluded_sources.is_empty() {
-                                        "Exclude outdated sources"
-                                    } else {
-                                        "Include them again"
-                                    })
+                                small_btn(
+                                    "toggle-outdated",
+                                    if self.excluded_sources.is_empty() { "Exclude outdated sources" } else { "Include them again" },
+                                    false,
+                                )
                                     .on_click(cx.listener(|this, _, _, cx| this.toggle_outdated(cx))),
                             ),
                         )
@@ -453,7 +425,7 @@ impl VectorsView {
                     .gap(px(10.))
                     .h(px(34.))
                     .px(px(8.))
-                    .rounded(px(6.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .bg(if on { c(ITEM_SEL) } else { ca(0) })
                     .when(!on, |el| el.hover(|s| s.bg(c(ITEM_HOVER))))
@@ -462,7 +434,7 @@ impl VectorsView {
                             .size(px(6.))
                             .flex_none()
                             .rounded_full()
-                            .bg(c(if chunk.outdated.is_some() { YELLOW } else { ACCENT2 })),
+                            .bg(c(if chunk.outdated.is_some() { YELLOW } else { ACCENT })),
                     )
                     .child(
                         div()
@@ -493,13 +465,17 @@ impl VectorsView {
                             .text_color(c(SUBTLE))
                             .cursor_pointer()
                             .hover(|s| s.text_color(c(STRONG)))
-                            .child(if self.show_sql { "▾ Query" } else { "▸ Query" })
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .child(Icon::new(if self.show_sql { IconName::ChevronDown } else { IconName::ChevronRight }).size(px(13.)))
+                            .child("SQL")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_sql = !this.show_sql;
                                 cx.notify();
                             })),
                     )
-                    .when(self.show_sql, |el| el.child(code_block().rounded(px(8.)).child(sql_text(sql))))
+                    .when(self.show_sql, |el| el.child(code_block().rounded(px(12.)).child(sql_text(sql))))
                     .child(
                         div()
                             .id("open-in-data")
@@ -507,7 +483,7 @@ impl VectorsView {
                             .text_size(px(12.))
                             .text_color(c(ACCENT2))
                             .cursor_pointer()
-                            .hover(|s| s.text_color(c(0xB4BAF2)))
+                            .hover(|s| s.text_color(c(ACCENT)))
                             .child(open_label)
                             .on_click(cx.listener(|_, _, _, cx| cx.emit(VectorsEvent::Navigate(Route::Data)))),
                     ),
@@ -530,40 +506,38 @@ impl CommandTarget for VectorsView {
 impl Render for VectorsView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("Vector explorer"))
-            .child(mono_text(
-                format!("{} · {} vector(1536) · 12,480 rows", self.table, self.column),
-                12.,
-                SUBTLE,
-            ))
-            .child(div().ml_auto().child(text("HNSW index · text-embedding-3-small", 12., SUBTLE)));
+            .child(screen_title(format!("{} vector(1536), 12,480 rows", self.column), self.table.name.clone()))
+            .child(div().ml_auto().child(text("HNSW index, text-embedding-3-small", 12.5, SUBTLE)));
 
         let result = self.result.clone();
         let current = result.as_ref().and_then(|r| self.current(r).cloned());
         let body: AnyElement = match (&self.error, &result, &current) {
-            (Some(err), _, _) => div()
-                .p(px(20.))
-                .child(notice(0xEB57570F, Some(0xEB575759)).child(text(err.clone(), 13., RED_SOFT)))
+            (Some(err), _, _) => pane()
+                .size_full()
+                .child(header)
+                .p(px(PAD))
+                .child(notice(RED_WASH, Some(RED_EDGE)).child(text(err.clone(), 13., RED_SOFT)))
                 .into_any_element(),
             (None, Some(result), Some(cur)) => div()
-                .flex_1()
-                .min_h_0()
+                .size_full()
                 .flex()
+                .gap(px(GAP))
                 .child(
-                    div()
+                    pane()
                         .flex_1()
                         .min_w_0()
                         .h_full()
-                        .flex()
-                        .flex_col()
+                        .child(header)
                         .child(self.render_toolbar(cx))
-                        .child(self.render_plot(result, cur, cx)),
+                        .child(self.render_plot(result, cur, cx))
+                        .child(self.render_detail(cur))
+                        .child(self.render_legend(result, cx)),
                 )
-                .child(self.render_neighbors(result, cur, cx))
+                .child(pane().w(px(320.)).flex_none().h_full().child(self.render_neighbors(result, cur, cx)))
                 .into_any_element(),
-            _ => div().p(px(20.)).child(text("Searching…", 13., SUBTLE)).into_any_element(),
+            _ => pane().size_full().child(header).child(div().p(px(PAD)).child(text("Searching…", 13., SUBTLE))).into_any_element(),
         };
 
-        div().size_full().flex().flex_col().child(header).child(body)
+        div().size_full().child(body)
     }
 }

@@ -5,7 +5,6 @@
 //! from here: the backend intercepts them and turns them into a draft.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
@@ -54,7 +53,7 @@ impl EventEmitter<ConsoleEvent> for ConsoleView {}
 
 impl ConsoleView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let editor = cx.new(|cx| EditorState::new(window, cx).language("sql"));
+        let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").indent_guides(false));
         // Opens on the most recent query, already run, like the design.
         backend::spawn(
             cx,
@@ -189,7 +188,7 @@ impl ConsoleView {
                     .font_family(mono())
                     .text_size(px(12.))
                     .child(
-                        div().flex().flex_none().h(px(34.)).bg(c(PANEL)).border_b_1().border_color(c(BORDER)).children(
+                        div().flex().flex_none().h(px(30.)).border_b_1().border_color(c(DIVIDER)).children(
                             rs.columns.iter().map(|col| {
                                 div()
                                     .w(px(result_width(col)))
@@ -198,17 +197,15 @@ impl ConsoleView {
                                     .items_center()
                                     .when(col.is_number(), |d| d.justify_end())
                                     .gap(px(6.))
-                                    .px(px(14.))
-                                    .border_r_1()
-                                    .border_color(c(DIVIDER))
+                                    .px(px(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(c(CELL))
                                     .child(col.name.clone())
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.))
                                             .font_weight(FontWeight::NORMAL)
-                                            .text_color(c(FAINT))
+                                            .text_color(c(DIM))
                                             .child(col.ty.clone()),
                                     )
                             }),
@@ -234,7 +231,7 @@ impl ConsoleView {
 
     fn render_plan(&self, rs: &ResultSet) -> AnyElement {
         div()
-            .px(px(20.))
+            .px(px(PAD))
             .py(px(14.))
             .flex()
             .flex_col()
@@ -248,7 +245,7 @@ impl ConsoleView {
                     .gap(px(10.))
                     .h(px(30.))
                     .pl(px(i as f32 * 22.))
-                    .when(i > 0, |d| d.child(div().text_color(c(FAINT)).child("└")))
+                    .when(i > 0, |d| d.child(icon(IconName::CornerDownRight, 13., FAINT)))
                     .child(div().text_color(c(BRIGHT)).child(n.node.clone()))
                     .child(div().text_color(c(SUBTLE)).child(n.detail.clone()))
                     .child(
@@ -272,10 +269,10 @@ impl ConsoleView {
             None => "The query failed".into(),
         };
         div()
-            .mx(px(20.))
+            .mx(px(PAD))
             .my(px(16.))
             .child(
-                notice(0xEB57570F, Some(0xEB575759))
+                notice(RED_WASH, Some(RED_EDGE))
                     .child(div().text_color(c(RED_SOFT)).font_weight(FontWeight::MEDIUM).child(title))
                     .child(mono_text(format!("ERROR: {}", e.message), 12., TEXT))
                     .children(e.suggestion.clone().map(|(from, to)| {
@@ -292,7 +289,7 @@ impl ConsoleView {
                                     .font_family(mono())
                                     .text_color(c(ACCENT2))
                                     .cursor_pointer()
-                                    .hover(|s| s.text_color(c(0xB4BAF2)))
+                                    .hover(|s| s.text_color(c(ACCENT)))
                                     .child(label)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.apply_suggestion(&from, &to, window, cx)
@@ -306,7 +303,7 @@ impl ConsoleView {
 
     fn render_intercepted(&self, table: String, affected: u64, cx: &mut Context<Self>) -> AnyElement {
         div()
-            .mx(px(20.))
+            .mx(px(PAD))
             .my(px(16.))
             .child(
                 div()
@@ -314,12 +311,12 @@ impl ConsoleView {
                     .flex_wrap()
                     .items_center()
                     .gap(px(10.))
-                    .px(px(14.))
+                    .px(px(12.))
                     .py(px(12.))
-                    .rounded(px(8.))
+                    .rounded(px(12.))
                     .border_1()
-                    .border_color(c(0x2A2C40))
-                    .bg(c(0x0F1018))
+                    .border_color(ca(ACCENT_EDGE))
+                    .bg(ca(ACCENT_WASH))
                     .child(
                         div()
                             .flex_1()
@@ -331,11 +328,11 @@ impl ConsoleView {
                                 div()
                                     .text_color(c(ACCENT_SOFT))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .child("Write query moved to draft"),
+                                    .child("This write is now a draft"),
                             )
                             .child(text(
                                 format!(
-                                    "Strata never runs UPDATE or DELETE directly: the {affected} affected rows are marked in the {table} grid, waiting for you to hit Apply."
+                                    "The console never runs UPDATE or DELETE directly. The {affected} affected rows are marked in the {table} grid, waiting for you to apply them."
                                 ),
                                 12.,
                                 MUTED,
@@ -353,26 +350,26 @@ impl ConsoleView {
         let mut results = div().id("results").flex_1().min_h_0().overflow_scrollbar();
         if self.running {
             return results
-                .child(div().px(px(20.)).py(px(16.)).flex().flex_col().gap(px(10.)).children(
+                .child(div().px(px(PAD)).py(px(16.)).flex().flex_col().gap(px(10.)).children(
                     [60., 85., 72., 90., 55., 80.].into_iter().map(|w| {
-                        div().h(px(14.)).w(relative(w / 100.)).rounded(px(4.)).bg(c(ITEM_HOVER))
+                        div().h(px(14.)).w(relative(w / 100.)).rounded(px(6.)).bg(c(ITEM_HOVER))
                     }),
                 ))
                 .into_any_element();
         }
         let Some(outcome) = &self.outcome else {
             return results
-                .child(div().px(px(20.)).py(px(40.)).child(text(
-                    "Write a query or pick one from history, then run it with ⌘↵.",
-                    13.,
-                    SUBTLE,
-                )))
+                .child(empty_state(
+                    IconName::SquareTerminal,
+                    "No result yet",
+                    "Write a query or pick one from the history, then run it with ⌘↵.",
+                ))
                 .into_any_element();
         };
         results = match (self.tab, outcome) {
             (Tab::Messages, o) => results.child(
                 div()
-                    .px(px(20.))
+                    .px(px(PAD))
                     .py(px(14.))
                     .font_family(mono())
                     .text_size(px(12.))
@@ -396,24 +393,19 @@ impl ConsoleView {
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("history")
-            .w(px(300.))
-            .flex_none()
-            .h_full()
-            .px(px(10.))
-            .py(px(14.))
-            .border_l_1()
-            .border_color(c(DIVIDER))
-            .bg(c(PANEL))
+            .size_full()
+            .px(px(8.))
+            .py(px(12.))
             .flex()
             .flex_col()
             .gap(px(2.))
             .overflow_y_scrollbar()
-            .child(div().px(px(8.)).pb(px(8.)).child(text("History", 12., SUBTLE)))
+            .child(div().px(px(8.)).pb(px(4.)).child(lab("History")))
             .children(self.history.iter().map(|h| {
                 let on = self.active_history.as_deref() == Some(&h.id);
                 let detail_color = match h.status {
                     HistoryStatus::Ok => SUBTLE,
-                    HistoryStatus::Failed => RED,
+                    HistoryStatus::Failed => RED_SOFT,
                     HistoryStatus::Drafted => ACCENT2,
                 };
                 let (id, sql) = (h.id.clone(), h.sql.clone());
@@ -421,10 +413,10 @@ impl ConsoleView {
                     .id(SharedString::from(format!("hist-{}", h.id)))
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
+                    .gap(px(2.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(8.))
                     .cursor_pointer()
                     .bg(if on { c(ITEM_SEL) } else { ca(0) })
                     .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
@@ -432,25 +424,26 @@ impl ConsoleView {
                         div()
                             .truncate()
                             .font_family(mono())
-                            .text_size(px(11.5))
+                            .text_size(px(12.))
                             .text_color(c(TEXT))
                             .child(h.title.clone()),
                     )
-                    .child(text(h.detail.clone(), 11., detail_color))
+                    .child(text(h.detail.clone(), 11.5, detail_color))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_text(&sql, window, cx);
                         this.active_history = Some(id.clone());
                         cx.notify();
                     }))
             }))
-            .child(div().px(px(8.)).pt(px(16.)).pb(px(8.)).child(text("Saved", 12., SUBTLE)))
+            .child(div().px(px(8.)).pt(px(16.)).pb(px(4.)).child(lab("Saved")))
             .children(self.saved.iter().map(|name| {
                 div()
                     .id(SharedString::from(format!("saved-{name}")))
-                    .px(px(10.))
-                    .py(px(8.))
-                    .rounded(px(6.))
+                    .px(px(8.))
+                    .py(px(5.))
+                    .rounded(px(8.))
                     .cursor_pointer()
+                    .text_size(px(12.5))
                     .text_color(c(CELL))
                     .hover(|s| s.bg(c(ITEM_HOVER)))
                     .child(name.clone())
@@ -483,98 +476,65 @@ impl Render for ConsoleView {
             self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default()
         };
 
+        let on = if self.connection.is_empty() { "the default connection".to_string() } else { self.connection.clone() };
         let header = pane_header()
-            .child(div().text_color(c(STRONG)).font_weight(FontWeight::MEDIUM).child("SQL console"))
-            .child(mono_text("localhost · app_dev", 12., SUBTLE))
-            .child(text("local", 11., GREEN))
-            .child(
-                div()
-                    .ml_auto()
-                    .flex()
-                    .gap(px(6.))
-                    .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
-                    .when(self.running, |d| {
-                        d.child(btn("cancel-query", "Cancel").h(px(30.)).on_click(cx.listener(|this, _, _, cx| this.cancel(cx))))
-                    })
-                    .child(
-                        Button::new("run")
-                            .primary()
-                            .icon(IconName::Play)
-                            .label(if self.running { "Running…  ⌘↵" } else { "Run  ⌘↵" })
-                            .h(px(30.))
-                            .px(px(12.))
-                            .on_click(cx.listener(|this, _, _, cx| this.run(cx))),
-                    ),
-            );
+            .pr(px(10.))
+            .child(screen_title(format!("on {on}"), "SQL console"))
+            .child(div().flex_1())
+            .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
+            .child(if self.running {
+                btn("cancel-query", "Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+            } else {
+                btn_primary("run", "Run").icon(IconName::Play).tooltip("⌘↵").on_click(cx.listener(|this, _, _, cx| this.run(cx)))
+            });
 
         let tabs = div()
             .flex()
             .flex_none()
             .items_center()
-            .gap(px(2.))
+            .gap(px(10.))
+            .h(px(40.))
             .px(px(12.))
             .border_b_1()
             .border_color(c(DIVIDER))
-            .children([(Tab::Result, "Result"), (Tab::Plan, "Query plan"), (Tab::Messages, "Messages")].into_iter().map(
+            .child(seg_group().children([(Tab::Result, "Result"), (Tab::Plan, "Query plan"), (Tab::Messages, "Messages")].into_iter().map(
                 |(tab, label)| {
-                    let on = self.tab == tab;
-                    div()
-                        .id(label)
-                        .h(px(38.))
-                        .px(px(10.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .border_b_2()
-                        .border_color(if on { c(STRONG) } else { ca(0) })
-                        .text_color(c(if on { STRONG } else { SUBTLE }))
-                        .hover(|s| s.text_color(c(STRONG)))
-                        .child(label)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.tab = tab;
-                            cx.notify();
-                        }))
+                    seg(label, label, self.tab == tab).h(px(22.)).text_size(px(12.)).on_click(cx.listener(move |this, _, _, cx| {
+                        this.tab = tab;
+                        cx.notify();
+                    }))
                 },
-            ))
-            .child(div().ml_auto().child(mono_text(summary, 11.5, SUBTLE)));
+            )))
+            .child(text(if self.running { "Running…".into() } else { summary }, 12., SUBTLE).ml_auto().min_w_0().truncate());
 
         div()
             .size_full()
-            .flex()
-            .flex_col()
-            .child(header)
             .child(
                 div()
-                    .flex_1()
-                    .min_h_0()
+                    .size_full()
                     .flex()
+                    .gap(px(GAP))
                     .child(
-                        div()
+                        pane()
                             .flex_1()
                             .min_w_0()
                             .h_full()
-                            .flex()
-                            .flex_col()
+                            .child(header)
                             .child(
                                 div()
                                     .flex_none()
-                                    .h(px(220.))
-                                    .py(px(10.))
-                                    .bg(c(PANEL))
+                                    .h(relative(0.38))
+                                    .min_h(px(140.))
+                                    .px(px(6.))
+                                    .py(px(8.))
                                     .border_b_1()
                                     .border_color(c(DIVIDER))
-                                    .child(
-                                        Editor::new(&self.editor)
-                                            .appearance(false)
-                                            .h_full()
-                                            .font_family(mono())
-                                            .text_size(px(12.5)),
-                                    ),
+                                    .child(Editor::new(&self.editor).appearance(false).h_full().font_family(mono()).text_size(px(13.))),
                             )
                             .child(tabs)
                             .child(self.render_results(cx)),
                     )
-                    .child(self.render_history(cx)),
+                    .child(pane().w(px(248.)).flex_none().h_full().child(self.render_history(cx))),
             )
     }
 }
@@ -583,7 +543,7 @@ fn result_width(c: &Column) -> f32 {
     match c.kind {
         ColumnKind::Timestamp => 240.,
         ColumnKind::Number if c.name == "id" => 100.,
-        ColumnKind::Number => 120.,
+        ColumnKind::Number => 150.,
         _ => 200.,
     }
 }
@@ -592,7 +552,7 @@ fn result_width(c: &Column) -> f32 {
 fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
     div()
         .flex()
-        .h(px(30.))
+        .h(px(28.))
         .children(row.values.iter().zip(columns).map(|(v, col)| {
             let (t, color) = match v {
                 None => (SharedString::from("NULL"), FAINT),
@@ -604,10 +564,9 @@ fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
                 .flex()
                 .items_center()
                 .when(col.is_number(), |d| d.justify_end())
-                .px(px(14.))
+                .px(px(12.))
                 .overflow_hidden()
                 .border_b_1()
-                .border_r_1()
                 .border_color(c(ROWLINE))
                 .text_color(c(color))
                 .when(v.is_none(), |d| d.italic())

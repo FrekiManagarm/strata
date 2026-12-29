@@ -148,12 +148,33 @@ impl ChangeSet {
         }
     }
 
-    /// Overlay the draft on `row` and return the indices of edited columns.
+    /// Record `(column, value read, new value)` for one row, when the
+    /// values read are known without the whole row (an agent's reviewed
+    /// proposal). Like [`ChangeSet::stage_row`], a cell whose new value is
+    /// the one read is dropped, and Apply only writes cells that still hold
+    /// the value read.
+    pub fn stage_diff(&mut self, key: &str, cells: impl IntoIterator<Item = (String, Value, Value)>) {
+        let mut edits = self.edits.remove(key).unwrap_or_default();
+        let mut expected = self.expected.remove(key).unwrap_or_default();
+        for (name, from, to) in cells {
+            if from == to {
+                continue;
+            }
+            expected.insert(name.clone(), from);
+            edits.insert(name, to);
+        }
+        if !edits.is_empty() {
+            self.edits.insert(key.to_string(), edits);
+            self.expected.insert(key.to_string(), expected);
+        }
+    }
+
     /// Whether row `key` has edited cells (not counting a delete).
     pub fn is_edited(&self, key: &str) -> bool {
         self.edits.contains_key(key)
     }
 
+    /// Overlay the draft on `row` and return the indices of edited columns.
     pub fn apply_to(&self, key: &str, row: &mut Row, columns: &[Column]) -> Vec<usize> {
         let Some(cells) = self.edits.get(key) else {
             return vec![];
@@ -248,6 +269,22 @@ mod tests {
         Row {
             values: vec![Some(id.into()), Some(plan.into()), Some(mrr.into())],
         }
+    }
+
+    #[test]
+    fn diffs_stage_like_rows_and_keep_what_was_read() {
+        let mut c = ChangeSet::default();
+        c.stage_diff("1", [("plan".into(), Some("free".into()), Some("pro".into())), ("mrr".into(), Some("0".into()), Some("0".into()))]);
+        c.stage_diff("2", [("mrr".into(), None, None)]);
+        assert_eq!(
+            c.changes(&columns()),
+            vec![RowChange::Update {
+                key: "1".into(),
+                cells: vec![("plan".into(), Some("pro".into()))],
+                expected: vec![("plan".into(), Some("free".into()))],
+            }],
+            "unchanged cells and rows are dropped"
+        );
     }
 
     #[test]

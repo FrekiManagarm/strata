@@ -15,6 +15,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+use strata_core::agent::Access;
 use strata_core::connection::{ConnectionColor, ConnectionConfig, Environment, SshTunnel, SslMode};
 
 /// Keychain service under which passwords are stored, one entry per
@@ -61,6 +62,10 @@ pub struct SavedConnection {
     /// too). Missing: `require`, except for a server on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sslmode: Option<String>,
+    /// What agents may do over MCP: `none`, `read` or `draft`. Missing or
+    /// unknown: `none`, nothing is opened to agents without asking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_access: Option<String>,
 }
 
 /// `[connection.ssh]` in the file.
@@ -162,6 +167,15 @@ impl SavedConnection {
         self.read_only || self.environment().forces_read_only()
     }
 
+    /// What agents may do on this connection. A read-only connection
+    /// (prod included) never gets more than reads, whatever the file says.
+    pub fn agent_access(&self) -> Access {
+        match self.agent_access.as_deref().map(Access::from_tag).unwrap_or(Access::None) {
+            Access::Draft if self.read_only() => Access::Read,
+            access => access,
+        }
+    }
+
     pub fn from_config(config: &ConnectionConfig) -> Result<Self> {
         let name = config.name.trim();
         if name.is_empty() {
@@ -185,6 +199,8 @@ impl SavedConnection {
             statement_timeout_secs: config.statement_timeout_secs.filter(|s| *s > 0),
             ssh: config.ssh.as_ref().map(SavedSsh::from_tunnel).transpose()?,
             sslmode: config.ssl_mode.map(|m| m.tag().to_string()),
+            // Not part of the form: `Store::save` keeps the saved value.
+            agent_access: None,
         })
     }
 
@@ -263,13 +279,7 @@ impl Store {
     /// The store in the user's config directory, or in `STRATA_CONFIG_DIR`
     /// when set (development and tests, to keep the real file untouched).
     pub fn open() -> Result<Self> {
-        let dir = match std::env::var_os("STRATA_CONFIG_DIR") {
-            Some(dir) => PathBuf::from(dir),
-            None => directories::ProjectDirs::from("dev", "strata", "Strata")
-                .ok_or_else(|| anyhow!("no home directory to keep connections in"))?
-                .config_dir()
-                .to_path_buf(),
-        };
+        let dir = strata_mcp::config_dir().ok_or_else(|| anyhow!("no home directory to keep connections in"))?;
         Ok(Self::in_dir(dir))
     }
 
@@ -326,6 +336,14 @@ impl Store {
             }
         };
         let previous = slot.map(|i| connections[i].clone());
+        // Agent access is set from the agents screen, not the form: an
+        // edit keeps it.
+        let mut connection = connection;
+        if let Some(old) = &previous
+            && connection.agent_access.is_none()
+        {
+            connection.agent_access = old.agent_access.clone();
+        }
         let kept = match &previous {
             Some(old) if password.is_empty() => self.stored(old)?,
             _ => String::new(),
@@ -360,6 +378,23 @@ impl Store {
             self.secrets.delete(&old)?;
         }
         Ok(())
+    }
+
+    /// The directory holding the store's files.
+    pub fn dir(&self) -> &std::path::Path {
+        self.path.parent().unwrap_or(std::path::Path::new("."))
+    }
+
+    /// Set what agents may do on the connection `name`. Draft access is
+    /// refused on a read-only connection (prod included).
+    pub fn set_agent_access(&self, name: &str, access: Access) -> Result<()> {
+        let mut connections = self.list()?;
+        let connection = connections.iter_mut().find(|c| c.name == name).ok_or_else(|| anyhow!("No saved connection named “{name}”."))?;
+        if access == Access::Draft && connection.read_only() {
+            bail!("“{name}” is read-only ({}): agents can read it, never propose writes to it.", connection.environment().tag());
+        }
+        connection.agent_access = (access != Access::None).then(|| access.tag().to_string());
+        self.write(connections)
     }
 
     /// Remove the connection `name` and its stored password.
@@ -710,6 +745,38 @@ pub(crate) mod tests {
         assert!(SavedConnection::from_config(&no_user).unwrap_err().to_string().contains("host and a user"));
         let bad_port = ConnectionConfig { ssh: Some(tunnel("ssh", "")), ..form() };
         assert!(SavedConnection::from_config(&bad_port).unwrap_err().to_string().contains("SSH port"));
+        fs::remove_dir_all(dir).ok();
+    }
+
+    #[test]
+    fn agent_access_is_saved_kept_by_edits_and_never_draft_on_read_only() {
+        let (store, dir) = temp_store("agent-access");
+        let staging = SavedConnection::from_config(&form()).unwrap();
+        assert_eq!(staging.agent_access(), Access::None, "nothing is open to agents by default");
+        store.save(staging, "", None).unwrap();
+        store.set_agent_access("app", Access::Draft).unwrap();
+        assert_eq!(store.list().unwrap()[0].agent_access(), Access::Draft);
+        assert!(fs::read_to_string(dir.join("connections.toml")).unwrap().contains("agent_access = \"draft\""));
+
+        // Editing and renaming through the form keep it.
+        let renamed = ConnectionConfig { name: "renamed".into(), project: "Other".into(), ..form() };
+        store.save(SavedConnection::from_config(&renamed).unwrap(), "", Some("app")).unwrap();
+        assert_eq!(store.list().unwrap()[0].agent_access(), Access::Draft);
+
+        // None is written as no field at all.
+        store.set_agent_access("renamed", Access::None).unwrap();
+        assert!(!fs::read_to_string(dir.join("connections.toml")).unwrap().contains("agent_access"));
+
+        // Read-only connections: draft is refused, and a hand-edited one reads as read.
+        let prod = ConnectionConfig { name: "prod".into(), environment: Environment::Prod, ..form() };
+        store.save(SavedConnection::from_config(&prod).unwrap(), "", None).unwrap();
+        assert!(store.set_agent_access("prod", Access::Draft).unwrap_err().to_string().contains("read-only"));
+        store.set_agent_access("prod", Access::Read).unwrap();
+        let hand = SavedConnection { agent_access: Some("draft".into()), ..store.list().unwrap()[1].clone() };
+        assert_eq!(hand.agent_access(), Access::Read);
+        let typo = SavedConnection { agent_access: Some("write".into()), ..hand };
+        assert_eq!(typo.agent_access(), Access::None);
+        assert!(store.set_agent_access("ghost", Access::Read).is_err());
         fs::remove_dir_all(dir).ok();
     }
 

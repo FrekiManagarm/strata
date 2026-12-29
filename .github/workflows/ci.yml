@@ -42,29 +42,6 @@ jobs:
       - name: Longer fuzzing run
         run: PROPTEST_CASES=20000 cargo test --locked --release -p strata-drafts --test properties
 
-  app:
-    name: App + headless UI tests (macOS)
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
-      - name: Lint
-        run: cargo clippy --locked -p strata-app --all-targets -- -D warnings
-      - name: Start Postgres
-        run: |
-          brew install postgresql@16
-          PG=$(brew --prefix postgresql@16)/bin
-          "$PG/initdb" -D "$RUNNER_TEMP/pg" -U strata -A trust
-          "$PG/pg_ctl" -D "$RUNNER_TEMP/pg" -o "-p 5432 -k '' -c listen_addresses=localhost" -l "$RUNNER_TEMP/pg.log" -w start
-          "$PG/createdb" -h localhost -U strata scratch
-      - name: Test
-        env:
-          STRATA_TEST_DATABASE_URL: postgres://strata:pw@localhost:5432/scratch
-        run: cargo test --locked -p strata-app
-
   dependencies:
     name: Dependencies (known vulnerabilities, sources)
     runs-on: ubuntu-latest

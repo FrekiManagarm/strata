@@ -1,16 +1,14 @@
 //! Welcome screen, shown instead of the app while no connection is saved.
 //!
-//! The quickest way in is a pasted `postgres://` URL: Strata guesses the
-//! environment from the host, tests the connection and saves it. Cards
-//! offer the other ways in: a server found on this machine, `DATABASE_URL`
-//! from a `.env` file, or the full connection form.
-
-use std::net::{SocketAddr, TcpStream};
-use std::path::PathBuf;
-use std::time::Duration;
+//! The quickest way in is a pasted `postgres://` URL: Strata shows what it
+//! reads in it, guesses the environment from the host, tests the connection
+//! and saves it. Servers found on this machine connect with one click, and
+//! the connection screen has every field. The screen stays up after the
+//! first one, to add more, until the workspace is opened.
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::Disableable;
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -18,32 +16,35 @@ use crate::app::keymap::Command;
 use crate::backend;
 use crate::ui::*;
 use crate::views::CommandTarget;
-use strata_core::connection::{self, ConnectionConfig, Engine, Environment, ParsedUrl, ServerInfo};
+use crate::views::plug::{self, URL_EXAMPLE, discover_local, url_field};
+use strata_core::connection::{self, ConnectionConfig, Engine, Environment, LocalServer, ParsedUrl, is_local_host};
 
 pub enum WelcomeEvent {
     /// A connection was tested and saved; the workspace reloads the catalog.
     Connected,
-    /// "Open <db>": leave the welcome screen on the connection named here.
+    /// "Open the workspace": leave the welcome screen on the connection
+    /// named here.
     Open(String),
-    /// "Open the form": the full connection dialog.
+    /// "Fill in the fields instead": the connection screen.
     OpenForm,
 }
 
-enum Phase {
-    Idle,
-    Connecting,
-    Done { name: String, parsed: ParsedUrl, env: Environment, read_only: bool, info: ServerInfo },
+/// A connection made from this screen.
+struct Plugged {
+    name: String,
+    /// Its port, when the server is on this machine.
+    local_port: Option<String>,
 }
-
-/// Where a local server was probed for.
-const LOCAL: &str = "localhost:5432";
 
 pub struct WelcomeView {
     url: Entity<InputState>,
     error: Option<String>,
-    phase: Phase,
-    /// A PostgreSQL server answers on [`LOCAL`].
-    local_found: bool,
+    connecting: bool,
+    /// Servers found on this machine; `None` while still looking.
+    found: Option<Vec<LocalServer>>,
+    plugged: Vec<Plugged>,
+    /// Names of the saved connections, in the sidebar's order.
+    channels: Vec<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -51,9 +52,9 @@ impl EventEmitter<WelcomeEvent> for WelcomeView {}
 
 impl WelcomeView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let url = cx.new(|cx| InputState::new(window, cx).placeholder("postgres://user:password@localhost:5432/app_dev"));
-        let subscriptions = vec![cx.subscribe(&url, |this, _, event: &InputEvent, cx| match event {
-            InputEvent::PressEnter { .. } => this.connect(cx),
+        let url = cx.new(|cx| InputState::new(window, cx).placeholder(URL_EXAMPLE));
+        let subscriptions = vec![cx.subscribe_in(&url, window, |this, _, event: &InputEvent, window, cx| match event {
+            InputEvent::PressEnter { .. } => this.enter(window, cx),
             InputEvent::Change => {
                 this.error = None;
                 cx.notify();
@@ -63,17 +64,35 @@ impl WelcomeView {
         let mut this = Self {
             url,
             error: None,
-            phase: Phase::Idle,
-            local_found: false,
+            connecting: false,
+            found: None,
+            plugged: vec![],
+            channels: vec![],
             _subscriptions: subscriptions,
         };
-        this.probe_local(cx);
+        this.discover(cx);
         this
     }
 
-    /// Whether a connection was just made and its summary is on screen.
+    /// Whether a connection was just made here and the user hasn't opened
+    /// the workspace yet.
     pub fn is_done(&self) -> bool {
-        matches!(self.phase, Phase::Done { .. })
+        !self.plugged.is_empty()
+    }
+
+    /// Tell it which connections have a channel, in order. None at all: the
+    /// ones plugged in from here are gone.
+    pub fn set_channels(&mut self, names: Vec<String>, cx: &mut Context<Self>) {
+        if names.is_empty() {
+            self.plugged.clear();
+        }
+        self.channels = names;
+        cx.notify();
+    }
+
+    /// Channels taken, counting what was plugged in since the last reload.
+    fn taken(&self) -> usize {
+        self.channels.len() + self.plugged.iter().filter(|p| !self.channels.contains(&p.name)).count()
     }
 
     /// Put the cursor in the URL field.
@@ -81,16 +100,13 @@ impl WelcomeView {
         self.url.update(cx, |s, cx| s.focus(window, cx));
     }
 
-    /// Look for a server listening on this machine, off the UI thread.
-    fn probe_local(&mut self, cx: &mut Context<Self>) {
-        let task = crate::backend::blocking(cx, || {
-            let addr: SocketAddr = ([127, 0, 0, 1], 5432).into();
-            TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
-        });
+    /// Look for servers on this machine, off the UI thread.
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        let task = backend::blocking(cx, discover_local);
         cx.spawn(async move |this, cx| {
-            let found = task.await.unwrap_or(false);
+            let found = task.await.unwrap_or_default();
             this.update(cx, |this, cx| {
-                this.local_found = found;
+                this.found = Some(found);
                 cx.notify();
             })
             .ok();
@@ -102,9 +118,39 @@ impl WelcomeView {
         self.url.read(cx).value().trim().to_string()
     }
 
+    /// Enter in the field: plug the URL in, or with nothing typed open the
+    /// workspace once there is something in it.
+    fn enter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.typed(cx).is_empty() && self.is_done() {
+            self.open(cx);
+        } else {
+            self.connect(window, cx);
+        }
+    }
+
+    fn open(&mut self, cx: &mut Context<Self>) {
+        if let Some(last) = self.plugged.last() {
+            cx.emit(WelcomeEvent::Open(last.name.clone()));
+        }
+    }
+
+    /// The name a new connection gets: its database, or its container for
+    /// the `postgres` database every server has.
+    fn name_for(&self, parsed: &ParsedUrl) -> String {
+        let container = self
+            .found
+            .iter()
+            .flatten()
+            .find(|s| s.from_docker && is_local_host(&parsed.host) && s.port.to_string() == parsed.port);
+        match container {
+            Some(server) if parsed.database == "postgres" => server.label.clone(),
+            _ => parsed.database.clone(),
+        }
+    }
+
     /// Test the typed URL, then save it as a connection.
-    fn connect(&mut self, cx: &mut Context<Self>) {
-        if !matches!(self.phase, Phase::Idle) {
+    fn connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting {
             return;
         }
         let url = self.typed(cx);
@@ -113,14 +159,13 @@ impl WelcomeView {
             return cx.notify();
         }
         let Some(parsed) = connection::parse_url(&url) else {
-            self.error =
-                Some("This is not a PostgreSQL URL. It should look like postgres://user:password@host:5432/database.".into());
+            self.error = plug::url_problem(&url);
             return cx.notify();
         };
         let env = connection::guess_environment(&parsed.host, &parsed.database).unwrap_or(Environment::Prod);
         let config = ConnectionConfig {
             engine: Engine::Postgres,
-            name: parsed.database.clone(),
+            name: self.name_for(&parsed),
             host: parsed.host.clone(),
             port: parsed.port.clone(),
             database: parsed.database.clone(),
@@ -128,28 +173,32 @@ impl WelcomeView {
             password: parsed.password.clone(),
             environment: env,
             read_only: env.forces_read_only(),
+            ssl_mode: parsed.ssl_mode,
             ..ConnectionConfig::default()
         };
-        let (name, read_only) = (config.name.clone(), config.read_only);
+        let plugged = Plugged { name: config.name.clone(), local_port: is_local_host(&parsed.host).then(|| parsed.port.clone()) };
         self.error = None;
-        self.phase = Phase::Connecting;
-        backend::spawn(
+        self.connecting = true;
+        backend::spawn_in(
+            window,
             cx,
             move |b| {
-                let info = b.test_connection(&config)?;
-                b.save_connection(&config, None)?;
-                anyhow::Ok(info)
+                b.test_connection(&config)?;
+                b.save_connection(&config, None)
             },
-            move |this, result, cx| {
+            move |this, result, window, cx| {
+                this.connecting = false;
                 match result {
-                    Ok(info) => {
-                        this.phase = Phase::Done { name, parsed, env, read_only, info };
+                    Ok(()) => {
+                        this.plugged.push(plugged);
+                        // Ready for another one, unless something else was
+                        // typed meanwhile.
+                        if this.typed(cx) == url {
+                            this.url.update(cx, |s, cx| s.set_value("", window, cx));
+                        }
                         cx.emit(WelcomeEvent::Connected);
                     }
-                    Err(e) => {
-                        this.phase = Phase::Idle;
-                        this.error = Some(format!("{e:#}").lines().next().unwrap_or_default().to_string());
-                    }
+                    Err(e) => this.error = Some(format!("{e:#}").lines().next().unwrap_or_default().to_string()),
                 }
                 cx.notify();
             },
@@ -157,248 +206,129 @@ impl WelcomeView {
         cx.notify();
     }
 
-    /// Fill the field with `url` and connect.
-    fn connect_to(&mut self, url: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let url = url.to_string();
-        self.url.update(cx, |s, cx| s.set_value(url, window, cx));
-        self.connect(cx);
-    }
-
-    /// Pick a `.env` file and put its `DATABASE_URL` in the field.
-    fn import_env(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some("Import DATABASE_URL".into()),
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = picked.await else {
-                return;
-            };
-            let Some(path): Option<PathBuf> = paths.into_iter().next() else {
-                return;
-            };
-            let read = cx.background_spawn(async move { std::fs::read_to_string(&path).map(|t| (path, t)) }).await;
-            this.update_in(cx, |this, window, cx| {
-                match read {
-                    Ok((path, text)) => match connection::database_url_from_env(&text) {
-                        Some(url) => {
-                            this.url.update(cx, |s, cx| {
-                                s.set_value(url, window, cx);
-                                s.focus(window, cx);
-                            });
-                            this.error = None;
-                        }
-                        None => this.error = Some(format!("No DATABASE_URL in {}.", path.display())),
-                    },
-                    Err(e) => this.error = Some(format!("Can't read the file: {e}")),
-                }
-                cx.notify();
-            })
-            .ok();
-        })
-        .detach();
-    }
-
-    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.phase = Phase::Idle;
-        self.error = None;
+    /// Connect to a server found here. Its URL goes in the field, so a password
+    /// can be added when it asks for one.
+    fn plug_found(&mut self, port: u16, window: &mut Window, cx: &mut Context<Self>) {
+        if self.connecting {
+            return;
+        }
+        let url = format!("postgres://postgres@localhost:{port}/postgres");
         self.url.update(cx, |s, cx| {
-            s.set_value("", window, cx);
+            s.set_value(url, window, cx);
             s.focus(window, cx);
         });
-        cx.notify();
+        self.connect(window, cx);
     }
 
     // ------------------------------------------------------------ rendering
 
-    fn render_url(&self, cx: &mut Context<Self>) -> Div {
-        let typed = self.typed(cx);
-        let parsed = connection::parse_url(&typed);
-        let connecting = matches!(self.phase, Phase::Connecting);
-        let help = div()
-            .text_size(px(12.))
-            .text_color(c(DIM))
-            .child("Press Enter to connect. Strata guesses the environment from the host, and treats an unknown one as production.");
+    fn render_plugged(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let n = self.taken();
+        let summary = match self.plugged.as_slice() {
+            [] => return None,
+            [only] if n == 1 => format!("Connected to {}", only.name),
+            _ => format!("{n} connections saved"),
+        };
+        Some(
+            notice(GREEN_WASH, Some(GREEN_EDGE))
+                .id("welcome-plugged")
+                .flex_none()
+                .flex_row()
+                .items_center()
+                .gap(px(10.))
+                .child(icon(IconName::CircleCheck, 16., GREEN_SOFT))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(summary, 13., STRONG).truncate().font_weight(FontWeight::MEDIUM))
+                        .child(text("Add another one, or start working.", 12.5, MUTED)),
+                )
+                .child(btn_primary("welcome-open", "Open Strata").on_click(cx.listener(|this, _, _, cx| this.open(cx))))
+                .test_support(),
+        )
+    }
 
+    fn render_url(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let typed = self.typed(cx);
+        let error = self.error.clone().or_else(|| plug::wrong_scheme(&typed));
+        let below = match (&error, connection::parse_url(&typed)) {
+            (Some(e), _) => div().id("welcome-error").child(text(e.clone(), 12.5, RED_SOFT).line_height(rems(1.45))).test_support().into_any_element(),
+            (None, Some(p)) => read_from_url(&p).into_any_element(),
+            (None, None) => div()
+                .id("welcome-form")
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .text_size(px(12.5))
+                .text_color(c(MUTED))
+                .cursor_pointer()
+                .hover(|s| s.text_color(c(STRONG)))
+                .child("Enter host, user and password separately")
+                .child(icon(IconName::ChevronRight, 12., DIM))
+                .test_support()
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::OpenForm)))
+                .into_any_element(),
+        };
         div()
             .flex()
+            .flex_none()
             .flex_col()
-            .gap(px(10.))
-            .child(text("Connection URL", 12., CELL).font_weight(FontWeight::MEDIUM))
+            .gap(px(6.))
+            .child(lab("Connection URL"))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(44.))
-                    .pl(px(6.))
-                    .pr(px(6.))
-                    .border_1()
-                    .border_color(if self.error.is_some() { ca(0xEB575799) } else { c(0x23252B) })
-                    .rounded(px(10.))
-                    .bg(c(PANEL))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            Input::new(&self.url)
-                                .appearance(false)
-                                .font_family(mono())
-                                .text_size(px(13.))
-                                .text_color(c(STRONG)),
-                        ),
-                    )
-                    .child(
-                        btn_primary("welcome-connect", if connecting { "Connecting…" } else { "Connect" })
-                            .h(px(32.))
-                            .px(px(14.))
-                            .loading(connecting)
-                            .on_click(cx.listener(|this, _, _, cx| this.connect(cx))),
-                    ),
-            )
-            .children(self.error.clone().map(|e| text(e, 12., 0xEB8A8A)))
-            .when(self.error.is_none(), |d| match &parsed {
-                Some(p) => d.child(parsed_chips(p)),
-                None => d.child(help),
-            })
-    }
-
-    fn render_cards(&self, cx: &mut Context<Self>) -> Div {
-        let mut cards = vec![];
-        if self.local_found {
-            cards.push(
-                card(IconName::Monitor, "Found on this machine", "A PostgreSQL server is listening locally.")
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .font_family(mono())
-                            .text_size(px(11.5))
-                            .text_color(c(CELL))
-                            .child(dot(GREEN))
-                            .child(LOCAL),
-                    )
-                    .child(card_action(
-                        btn("welcome-local", "Connect").on_click(cx.listener(|this, _, window, cx| {
-                            this.connect_to("postgres://postgres@localhost:5432/postgres", window, cx)
-                        })),
-                    )),
-            );
-        }
-        cards.push(
-            card(
-                IconName::FileText,
-                "Import DATABASE_URL",
-                "Read the connection string from a .env file in one of your projects.",
-            )
-            .child(card_action(
-                btn("welcome-env", "Choose a .env file").on_click(cx.listener(|this, _, window, cx| this.import_env(window, cx))),
-            )),
-        );
-        cards.push(
-            card(
-                IconName::TextAlignStart,
-                "Enter details manually",
-                "Host, port, user and password, plus SSH tunnel and read-only options.",
-            )
-            .child(card_action(
-                btn("welcome-form", "Open the form").on_click(cx.listener(|_, _, _, cx| cx.emit(WelcomeEvent::OpenForm))),
-            )),
-        );
-
-        // Two cards per row, like the design's auto-fit grid at this width.
-        let mut rows = vec![];
-        let mut cards = cards.into_iter().peekable();
-        while let Some(first) = cards.next() {
-            let second = cards.next();
-            rows.push(
-                div()
-                    .flex()
-                    .gap(px(12.))
-                    .child(first)
-                    .child(second.unwrap_or_else(|| div().flex_1().min_w_0())),
-            );
-        }
-        div().flex().flex_col().gap(px(12.)).children(rows)
-    }
-
-    fn render_done(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let Phase::Done { name, parsed, env, read_only, info } = &self.phase else {
-            return None;
-        };
-        let open = name.clone();
-        Some(
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(16.))
-                .p(px(22.))
-                .border_1()
-                .border_color(ca(0x62C07359))
-                .rounded(px(12.))
-                .bg(ca(0x62C0730D))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.))
-                        .child(
-                            div()
-                                .size(px(28.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .rounded_full()
-                                .bg(ca(0x62C07329))
-                                .child(icon(IconName::Check, 14., GREEN)),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(c(STRONG))
-                                .child(format!("Connected to {}", parsed.database)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(6.))
-                        .child(chip(format!("{}:{}", parsed.host, parsed.port)))
-                        .child(chip(info.version.clone()))
-                        .child(chip(format!("{} tables in public", info.public_tables)))
-                        .child(env_chip(env_label(&parsed.host, &parsed.database), *env)),
-                )
-                .when(*read_only, |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .text_color(c(MUTED))
-                            .child(icon(IconName::Lock, 13., MUTED))
-                            .child("Opened read-only. You can allow writes later in the connection settings."),
-                    )
-                })
-                .child(
-                    div()
-                        .flex()
-                        .gap(px(8.))
-                        .child(
-                            btn_primary("welcome-open", format!("Open {}", parsed.database))
-                                .h(px(32.))
-                                .px(px(14.))
-                                .on_click(cx.listener(move |_, _, _, cx| cx.emit(WelcomeEvent::Open(open.clone())))),
-                        )
-                        .child(
-                            btn("welcome-again", "Add another")
-                                .h(px(32.))
-                                .on_click(cx.listener(|this, _, window, cx| this.reset(window, cx))),
-                        ),
+                div().flex().gap(px(8.)).child(url_field(&self.url, "welcome-url", 36., error.is_some())).child(
+                    btn_primary("welcome-connect", if self.connecting { "Connecting…" } else { "Connect" })
+                        .h(px(36.))
+                        .px(px(18.))
+                        .text_size(px(13.))
+                        .loading(self.connecting)
+                        .on_click(cx.listener(|this, _, window, cx| this.connect(window, cx))),
                 ),
-        )
+            )
+            .child(div().min_h(px(30.)).flex().items_center().child(below))
+    }
+
+    fn render_found(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let note = |s: &'static str| div().px(px(14.)).py(px(12.)).child(text(s, 12.5, SUBTLE)).into_any_element();
+        let rows: Vec<AnyElement> = match &self.found {
+            None => vec![note("Looking for PostgreSQL servers…")],
+            Some(found) if found.is_empty() => vec![note("No PostgreSQL server is running on this machine.")],
+            Some(found) => found.iter().enumerate().map(|(i, server)| self.render_server(i, server, cx)).collect(),
+        };
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(6.))
+            .child(lab("On this machine"))
+            .child(card().children(rows))
+            .child(text("From running Docker containers and open local ports. Strata never reads .env files.", 12., DIM))
+    }
+
+    fn render_server(&self, i: usize, server: &LocalServer, cx: &mut Context<Self>) -> AnyElement {
+        let port = server.port;
+        let on = self.plugged.iter().any(|p| p.local_port.as_deref() == Some(port.to_string().as_str()));
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(48.))
+            .px(px(14.))
+            .when(i > 0, |d| d.border_t_1().border_color(c(DIVIDER)))
+            .child(icon(if server.from_docker { IconName::Container } else { IconName::Server }, 15., SUBTLE))
+            .child(text(plug::server_name(server), 13., STRONG).min_w_0().truncate().font_weight(FontWeight::MEDIUM))
+            .child(text(format!("localhost:{port}"), 12.5, SUBTLE).flex_none())
+            .child(div().flex_1())
+            .child(if on {
+                tag("Connected", GREEN_SOFT).into_any_element()
+            } else {
+                btn(SharedString::from(format!("welcome-plug-{port}")), "Connect")
+                    .disabled(self.connecting)
+                    .on_click(cx.listener(move |this, _, window, cx| this.plug_found(port, window, cx)))
+                    .into_any_element()
+            })
+            .into_any_element()
     }
 }
 
@@ -410,190 +340,78 @@ impl CommandTarget for WelcomeView {
 
 impl Render for WelcomeView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let done = self.render_done(cx);
         div()
             .id("welcome")
             .size_full()
             .overflow_y_scroll()
             .flex()
-            .justify_center()
+            .flex_col()
+            .items_center()
             .px(px(32.))
-            .pt(px(72.))
-            .pb(px(40.))
+            .pb(px(32.))
+            .child(div().flex_1().min_h(px(16.)))
             .child(
-                div()
+                pane()
                     .w_full()
-                    .max_w(px(680.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(28.))
+                    .max_w(px(624.))
+                    .flex_none()
+                    .p(px(32.))
+                    .gap(px(24.))
                     .child(
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(12.))
-                            .child(logo(36.))
-                            .child(
-                                div()
-                                    .mt(px(8.))
-                                    .text_size(px(26.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(c(STRONG))
-                                    .child("Connect a database"),
-                            )
-                            .child(
-                                div()
-                                    .max_w(px(520.))
-                                    .text_size(px(14.))
-                                    .line_height(rems(1.55))
-                                    .text_color(c(MUTED))
-                                    .child("Strata works with PostgreSQL. Paste a connection URL to start, or pick one of the options below."),
-                            ),
+                            .child(logo(40.).ml(px(-5.)))
+                            .child(heading("Connect to a database", 24.).mt(px(14.)))
+                            .child(text("Paste a PostgreSQL connection URL. Your password goes to the system keychain.", 14., MUTED).mt(px(6.)).line_height(rems(1.5))),
                     )
-                    .map(|d| match done {
-                        Some(done) => d.child(done),
-                        None => d
-                            .child(self.render_url(cx))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(12.))
-                                    .text_size(px(12.))
-                                    .text_color(c(DIM))
-                                    .child(div().flex_1().h(px(1.)).bg(c(DIVIDER)))
-                                    .child("or")
-                                    .child(div().flex_1().h(px(1.)).bg(c(DIVIDER))),
-                            )
-                            .child(self.render_cards(cx)),
-                    })
+                    .children(self.render_plugged(cx))
+                    .child(self.render_url(cx))
+                    .child(self.render_found(cx))
                     .child(
                         div()
                             .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(8.))
-                            .pt(px(8.))
+                            .gap(px(10.))
+                            .pt(px(18.))
                             .border_t_1()
                             .border_color(c(DIVIDER))
-                            .text_size(px(12.))
-                            .text_color(c(SUBTLE))
+                            .child(icon(IconName::Lock, 14., SUBTLE).mt(px(2.)))
                             .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(6.))
-                                    .child(icon(IconName::Lock, 13., SUBTLE))
-                                    .child("Passwords stay in your system keychain. Nothing leaves this machine."),
-                            )
-                            .child(div().ml_auto().flex().items_center().gap(px(5.)).child(kbd("⌘K")).child("Commands")),
+                                text(
+                                    "Databases that look like production open read-only. On the others, every change stays a draft until you review and apply it.",
+                                    12.5,
+                                    MUTED,
+                                )
+                                .flex_1()
+                                .min_w_0()
+                                .line_height(rems(1.5)),
+                            ),
                     ),
             )
+            .child(div().flex_1().min_h(px(16.)))
+            .child(text(concat!("Strata ", env!("CARGO_PKG_VERSION")), 12., DIM).flex_none())
     }
 }
 
-/// The environment tag text: `unknown: treated as prod` when nothing in the
-/// names gave it away.
-fn env_label(host: &str, database: &str) -> &'static str {
-    match connection::guess_environment(host, database) {
-        Some(env) => env.tag(),
-        None => "unknown: treated as prod",
-    }
-}
-
-/// host / port / db / user chips and the guessed environment, under the field.
-fn parsed_chips(p: &ParsedUrl) -> Div {
-    let env = connection::guess_environment(&p.host, &p.database).unwrap_or(Environment::Prod);
+/// What Strata reads in the URL, under the field.
+fn read_from_url(p: &ParsedUrl) -> Div {
+    let guess = connection::guess_environment(&p.host, &p.database);
     div()
         .flex()
         .flex_wrap()
         .items_center()
-        .gap(px(6.))
-        .children(
-            [("host", &p.host), ("port", &p.port), ("db", &p.database), ("user", &p.user)]
-                .into_iter()
-                .filter(|(_, v)| !v.is_empty())
-                .map(|(k, v)| {
-                    chip_box()
-                        .gap(px(5.))
-                        .child(div().text_color(c(DIM)).child(k))
-                        .child(v.clone())
-                }),
-        )
-        .child(env_chip(env_label(&p.host, &p.database), env))
-}
-
-fn chip(label: impl Into<SharedString>) -> Div {
-    chip_box().child(label.into())
-}
-
-fn chip_box() -> Div {
-    div()
-        .flex()
-        .items_center()
-        .h(px(22.))
-        .px(px(7.))
-        .border_1()
-        .border_color(c(LINE))
-        .rounded(px(5.))
-        .font_family(mono())
-        .text_size(px(11.5))
-        .text_color(c(CELL))
-}
-
-fn env_chip(label: &'static str, env: Environment) -> Div {
-    let color = env_color(env);
-    div()
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .h(px(22.))
-        .px(px(7.))
-        .rounded(px(5.))
-        .bg(ca(color << 8 | 0x24))
-        .text_size(px(11.))
-        .text_color(c(color))
-        .child(dot(color))
-        .child(label)
-}
-
-fn dot(color: u32) -> Div {
-    div().size(px(6.)).flex_none().rounded_full().bg(c(color))
-}
-
-/// One "or" option: icon, title and one line of explanation.
-fn card(ic: IconName, title: &'static str, body: &'static str) -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(10.))
-        .p(px(16.))
-        .border_1()
-        .border_color(c(BORDER))
-        .rounded(px(12.))
-        .bg(c(PANEL))
+        .gap_x(px(14.))
+        .gap_y(px(4.))
+        .children([("Host", &p.host), ("Port", &p.port), ("Database", &p.database), ("User", &p.user)].map(|(k, v)| plug::fact(k, v.clone())))
         .child(
             div()
                 .flex()
-                .items_center()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .size(px(30.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(8.))
-                        .bg(c(0x121318))
-                        .child(icon(ic, 16., ACCENT2)),
-                )
-                .child(div().font_weight(FontWeight::MEDIUM).text_color(c(STRONG)).child(title)),
+                .gap(px(6.))
+                .child(plug::env_tag(guess))
+                .when(guess.unwrap_or(Environment::Prod).forces_read_only(), |d| d.child(plug::read_only_tag())),
         )
-        .child(div().line_height(rems(1.5)).text_color(c(MUTED)).child(body))
 }
 
-fn card_action(button: impl IntoElement) -> Div {
-    div().mt_auto().pt(px(2.)).child(button)
-}
+#[cfg(test)]
+#[path = "welcome_tests.rs"]
+mod tests;

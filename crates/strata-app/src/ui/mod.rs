@@ -1,6 +1,7 @@
 //! Presentation layer shared by the views: design tokens, reusable
 //! components and the SQL highlighter.
 
+pub mod assets;
 pub mod components;
 pub mod sql_text;
 pub mod theme;
