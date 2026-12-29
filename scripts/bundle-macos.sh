@@ -19,8 +19,8 @@
 #   STRATA_NOTARY_KEY_ID and STRATA_NOTARY_ISSUER: the DMG is also notarized
 #   and the ticket stapled, so it opens without a warning, even offline.
 #
-# The app's self-update is off inside a .app bundle (see update.rs): bundle
-# users update by installing a newer DMG.
+# Strata.app is also shipped alone (tar.gz) so installed copies can update
+# themselves (see update.rs).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -101,6 +101,9 @@ if [[ -n $identity && -n ${STRATA_NOTARY_KEY:-} ]]; then
     --key "$STRATA_NOTARY_KEY" --key-id "$STRATA_NOTARY_KEY_ID" --issuer "$STRATA_NOTARY_ISSUER"
   xcrun stapler staple "$out/$dmg"
   xcrun stapler validate "$out/$dmg"
+  xcrun stapler staple "$app"
+  xcrun stapler validate "$app"
+  spctl --assess --type execute --verbose "$app"
   spctl --assess --type open --context context:primary-signature --verbose "$out/$dmg"
 fi
 echo "$out/$dmg"

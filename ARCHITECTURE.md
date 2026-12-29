@@ -63,12 +63,15 @@ is merged, the workflow opens a "chore: release vX.Y.Z" PR from `dev` to
 `main`. Merging that one tags `vX.Y.Z`, creates the GitHub Release and
 attaches `strata-vX.Y.Z-<target>.tar.gz` + `SHA256SUMS`, plus a
 `Strata-vX.Y.Z-<arm64|x86_64>.dmg` that `scripts/bundle-macos.sh` builds
-around the same binary (Strata.app, ad hoc signature, not notarized).
+around the same binary (Strata.app, signed with Developer ID and
+notarized), and that app alone as `Strata-vX.Y.Z-<arm64|x86_64>.app.tar.gz`.
 
 `app::update::UpdateNotice` checks GitHub at startup, off the UI thread, and
-offers to install a newer release: download, checksum, replace the `strata`
-executable, then restart. It is off in debug builds, inside a macOS `.app`
-bundle, and with `STRATA_NO_UPDATE_CHECK=1`.
+offers to install a newer release: download, check the signature, replace
+the `strata` executable, then restart. Inside `Strata.app` the whole bundle is
+replaced instead (`update/bundle.rs`), after `codesign` has checked it too; if
+its folder can't be written to, the notice links to the release page. The
+check is off in debug builds and with `STRATA_NO_UPDATE_CHECK=1`.
 
 ## Keyboard
 
@@ -163,7 +166,8 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
   connection of the last table opened (first saved one by default). The
-  vector explorer is still served by the mock.
+  vector explorer only runs on the mock: `Backend::explores_vectors` hides it
+  here, and vector tables open in the data viewer.
 - Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
   saved in `connections.toml`; missing means `none`, and a read-only
   connection (prod included) never gets more than `read`.

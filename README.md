@@ -51,7 +51,7 @@ Writes typed here are intercepted and turned into drafts.</td>
 </tr>
 <tr>
 <td><b>Vector explorer.</b> Run a query against a <code>pgvector</code> column, see its nearest neighbors
-on a 2D projection, and spot retrieval problems such as outdated sources.</td>
+on a 2D projection, and spot retrieval problems such as outdated sources. On demo data only for now.</td>
 <td><b>Command palette.</b> <kbd>⌘K</kbd> to jump to any table, column or action.</td>
 </tr>
 </table>
@@ -66,7 +66,7 @@ Strata is an early preview. Here's where each part stands:
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
 | Agent review and per-connection access | Works: sessions and access are saved |
-| Vector explorer | UI done, served by the mock backend |
+| Vector explorer | Hidden until it searches real tables; try it on fixtures with `STRATA_BACKEND=mock` |
 | `strata mcp`, the relay agents connect to | Works on macOS and Linux; Windows later |
 | MySQL, SQLite | Not planned yet |
 
@@ -77,10 +77,10 @@ Developed and tested on macOS. CI also runs the core crates on Linux.
 ### Install
 
 Download `Strata-vX.Y.Z-arm64.dmg` (Apple silicon) or `Strata-vX.Y.Z-x86_64.dmg` (Intel) from the [latest release](https://github.com/FrekiManagarm/strata/releases/latest), open it and drag Strata onto Applications.
-The app isn't notarized yet, so macOS blocks the first launch: open System Settings → Privacy & Security and click Open Anyway, or run `xattr -dr com.apple.quarantine /Applications/Strata.app`.
-The app doesn't update itself: install the newer DMG over it.
+The app is signed and notarized. When a newer version is out, Strata offers to install it and restarts into it.
+Versions up to 0.3.5 can't do that: install the newer DMG over them once.
 
-The same releases carry a bare `strata` binary per target (`strata-vX.Y.Z-<target>.tar.gz`), which does update itself.
+The same releases carry a bare `strata` binary per target (`strata-vX.Y.Z-<target>.tar.gz`), which updates itself too.
 
 ### Build from source
 

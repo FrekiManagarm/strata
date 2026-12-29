@@ -3,8 +3,8 @@
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, TestAppContext, WindowBounds, WindowOptions, px, size};
 
-use super::{FULLSCREEN_INSET, TRAFFIC_LIGHTS, Workspace};
-use crate::backend::{self, MockBackend};
+use super::{FULLSCREEN_INSET, Route, TRAFFIC_LIGHTS, Workspace};
+use crate::backend::{self, Backend, MockBackend, pg};
 
 #[gpui_kit::test]
 fn the_top_bar_takes_the_traffic_lights_room_in_full_screen(cx: &mut TestAppContext) {
@@ -38,4 +38,43 @@ fn the_top_bar_takes_the_traffic_lights_room_in_full_screen(cx: &mut TestAppCont
         assert_eq!(window.find("toggle-navigator").bounds().origin.x, windowed);
     })
     .unwrap();
+}
+
+/// Whether the "Vectors" screen is offered, and reachable, over `backend`.
+fn offers_vectors(backend: impl Backend, cx: &mut TestAppContext) -> bool {
+    let opened = cx.update(|cx| {
+        gpui_kit::init(cx);
+        crate::ui::theme::install(cx);
+        backend::install(backend, cx);
+        let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1440.), px(900.)) };
+        gpui_kit::open_window(
+            WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+            cx,
+            |window, cx| cx.new(|cx| Workspace::new(window, cx)),
+        )
+    });
+    let (window, workspace) = cx.foreground_executor().block_test(opened).expect("open test window");
+    cx.run_until_parked();
+    let shown = cx
+        .update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("screen-Data").is_some(), "the screens are drawn");
+            window.try_find("screen-Vectors").is_some()
+        })
+        .unwrap();
+    workspace.update(cx, |w, cx| w.navigate(Route::Vectors, cx));
+    assert_eq!(shown, workspace.read_with(cx, |w, _| w.route == Route::Vectors));
+    shown
+}
+
+#[gpui_kit::test]
+fn vectors_are_offered_on_the_demo_data(cx: &mut TestAppContext) {
+    assert!(offers_vectors(MockBackend::new(), cx));
+}
+
+#[gpui_kit::test]
+fn vectors_stay_hidden_on_real_connections(cx: &mut TestAppContext) {
+    let (backend, dir) = pg::tests::offline_backend(pg::tests::CONNECTIONS);
+    assert!(!offers_vectors(backend, cx));
+    std::fs::remove_dir_all(dir).ok();
 }

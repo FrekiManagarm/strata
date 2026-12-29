@@ -15,7 +15,7 @@
 
 mod fixtures;
 mod mock;
-mod pg;
+pub(crate) mod pg;
 mod sessions;
 mod store;
 
@@ -174,7 +174,15 @@ pub trait Backend: Send + Sync + 'static {
     fn set_agent_access(&self, connection: &str, access: Access) -> Result<()>;
 
     // ---- vectors
-    fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch>;
+    /// Whether [`Self::nearest_neighbors`] answers from the tables the user
+    /// sees. When it doesn't, the vector explorer stays out of the UI.
+    fn explores_vectors(&self) -> bool {
+        false
+    }
+    fn nearest_neighbors(&self, table: &TableRef, query: &NeighborQuery) -> Result<VectorSearch> {
+        let _ = (table, query);
+        anyhow::bail!("This backend doesn't search vectors yet.")
+    }
 }
 
 /// The connection named `name` as agents see it. One closed to agents is

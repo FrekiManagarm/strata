@@ -236,9 +236,12 @@ impl Workspace {
         // The connection screen covers whichever one was open.
         let covered = matches!(self.overlay, Some(Overlay::Connection(_)));
         let on_screen = |route: Route| self.route == route || (route == Route::Data && self.route == Route::Graph);
-        seg_group().children(screens.into_iter().map(|(route, name, label)| {
+        let vectors = crate::backend::get(cx).explores_vectors();
+        let screens = screens.into_iter().filter(move |(route, ..)| vectors || *route != Route::Vectors);
+        seg_group().children(screens.map(|(route, name, label)| {
             let on = !covered && on_screen(route);
             seg_box(SharedString::from(format!("screen-{label}")), on)
+                .test_support()
                 .child(Icon::new(name).size(px(14.)))
                 .child(label)
                 .when(route == Route::Agents && self.pending_agents > 0, |d| {

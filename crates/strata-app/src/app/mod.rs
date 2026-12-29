@@ -187,6 +187,9 @@ impl Workspace {
         if self.show_welcome {
             return;
         }
+        if route == Route::Vectors && !crate::backend::get(cx).explores_vectors() {
+            return;
+        }
         self.route = route;
         // The sidebar marks the table the screen is on.
         let table = match route {

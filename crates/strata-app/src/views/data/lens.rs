@@ -15,6 +15,7 @@ use super::side_pane::{Follow, SidePane};
 use super::tabs::Side;
 use super::{DataEvent, DataView, Toast};
 use crate::app::Route;
+use crate::backend;
 use crate::ui::*;
 use strata_core::catalog;
 use strata_core::table::TableRef;
@@ -695,7 +696,9 @@ impl DataView {
                     .popup_panel(Popup::Menu, cx)
                     .w(px(224.))
                     .child(item("menu-console", IconName::SquareTerminal, "Open the SQL console").child(hint("⌘E")).on_click(cx.listener(|this, _, _, cx| this.go(Route::Console, cx))))
-                    .child(item("menu-vectors", IconName::ChartScatter, "Explore vectors").on_click(cx.listener(|this, _, _, cx| this.go(Route::Vectors, cx))))
+                    .when(backend::get(cx).explores_vectors(), |d| {
+                        d.child(item("menu-vectors", IconName::ChartScatter, "Explore vectors").on_click(cx.listener(|this, _, _, cx| this.go(Route::Vectors, cx))))
+                    })
                     .child(item("menu-agents", IconName::Bot, "Review agent changes").on_click(cx.listener(|this, _, _, cx| this.go(Route::Agents, cx))))
                     .when(filtered, |d| {
                         d.child(div().h(px(1.)).mx(px(6.)).my(px(4.)).bg(c(BORDER))).child(
