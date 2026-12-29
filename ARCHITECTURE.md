@@ -168,6 +168,9 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 `main.rs` installs `backend::PgBackend` by default, or `MockBackend` with
 `STRATA_BACKEND=mock` (fixtures, no server; used by `cook/shoot.sh`).
 
+- `backend/history.rs`: what ran from the console, in `console_history.json`
+  (0600, next to `connections.toml`): the last 500 statements, at most 2 MB of
+  SQL. An `ALTER ROLE … PASSWORD` stays in memory. Agents' reads aren't in it.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
@@ -175,7 +178,7 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   setting. A new connection can't take an existing name; editing (the button
   on its row in the sidebar) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
-  Renaming moves its keychain entry, agent access and agent sessions with it, and its open
+  Renaming moves its keychain entry, agent access, agent sessions and console history with it, and its open
   tabs follow, drafts included. Deleting (from the same screen, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is

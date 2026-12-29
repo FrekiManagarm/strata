@@ -11,10 +11,9 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::keymap::Command;
-use crate::backend::{self, HistoryEntry, HistoryStatus};
+use crate::backend::{self, Backend, HistoryEntry, HistoryStatus};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
 use strata_core::changeset::{DraftAction, DraftProposal};
-use strata_core::sql::{StatementKind, classify};
 use strata_core::table::{Column, ColumnKind, TableRef};
 use crate::ui::*;
 use crate::views::CommandTarget;
@@ -46,6 +45,9 @@ pub struct ConsoleView {
     saved: Vec<String>,
     /// History entry loaded in the editor, if the text was not edited since.
     active_history: Option<String>,
+    /// Clearing the history asks first: it can't be undone.
+    clearing: bool,
+    history_scroll: UniformListScrollHandle,
     /// Text to put in the editor at the next render (setting it needs a
     /// window, which background callbacks don't have).
     pending_text: Option<String>,
@@ -61,7 +63,8 @@ impl EventEmitter<ConsoleEvent> for ConsoleView {}
 impl ConsoleView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").indent_guides(false));
-        // Opens on the most recent query, already run, like the design.
+        // Opens on the most recent statement. Not run: it may be heavy, on a
+        // production database, and nobody asked for it.
         backend::spawn(
             cx,
             |b| (b.query_history(), b.saved_queries()),
@@ -70,10 +73,6 @@ impl ConsoleView {
                 this.saved = saved;
                 if let Some(first) = this.history.first().cloned() {
                     this.active_history = Some(first.id);
-                    // Nobody asked for this one: it must not draft anything.
-                    if classify(&first.sql) == StatementKind::Read {
-                        this.run_sql(first.sql.clone(), cx);
-                    }
                     this.pending_text = Some(first.sql);
                 }
                 cx.notify();
@@ -88,6 +87,8 @@ impl ConsoleView {
             history: vec![],
             saved: vec![],
             active_history: None,
+            clearing: false,
+            history_scroll: UniformListScrollHandle::new(),
             pending_text: None,
             connection: String::new(),
             rows_scroll: UniformListScrollHandle::new(),
@@ -96,6 +97,7 @@ impl ConsoleView {
 
     /// Put `sql` in the editor and run it.
     pub fn load_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_text = None;
         self.set_text(sql, window, cx);
         self.active_history = self.history.iter().find(|h| h.sql == sql).map(|h| h.id.clone());
         self.run(cx);
@@ -141,8 +143,18 @@ impl ConsoleView {
         self.tab = Tab::Result;
         cx.notify();
         let connection = self.connection.clone();
-        backend::spawn(cx, move |b| b.run_sql(&connection, &sql), |this, result, cx| {
+        let run = move |b: &dyn Backend| {
+            let result = b.run_sql(&connection, &sql);
+            (result, b.query_history(), sql)
+        };
+        backend::spawn(cx, run, |this: &mut Self, (result, history, sql), cx| {
             this.running = false;
+            this.set_history(history);
+            // Just recorded, so on top, unless it never got to run. The
+            // editor may hold something else by now.
+            if this.editor.read(cx).value() == sql {
+                this.active_history = this.history.first().filter(|h| h.sql == sql).map(|h| h.id.clone());
+            }
             this.outcome = Some(result.unwrap_or_else(|e| {
                 // A transport error (connection lost…) shows like a server error.
                 QueryOutcome::Failed(QueryError {
@@ -159,6 +171,35 @@ impl ConsoleView {
                 cx.emit(ConsoleEvent::Drafted(draft.clone()));
             }
             this.rows_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        });
+    }
+
+    fn set_history(&mut self, history: Vec<HistoryEntry>) {
+        self.history = history;
+        self.clearing = false;
+    }
+
+    /// Read the history again: its times are relative to now.
+    pub fn refresh_history(&mut self, cx: &mut Context<Self>) {
+        backend::spawn(cx, |b| b.query_history(), |this: &mut Self, history, cx| {
+            this.set_history(history);
+            cx.notify();
+        });
+    }
+
+    fn clear_history(&mut self, cx: &mut Context<Self>) {
+        backend::spawn(cx, |b| (b.clear_history(), b.query_history()), |this: &mut Self, (result, history), cx| {
+            this.set_history(history);
+            if let Err(e) = result {
+                this.outcome = Some(QueryOutcome::Failed(QueryError {
+                    message: format!("The history couldn't be cleared: {e:#}"),
+                    line: None,
+                    context: String::new(),
+                    suggestion: None,
+                    elapsed_ms: 0,
+                }));
+            }
             cx.notify();
         });
     }
@@ -412,11 +453,11 @@ impl ConsoleView {
         }
         let Some(outcome) = &self.outcome else {
             return results
-                .child(empty_state(
+                .child(div().pt(px(48.)).child(empty_state(
                     IconName::SquareTerminal,
                     "No result yet",
                     "Write a query or pick one from the history, then run it with ⌘↵.",
-                ))
+                )))
                 .into_any_element();
         };
         results = match (self.tab, outcome) {
@@ -447,51 +488,99 @@ impl ConsoleView {
     }
 
     fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let header = div().flex().flex_none().items_center().gap(px(4.)).h(px(26.)).px(px(8.)).child(lab("History")).child(div().flex_1());
+        let header = if self.clearing {
+            header
+                .child(small_btn("clear-cancel", "Cancel", false).test_support().on_click(cx.listener(|this, _, _, cx| {
+                    this.clearing = false;
+                    cx.notify();
+                })))
+                .child(small_btn("clear-confirm", "Clear all", true).test_support().on_click(cx.listener(|this, _, _, cx| this.clear_history(cx))))
+        } else {
+            header.when(!self.history.is_empty(), |d| {
+                d.child(small_btn("clear-history", "Clear…", false).test_support().on_click(cx.listener(|this, _, _, cx| {
+                    this.clearing = true;
+                    cx.notify();
+                })))
+            })
+        };
+        // Up to 500 entries: only the ones in view are built.
+        let list = uniform_list(
+            "history-list",
+            self.history.len(),
+            cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
+                range.filter_map(|i| this.history.get(i).cloned()).map(|h| this.render_entry(h, cx)).collect::<Vec<_>>()
+            }),
+        )
+        .size_full()
+        .track_scroll(&self.history_scroll);
         div()
             .id("history")
             .size_full()
             .px(px(8.))
-            .py(px(12.))
+            .py(px(8.))
             .flex()
             .flex_col()
-            .gap(px(2.))
-            .overflow_y_scrollbar()
-            .child(div().px(px(8.)).pb(px(4.)).child(lab("History")))
-            .children(self.history.iter().map(|h| {
-                let on = self.active_history.as_deref() == Some(&h.id);
-                let detail_color = match h.status {
-                    HistoryStatus::Ok => SUBTLE,
-                    HistoryStatus::Failed => RED_SOFT,
-                    HistoryStatus::Drafted => ACCENT2,
-                };
-                let (id, sql) = (h.id.clone(), h.sql.clone());
+            .gap(px(4.))
+            .child(header)
+            .child(if self.history.is_empty() {
+                div().flex_1().min_h_0().px(px(8.)).child(text("What you run shows up here.", 12., SUBTLE)).into_any_element()
+            } else {
+                div().id("history-rows").flex_1().min_h_0().vertical_scrollbar(&self.history_scroll).child(list).into_any_element()
+            })
+            .when(!self.saved.is_empty(), |el| el.child(self.render_saved()))
+    }
+
+    /// One statement of the history: its first line, then where it ran, when
+    /// and how it went.
+    fn render_entry(&self, h: HistoryEntry, cx: &mut Context<Self>) -> AnyElement {
+        let on = self.active_history.as_deref() == Some(&h.id);
+        let detail_color = match h.status {
+            HistoryStatus::Ok => SUBTLE,
+            HistoryStatus::Failed => RED_SOFT,
+            HistoryStatus::Drafted => ACCENT2,
+        };
+        let detail = format!("{} · {}", h.connection, h.detail);
+        div()
+            // Rows of a uniform list all have one height, gap included.
+            .h(px(48.))
+            .w_full()
+            .pb(px(2.))
+            .child(
                 div()
                     .id(SharedString::from(format!("hist-{}", h.id)))
+                    .test_support()
+                    .size_full()
                     .flex()
                     .flex_col()
+                    .justify_center()
                     .gap(px(2.))
                     .px(px(8.))
-                    .py(px(5.))
                     .rounded(px(8.))
                     .cursor_pointer()
                     .bg(if on { c(ITEM_SEL) } else { ca(0) })
                     .when(!on, |d| d.hover(|s| s.bg(c(ITEM_HOVER))))
-                    .child(
-                        div()
-                            .truncate()
-                            .font_family(mono())
-                            .text_size(px(12.))
-                            .text_color(c(TEXT))
-                            .child(h.title.clone()),
-                    )
-                    .child(text(h.detail.clone(), 11.5, detail_color))
+                    .child(div().truncate().font_family(mono()).text_size(px(12.)).text_color(c(TEXT)).child(h.title))
+                    .child(text(detail.clone(), 11.5, detail_color).truncate())
+                    .tooltip(tip(detail))
+                    // The connection stays the console's own: running there
+                    // what ran elsewhere is for the user to choose.
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_text(&sql, window, cx);
-                        this.active_history = Some(id.clone());
+                        this.set_text(&h.sql, window, cx);
+                        this.active_history = Some(h.id.clone());
                         cx.notify();
-                    }))
-            }))
-            .child(div().px(px(8.)).pt(px(16.)).pb(px(4.)).child(lab("Saved")))
+                    })),
+            )
+            .into_any_element()
+    }
+
+    fn render_saved(&self) -> impl IntoElement {
+        div()
+            .flex()
+            .flex_none()
+            .flex_col()
+            .gap(px(2.))
+            .child(div().px(px(8.)).pt(px(8.)).pb(px(4.)).child(lab("Saved")))
             .children(self.saved.iter().map(|name| {
                 div()
                     .id(SharedString::from(format!("saved-{name}")))
@@ -523,7 +612,9 @@ impl Render for ConsoleView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // The first history entry arrives from a background task without a
         // window; it is written into the editor on the next render.
-        if let Some(sql) = self.pending_text.take() {
+        if let Some(sql) = self.pending_text.take()
+            && self.editor.read(cx).value().is_empty()
+        {
             self.set_text(&sql, window, cx);
         }
         let summary = if self.running {
@@ -629,4 +720,82 @@ fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
                 .child(div().truncate().child(t))
         }))
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui_kit::test::TestWindowExt;
+    use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, WindowBounds, WindowOptions, px, size};
+
+    // Not `*`: it would bring gpui's own `test` attribute.
+    use super::ConsoleView;
+    use crate::backend::{self, MockBackend};
+
+    fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConsoleView>) {
+        let opened = cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::ui::theme::install(cx);
+            backend::install(MockBackend::new(), cx);
+            let bounds = gpui_kit::Bounds { origin: Default::default(), size: size(px(1200.), px(800.)) };
+            gpui_kit::open_window(
+                WindowOptions { window_bounds: Some(WindowBounds::Windowed(bounds)), ..Default::default() },
+                cx,
+                |window, cx| cx.new(|cx| ConsoleView::new(window, cx)),
+            )
+        });
+        let (window, view) = cx.foreground_executor().block_test(opened).expect("open test window");
+        cx.run_until_parked();
+        (window, view)
+    }
+
+    fn draw(window: AnyWindowHandle, cx: &mut TestAppContext) {
+        cx.update_window(window, |_, window, cx| window.render_frame(cx)).unwrap();
+    }
+
+    fn click(window: AnyWindowHandle, id: &str, cx: &mut TestAppContext) {
+        let id = SharedString::from(id.to_string());
+        cx.update_window(window, |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        draw(window, cx);
+    }
+
+    #[gpui_kit::test]
+    fn the_history_follows_what_runs(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        draw(window, cx);
+        let text = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.editor.read(cx).value().to_string());
+        view.read_with(cx, |v, _| assert!(v.outcome.is_none() && !v.running, "the last statement isn't run again"));
+        assert!(text(cx).starts_with("SELECT date_trunc"), "but it is there to run");
+
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.set_connection("staging".into());
+                v.load_and_run("SELECT 42", window, cx);
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| {
+            assert_eq!((v.history[0].sql.as_str(), v.history[0].connection.as_str()), ("SELECT 42", "staging"));
+            assert_eq!(v.active_history.as_ref(), Some(&v.history[0].id));
+        });
+
+        // Picking one that ran elsewhere brings its text, not its connection.
+        click(window, "hist-idle", cx);
+        assert!(text(cx).starts_with("SELECT id, email"));
+        view.read_with(cx, |v, _| assert_eq!((v.connection(), v.active_history.as_deref()), ("staging", Some("idle"))));
+
+        // Clearing asks first.
+        click(window, "clear-history", cx);
+        click(window, "clear-cancel", cx);
+        assert_eq!(view.read_with(cx, |v, _| v.history.len()), 5);
+        click(window, "clear-history", cx);
+        click(window, "clear-confirm", cx);
+        assert_eq!(view.read_with(cx, |v, _| v.history.len()), 0);
+        assert!(text(cx).starts_with("SELECT id, email"), "the editor keeps its text");
+    }
 }

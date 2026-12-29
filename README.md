@@ -99,6 +99,7 @@ STRATA_BACKEND=mock cargo run
 ```
 
 Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
+What you run in the SQL console is kept next to it in `console_history.json`, as typed and not encrypted, readable by you only; **Clear** in the console removes it.
 Paste a `postgres://` URL on the welcome screen or in New connection (<kbd>⌘N</kbd>). Strata finds the servers running on this
 machine from Docker and open local ports only; it never reads `.env` files.
 

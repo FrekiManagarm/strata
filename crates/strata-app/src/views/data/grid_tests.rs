@@ -178,6 +178,9 @@ impl Backend for BigTable {
     fn query_history(&self) -> Vec<HistoryEntry> {
         vec![]
     }
+    fn clear_history(&self) -> Result<()> {
+        bail!("not in this test")
+    }
     fn saved_queries(&self) -> Vec<String> {
         vec![]
     }
