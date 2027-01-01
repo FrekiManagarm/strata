@@ -218,6 +218,7 @@ pub fn history() -> Vec<HistoryEntry> {
         id: id.into(),
         title: title.into(),
         sql: sql.into(),
+        connection: "localhost".into(),
         detail: detail.into(),
         status,
     };

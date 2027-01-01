@@ -21,7 +21,7 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 ## 3. Console SQL
 
 - [ ] Requêtes sauvegardées (`saved_queries` renvoie `vec![]`).
-- [ ] Sauvegarder l'historique des requêtes (aujourd'hui en mémoire).
+- [x] Sauvegarder l'historique des requêtes (`console_history.json`, 500 dernières).
 - [ ] Sélecteur explicite de connexion (aujourd'hui : la connexion de la dernière table ouverte).
 
 ## 4. Vue Data : suites de la stabilisation

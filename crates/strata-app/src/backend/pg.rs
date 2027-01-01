@@ -12,6 +12,7 @@ use strata_db::{ConnectParams, Db, Secret};
 
 use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
+use super::history::{self, History};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus};
 use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
@@ -21,19 +22,13 @@ use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 
-/// Statements the console history keeps; older ones are dropped.
-const HISTORY_LIMIT: usize = 500;
-
 pub struct PgBackend {
     db: Db,
     store: Store,
     /// Passwords read from the keychain, so it is asked once per run.
     passwords: Mutex<HashMap<String, String>>,
-    /// Newest first, at most [`HISTORY_LIMIT`] entries.
-    history: Mutex<std::collections::VecDeque<HistoryEntry>>,
-    /// Statements recorded so far, for history ids that stay unique once
-    /// old entries are dropped.
-    recorded: std::sync::atomic::AtomicUsize,
+    /// What ran from the console, saved next to the connections.
+    history: History,
     /// What agents proposed, saved next to the connections.
     sessions: Sessions,
 }
@@ -48,10 +43,9 @@ impl PgBackend {
         Ok(Self {
             db: Db::new()?,
             sessions: Sessions::open(store.dir()),
+            history: History::open(store.dir()),
             store,
             passwords: Mutex::default(),
-            history: Mutex::default(),
-            recorded: Default::default(),
         })
     }
 
@@ -122,23 +116,11 @@ impl PgBackend {
         }))
     }
 
-    fn record(&self, sql: &str, outcome: &QueryOutcome) {
-        let title: String = sql.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().chars().take(48).collect();
-        let (detail, status) = match outcome {
-            QueryOutcome::Rows(r) => (format!("just now · {} rows · {} ms", r.rows.len(), r.elapsed_ms), HistoryStatus::Ok),
-            QueryOutcome::Intercepted { affected, .. } => (format!("just now · {affected} rows drafted"), HistoryStatus::Drafted),
-            QueryOutcome::Failed(_) => ("just now · error".into(), HistoryStatus::Failed),
-        };
-        let mut history = self.history.lock().unwrap();
-        let id = format!("h{}", self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        history.push_front(HistoryEntry {
-            id,
-            title,
-            sql: sql.to_string(),
-            detail,
-            status,
-        });
-        history.truncate(HISTORY_LIMIT);
+    /// Not being able to save the history doesn't fail the statement.
+    fn record(&self, connection: &str, sql: &str, result: String, status: HistoryStatus) {
+        if let Err(e) = self.history.record(connection, sql, result, status) {
+            tracing::warn!("couldn't save the console history: {e:#}");
+        }
     }
 }
 
@@ -266,7 +248,10 @@ impl Backend for PgBackend {
 
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome> {
         let (saved, params) = self.connection(connection)?;
-        let mut outcome = self.db.run_sql(&params, sql)?;
+        let mut outcome = self.db.run_sql(&params, sql).inspect_err(|_| {
+            // The connection dropped, say: the text is still worth keeping.
+            self.record(&saved.name, sql, "error".into(), HistoryStatus::Failed);
+        })?;
         // Reading the rows a write would touch is harmless, but a read-only
         // connection doesn't even get a draft.
         if saved.read_only() && matches!(outcome, QueryOutcome::Intercepted { .. }) {
@@ -282,7 +267,8 @@ impl Backend for PgBackend {
                 elapsed_ms: 0,
             });
         }
-        self.record(sql, &outcome);
+        let (result, status) = history::result_of(&outcome);
+        self.record(&saved.name, sql, result, status);
         Ok(outcome)
     }
 
@@ -292,7 +278,11 @@ impl Backend for PgBackend {
     }
 
     fn query_history(&self) -> Vec<HistoryEntry> {
-        self.history.lock().unwrap().iter().cloned().collect()
+        self.history.list()
+    }
+
+    fn clear_history(&self) -> Result<()> {
+        self.history.clear()
     }
 
     fn saved_queries(&self) -> Vec<String> {
@@ -332,6 +322,9 @@ impl Backend for PgBackend {
                 self.passwords.lock().unwrap().insert(name.clone(), p);
             }
             self.sessions.rename_connection(old, &name)?;
+            if let Err(e) = self.history.rename_connection(old, &name) {
+                tracing::warn!("couldn't save the console history: {e:#}");
+            }
             self.db.forget(old);
         }
         if !config.password.is_empty() {
@@ -567,7 +560,8 @@ pub(crate) mod tests {
             backend.run_sql("", "DELETE FROM strata_app.users WHERE id = 1").unwrap(),
             QueryOutcome::Intercepted { .. }
         ));
-        assert_eq!(backend.query_history().len(), 2);
+        let ran: Vec<_> = backend.query_history().into_iter().map(|h| (h.connection, h.status)).collect();
+        assert_eq!(ran, [("live".into(), HistoryStatus::Drafted), ("live".into(), HistoryStatus::Ok)], "newest first, under the connection's name");
 
         // The same database through a prod connection: reads fine, a write
         // doesn't even become a draft.
@@ -811,26 +805,6 @@ pub(crate) mod tests {
 
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
-    #[test]
-    fn history_keeps_the_newest_statements() {
-        let (backend, dir) = offline_backend(CONNECTIONS);
-        let outcome = QueryOutcome::Failed(strata_core::console::QueryError {
-            message: String::new(),
-            line: None,
-            context: String::new(),
-            suggestion: None,
-            elapsed_ms: 0,
-        });
-        for i in 0..HISTORY_LIMIT + 10 {
-            backend.record(&format!("SELECT {i}"), &outcome);
-        }
-        let history = backend.query_history();
-        assert_eq!(history.len(), HISTORY_LIMIT);
-        assert_eq!(history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 9));
-        let ids: std::collections::HashSet<_> = history.iter().map(|h| h.id.clone()).collect();
-        assert_eq!(ids.len(), HISTORY_LIMIT, "ids stay unique");
-        std::fs::remove_dir_all(dir).ok();
-    }
 
     #[test]
     fn a_test_never_sends_the_stored_password_to_another_server() {

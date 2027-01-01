@@ -10,17 +10,18 @@
 //! will store for the others.
 
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
 use strata_core::agent::{AgentKind, AgentSession, Cell, ChangeKind, ProposedChange, SessionStatus};
 use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow};
 use strata_core::table::{Column, StoredRow, TableRef, Value, paging_key};
+
+use super::private_file;
 
 /// Resolved sessions kept in the history; older ones are dropped. Sessions
 /// waiting for review are always kept.
@@ -298,7 +299,7 @@ fn set_status(saved: &mut SavedSession, status: &SessionStatus) {
 }
 
 /// `4 min ago`, as the sessions list shows it.
-fn age(created: u64, now: u64) -> String {
+pub fn age(created: u64, now: u64) -> String {
     let secs = now.saturating_sub(created);
     match secs {
         0..60 => "just now".into(),
@@ -339,14 +340,7 @@ impl Sessions {
     /// (`agent_sessions.json.bad`) rather than overwritten.
     pub fn open(dir: &Path) -> Self {
         let path = dir.join("agent_sessions.json");
-        let mut sessions: Vec<SavedSession> = match fs::read_to_string(&path) {
-            Ok(text) => serde_json::from_str(&text).unwrap_or_else(|e| {
-                tracing::warn!("{} is unreadable ({e}): set aside", path.display());
-                let _ = fs::rename(&path, path.with_extension("json.bad"));
-                vec![]
-            }),
-            Err(_) => vec![],
-        };
+        let mut sessions: Vec<SavedSession> = private_file::read_list(&path);
         // Strata stopped in the middle of an Apply.
         for s in sessions.iter_mut().filter(|s| s.status == "applying") {
             set_status(s, &SessionStatus::Unknown);
@@ -449,31 +443,14 @@ impl Sessions {
             resolved += 1;
             resolved <= HISTORY_LIMIT
         });
-        let text = serde_json::to_string_pretty(&*sessions)?;
-        if let Some(dir) = self.path.parent() {
-            fs::create_dir_all(dir)?;
-        }
-        let tmp = self.path.with_extension(format!("json.{}.tmp", std::process::id()));
-        let _ = fs::remove_file(&tmp);
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-        let written = options.open(&tmp).and_then(|mut f| {
-            std::io::Write::write_all(&mut f, text.as_bytes())?;
-            f.sync_all()
-        });
-        if let Err(e) = written.and_then(|()| fs::rename(&tmp, &self.path)) {
-            let _ = fs::remove_file(&tmp);
-            return Err(e).with_context(|| format!("writing {}", self.path.display()));
-        }
-        Ok(())
+        private_file::write(&self.path, &serde_json::to_string_pretty(&*sessions)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use strata_core::table::{ColumnDefault, ColumnKind, Row};
 
     fn draft(rows: Vec<(Vec<&str>, DraftAction)>) -> DraftProposal {

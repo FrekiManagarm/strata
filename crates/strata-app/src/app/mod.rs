@@ -190,6 +190,9 @@ impl Workspace {
         if route == Route::Vectors && !crate::backend::get(cx).explores_vectors() {
             return;
         }
+        if route == Route::Console {
+            self.console.update(cx, |v, cx| v.refresh_history(cx));
+        }
         self.route = route;
         // The sidebar marks the table the screen is on.
         let table = match route {

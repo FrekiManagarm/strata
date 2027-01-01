@@ -14,8 +14,10 @@
 //! one all fit) and keep async runtimes out of the views.
 
 mod fixtures;
+mod history;
 mod mock;
 pub(crate) mod pg;
+mod private_file;
 mod sessions;
 mod store;
 
@@ -36,12 +38,14 @@ use strata_core::vectors::{NeighborQuery, VectorSearch};
 pub use mock::MockBackend;
 pub use pg::PgBackend;
 
-/// A saved query shown in the console's history.
+/// A statement shown in the console's history.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub id: String,
     pub title: String,
     pub sql: String,
+    /// The connection it ran on.
+    pub connection: String,
     /// When it ran and how it went, e.g. `2 min ago · 6 rows · 14 ms`.
     pub detail: String,
     pub status: HistoryStatus,
@@ -126,7 +130,9 @@ pub trait Backend: Send + Sync + 'static {
     fn cancel_query(&self, _connection: &str) -> Result<()> {
         Ok(())
     }
+    /// What ran from the console, newest first.
     fn query_history(&self) -> Vec<HistoryEntry>;
+    fn clear_history(&self) -> Result<()>;
     fn saved_queries(&self) -> Vec<String>;
 
     // ---- connections
