@@ -171,6 +171,9 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - `backend/history.rs`: what ran from the console, in `console_history.json`
   (0600, next to `connections.toml`): the last 500 statements, at most 2 MB of
   SQL. An `ALTER ROLE … PASSWORD` stays in memory. Agents' reads aren't in it.
+- `backend/queries.rs`: saved queries, one `.sql` file each in `queries/` next
+  to `connections.toml`. Other tools may edit them: a file changed since it was
+  opened is never overwritten.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.

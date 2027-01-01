@@ -1021,7 +1021,7 @@ impl CommandTarget for DataView {
                 cx.notify();
             }
             Command::ToggleSplit => self.toggle_split(window, cx),
-            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(window, cx),
+            Command::Apply | Command::SaveAs | Command::Submit if !self.changes.is_empty() => self.review(window, cx),
             Command::InsertRow if self.can_insert() => self.insert_row(window, cx),
             Command::DuplicateRow if self.can_insert() => self.duplicate_row(window, cx),
             Command::Dismiss if self.inspector_open => {

@@ -13,7 +13,8 @@ use strata_db::{ConnectParams, Db, Secret};
 use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
 use super::history::{self, History};
-use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus};
+use super::queries::Queries;
+use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus, SaveOutcome};
 use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
@@ -30,6 +31,8 @@ pub struct PgBackend {
     passwords: Mutex<HashMap<String, String>>,
     /// What ran from the console, saved next to the connections.
     history: History,
+    /// The `.sql` files saved from the console.
+    queries: Queries,
     /// What agents proposed, saved next to the connections.
     sessions: Sessions,
 }
@@ -45,6 +48,7 @@ impl PgBackend {
             db: Db::new()?,
             sessions: Sessions::open(store.dir()),
             history: History::open(store.dir()),
+            queries: Queries::open(store.dir()),
             store,
             passwords: Mutex::default(),
         })
@@ -292,7 +296,23 @@ impl Backend for PgBackend {
     }
 
     fn saved_queries(&self) -> Vec<String> {
-        vec![]
+        self.queries.list()
+    }
+
+    fn read_query(&self, name: &str) -> Result<String> {
+        self.queries.read(name)
+    }
+
+    fn save_query(&self, name: &str, sql: &str, was: Option<&str>) -> Result<SaveOutcome> {
+        self.queries.save(name, sql, was)
+    }
+
+    fn rename_query(&self, from: &str, to: &str) -> Result<String> {
+        self.queries.rename(from, to)
+    }
+
+    fn delete_query(&self, name: &str) -> Result<()> {
+        self.queries.delete(name)
     }
 
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {
