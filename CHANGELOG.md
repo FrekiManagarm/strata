@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/FrekiManagarm/strata/compare/v0.4.0...v0.4.1) - 2027-01-01
+
+### Added
+
+- save queries from the SQL console
+- show the query plan in the SQL console
+- pick the connection the SQL console runs on
+
 ## [0.4.0](https://github.com/FrekiManagarm/strata/compare/v0.3.7...v0.4.0) - 2027-01-01
 
 ### Added
