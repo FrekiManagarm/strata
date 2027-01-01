@@ -20,20 +20,8 @@ pub struct ResultSet {
     pub columns: Vec<Column>,
     pub rows: Vec<Row>,
     pub elapsed_ms: u64,
-    /// `EXPLAIN ANALYZE` output, outermost node first.
-    pub plan: Vec<PlanNode>,
-    /// One-line advice drawn from the plan, if any.
-    pub plan_note: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct PlanNode {
-    /// Node type, e.g. `Seq Scan`.
-    pub node: String,
-    pub detail: String,
-    pub time_ms: f64,
-    /// Highlighted as the expensive part of the plan.
-    pub costly: bool,
+    /// Something to know about the rows, e.g. that only the first ones show.
+    pub note: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -61,7 +49,10 @@ impl QueryOutcome {
     /// Text of the Messages tab, like psql would print it.
     pub fn messages(&self) -> String {
         match self {
-            QueryOutcome::Rows(_) => format!("Query ran read-only.\n{}.", self.summary()),
+            QueryOutcome::Rows(r) => {
+                let note = r.note.iter().map(|n| format!("\n{n}")).collect::<String>();
+                format!("Query ran read-only.\n{}.{note}", self.summary())
+            }
             QueryOutcome::Intercepted { table, affected, draft } => format!(
                 "NOTICE: write query intercepted, no data changed.\n{affected} rows matched, {} added to the {table} draft.",
                 draft.changed_rows()

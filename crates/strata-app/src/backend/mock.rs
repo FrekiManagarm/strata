@@ -5,6 +5,7 @@
 //! console are intercepted, and slow calls sleep to make loading states
 //! visible. Only `public.users` and `public.documents` have data.
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::thread::sleep;
 use std::time::Duration;
@@ -12,13 +13,15 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 
 use super::fixtures::{self, UserFixture};
-use super::{history, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
+use super::{history, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, SaveOutcome, StartView};
+use super::queries::valid_name;
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph};
-use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
+use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::plan::{PlanOutcome, QueryPlan};
 use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
 use strata_core::table::{Column, ColumnKind, Reference, Row, StoredRow, TableData, TableRef, TableStats, Value, paging_key};
@@ -31,6 +34,8 @@ struct State {
     sessions: Vec<AgentSession>,
     access: Vec<AgentAccessEntry>,
     history: Vec<HistoryEntry>,
+    /// Name and text of the saved queries.
+    queries: BTreeMap<String, String>,
     /// Settings of the connections saved or edited through the form.
     configs: Vec<ConnectionConfig>,
 }
@@ -60,6 +65,7 @@ impl MockBackend {
                 sessions: fixtures::sessions(),
                 access,
                 history: fixtures::history(),
+                queries: fixtures::queries(),
                 configs: vec![],
             }),
         }
@@ -112,12 +118,6 @@ impl MockBackend {
                 elapsed_ms: 2,
             }));
         }
-        let node = |n: &str, d: &str, t: f64, costly: bool| PlanNode {
-            node: n.into(),
-            detail: d.into(),
-            time_ms: t,
-            costly,
-        };
         let text = |v: &str| Some(v.to_string());
         if upper.contains("DATE_TRUNC") {
             let rows = [
@@ -141,15 +141,7 @@ impl MockBackend {
                     })
                     .collect(),
                 elapsed_ms: 14,
-                plan: vec![
-                    node("Limit", "rows=6", 0.04, false),
-                    node("Sort", "Sort Key: (date_trunc(...)) DESC", 0.11, false),
-                    node("HashAggregate", "Group Key: date_trunc(...)", 12.6, false),
-                    node("Seq Scan", "on users", 9.8, true),
-                ],
-                plan_note: Some(
-                    "Sequential scan over 1.2M rows: an index on created_at would speed this query up.".into(),
-                ),
+                note: None,
             }));
         }
         // Anything else answers with the "inactive paying accounts" result.
@@ -173,11 +165,7 @@ impl MockBackend {
                 })
                 .collect(),
             elapsed_ms: 9,
-            plan: vec![
-                node("Sort", "Sort Key: last_seen_at NULLS FIRST", 0.02, false),
-                node("Index Scan", "using users_last_seen_idx on users", 3.1, false),
-            ],
-            plan_note: Some("Uses the users_last_seen_idx index. Nothing to optimize.".into()),
+            note: None,
         }))
     }
 }
@@ -464,6 +452,17 @@ impl Backend for MockBackend {
         Ok(outcome)
     }
 
+    fn explain(&self, _connection: &str, statement: &str, measure: bool) -> Result<PlanOutcome> {
+        sleep(Duration::from_millis(if measure { 550 } else { 120 }));
+        if sql::classify(statement) == StatementKind::Write {
+            return Ok(PlanOutcome::Unavailable("Only reads have their plan shown. Nothing was run.".into()));
+        }
+        Ok(match QueryPlan::parse(if measure { fixtures::MEASURED_PLAN } else { fixtures::ESTIMATED_PLAN }) {
+            Ok(plan) => PlanOutcome::Plan(plan),
+            Err(why) => PlanOutcome::Unavailable(why),
+        })
+    }
+
     fn query_history(&self) -> Vec<HistoryEntry> {
         self.state().history.clone()
     }
@@ -474,7 +473,38 @@ impl Backend for MockBackend {
     }
 
     fn saved_queries(&self) -> Vec<String> {
-        vec!["mrr_by_month.sql".into(), "inactive_users.sql".into()]
+        self.state().queries.keys().cloned().collect()
+    }
+
+    fn read_query(&self, name: &str) -> Result<String> {
+        self.state().queries.get(name).cloned().ok_or_else(|| anyhow!("“{name}” couldn't be read"))
+    }
+
+    fn save_query(&self, name: &str, sql: &str, was: Option<&str>) -> Result<SaveOutcome> {
+        let name = valid_name(name)?;
+        let mut state = self.state();
+        match (state.queries.get(&name), was) {
+            (Some(_), None) => bail!("There is already a query named “{name}”."),
+            (Some(now), Some(was)) if now != was => return Ok(SaveOutcome::ChangedOnDisk),
+            _ => state.queries.insert(name.clone(), sql.into()),
+        };
+        Ok(SaveOutcome::Saved(name))
+    }
+
+    fn rename_query(&self, from: &str, to: &str) -> Result<String> {
+        let to = valid_name(to)?;
+        let mut state = self.state();
+        if state.queries.contains_key(&to) {
+            bail!("There is already a query named “{to}”.");
+        }
+        let sql = state.queries.remove(from).ok_or_else(|| anyhow!("“{from}” couldn't be renamed"))?;
+        state.queries.insert(to.clone(), sql);
+        Ok(to)
+    }
+
+    fn delete_query(&self, name: &str) -> Result<()> {
+        self.state().queries.remove(name);
+        Ok(())
     }
 
     fn test_connection(&self, config: &ConnectionConfig) -> Result<ServerInfo> {

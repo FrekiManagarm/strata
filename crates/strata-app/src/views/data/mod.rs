@@ -48,6 +48,7 @@ use lens::Popup;
 use side_pane::SidePane;
 use strata_core::catalog::CatalogNode;
 use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, is_new_key};
+use strata_core::plan::thousands;
 use strata_core::query::{ColumnFilter, Filter, Sort, TableQuery};
 use strata_core::sql;
 use strata_core::table::{
@@ -1020,7 +1021,7 @@ impl CommandTarget for DataView {
                 cx.notify();
             }
             Command::ToggleSplit => self.toggle_split(window, cx),
-            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(window, cx),
+            Command::Apply | Command::SaveAs | Command::Submit if !self.changes.is_empty() => self.review(window, cx),
             Command::InsertRow if self.can_insert() => self.insert_row(window, cx),
             Command::DuplicateRow if self.can_insert() => self.duplicate_row(window, cx),
             Command::Dismiss if self.inspector_open => {
@@ -1095,19 +1096,6 @@ impl Render for DataView {
 fn count_rows(counts: &[(usize, &str)]) -> String {
     let some = counts.iter().filter(|(n, _)| *n > 0);
     some.map(|(n, what)| format!("{} {what}", plural(*n, "row"))).collect::<Vec<_>>().join(", ")
-}
-
-/// `1248903` → `1,248,903`.
-fn thousands(n: u64) -> String {
-    let s = n.to_string();
-    let mut out = String::new();
-    for (i, ch) in s.chars().enumerate() {
-        if i > 0 && (s.len() - i).is_multiple_of(3) {
-            out.push(',');
-        }
-        out.push(ch);
-    }
-    out
 }
 
 /// Human-readable size: `412 MB`.

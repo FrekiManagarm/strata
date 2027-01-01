@@ -1,18 +1,26 @@
 //! SQL console: an editor, the result of the last statement (rows, query
-//! plan, server messages) and the query history.
+//! plan, server messages), the query history and the saved queries
+//! ([`saved`]).
 //!
 //! Statements go to [`crate::backend::Backend::run_sql`]. Writes never run
 //! from here: the backend intercepts them and turns them into a draft.
 
+mod saved;
+
+use std::collections::HashMap;
+use std::time::{Duration, Instant};
+
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::keymap::Command;
 use crate::backend::{self, Backend, HistoryEntry, HistoryStatus};
+use strata_core::connection::Environment;
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::plan::{PlanOutcome, QueryPlan, thousands};
 use strata_core::changeset::{DraftAction, DraftProposal};
 use strata_core::table::{Column, ColumnKind, TableRef};
 use crate::ui::*;
@@ -32,6 +40,15 @@ enum Tab {
     Messages,
 }
 
+/// A statement whose plan was asked for.
+#[derive(Clone, PartialEq)]
+struct PlanRequest {
+    sql: String,
+    connection: String,
+    /// Run it in full to time it, rather than only estimate it.
+    measure: bool,
+}
+
 pub struct ConsoleView {
     editor: Entity<EditorState>,
     running: bool,
@@ -41,8 +58,12 @@ pub struct ConsoleView {
     /// included.
     waiting: usize,
     tab: Tab,
+    /// The last plan asked for, and what came back.
+    plan: Option<(PlanRequest, PlanOutcome)>,
+    /// The plan being asked for.
+    explaining: Option<PlanRequest>,
     history: Vec<HistoryEntry>,
-    saved: Vec<String>,
+    saved: saved::Saved,
     /// History entry loaded in the editor, if the text was not edited since.
     active_history: Option<String>,
     /// Clearing the history asks first: it can't be undone.
@@ -51,9 +72,21 @@ pub struct ConsoleView {
     /// Text to put in the editor at the next render (setting it needs a
     /// window, which background callbacks don't have).
     pending_text: Option<String>,
-    /// Connection statements run on: the one of the last table opened.
-    /// Empty means the backend's default (first saved connection).
-    connection: String,
+    /// The saved connections, in the explorer's order.
+    connections: Vec<(String, Environment)>,
+    /// Connection of the last table opened, which statements run on unless
+    /// one was picked. Empty until a table is opened.
+    followed: String,
+    /// Connection picked by hand: opening a table no longer changes it.
+    picked: Option<String>,
+    /// The connection picker is open.
+    picking: bool,
+    /// When a press outside the picker closed it: on its own button, that
+    /// press's click must not open it again.
+    picker_closed: Option<Instant>,
+    /// Connection the last statement was sent to, still the one to cancel it
+    /// on when another was picked since.
+    ran_on: String,
     /// Vertical scroll of the result rows, which are virtualized.
     rows_scroll: UniformListScrollHandle,
 }
@@ -63,6 +96,14 @@ impl EventEmitter<ConsoleEvent> for ConsoleView {}
 impl ConsoleView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").indent_guides(false));
+        // A plan shown says when it is no longer the one of this text, a saved
+        // query when it has edits.
+        cx.observe(&editor, |this: &mut Self, _, cx| {
+            if this.tab == Tab::Plan || this.saved.opened.is_some() {
+                cx.notify();
+            }
+        })
+        .detach();
         // Opens on the most recent statement. Not run: it may be heavy, on a
         // production database, and nobody asked for it.
         backend::spawn(
@@ -70,7 +111,7 @@ impl ConsoleView {
             |b| (b.query_history(), b.saved_queries()),
             |this: &mut Self, (history, saved), cx| {
                 this.history = history;
-                this.saved = saved;
+                this.saved.names = saved;
                 if let Some(first) = this.history.first().cloned() {
                     this.active_history = Some(first.id);
                     this.pending_text = Some(first.sql);
@@ -84,13 +125,20 @@ impl ConsoleView {
             outcome: None,
             waiting: 0,
             tab: Tab::Result,
+            plan: None,
+            explaining: None,
             history: vec![],
-            saved: vec![],
+            saved: saved::Saved::new(window, cx),
             active_history: None,
             clearing: false,
             history_scroll: UniformListScrollHandle::new(),
             pending_text: None,
-            connection: String::new(),
+            connections: vec![],
+            followed: String::new(),
+            picked: None,
+            picking: false,
+            picker_closed: None,
+            ran_on: String::new(),
             rows_scroll: UniformListScrollHandle::new(),
         }
     }
@@ -98,6 +146,7 @@ impl ConsoleView {
     /// Put `sql` in the editor and run it.
     pub fn load_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_text = None;
+        self.leave_saved(cx);
         self.set_text(sql, window, cx);
         self.active_history = self.history.iter().find(|h| h.sql == sql).map(|h| h.id.clone());
         self.run(cx);
@@ -114,18 +163,25 @@ impl ConsoleView {
         self.run_sql(sql, cx);
     }
 
-    /// The connection the next statements run on (empty: the default).
+    /// The connection the next statements run on: the one picked, else the
+    /// one of the last table opened, else the first saved one. Empty only
+    /// while the connections load.
     pub fn connection(&self) -> &str {
-        &self.connection
+        match &self.picked {
+            Some(name) => name,
+            None if self.followed.is_empty() => self.connections.first().map_or("", |(name, _)| name),
+            None => &self.followed,
+        }
     }
 
     /// Ask the server to stop the running statement. The run then ends with
     /// Postgres's cancel error, like any failed statement.
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if !self.running {
-            return;
-        }
-        let connection = self.connection.clone();
+        let connection = match &self.explaining {
+            _ if self.running => self.ran_on.clone(),
+            Some(asked) => asked.connection.clone(),
+            None => return,
+        };
         backend::spawn(cx, move |b| b.cancel_query(&connection), |_this: &mut Self, result, _cx| {
             if let Err(e) = result {
                 tracing::warn!("couldn't cancel the statement: {e:#}");
@@ -133,16 +189,131 @@ impl ConsoleView {
         });
     }
 
-    /// Run the next statements on `connection`.
-    pub fn set_connection(&mut self, connection: String) {
-        self.connection = connection;
+    /// The saved connections to choose from.
+    pub fn set_connections(&mut self, connections: Vec<(String, Environment)>, cx: &mut Context<Self>) {
+        self.connections = connections;
+        cx.notify();
+    }
+
+    /// A table of `connection` was opened: run the next statements there,
+    /// unless a connection was picked by hand.
+    pub fn follow(&mut self, connection: String, cx: &mut Context<Self>) {
+        self.followed = connection;
+        cx.notify();
+    }
+
+    /// Whether it has a connection to follow yet.
+    pub fn follows(&self) -> bool {
+        !self.followed.is_empty()
+    }
+
+    /// Run the next statements on `connection` whatever table is opened, or
+    /// (`None`) go back to following the open table.
+    fn pick(&mut self, connection: Option<String>, cx: &mut Context<Self>) {
+        self.picked = connection;
+        self.picking = false;
+        cx.notify();
+    }
+
+    pub fn rename_connection(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        for name in [Some(&mut self.followed), self.picked.as_mut(), Some(&mut self.ran_on)].into_iter().flatten() {
+            if name == old {
+                *name = new.to_string();
+            }
+        }
+        for (name, _) in &mut self.connections {
+            if name == old {
+                *name = new.to_string();
+            }
+        }
+        for asked in self.plan.as_mut().map(|(asked, _)| asked).into_iter().chain(self.explaining.as_mut()) {
+            if asked.connection == old {
+                asked.connection = new.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn forget_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.connections.retain(|(n, _)| n != name);
+        if self.followed == name {
+            self.followed.clear();
+        }
+        if self.picked.as_deref() == Some(name) {
+            self.picked = None;
+        }
+        cx.notify();
+    }
+
+    /// A statement is being timed: it runs, like one from the editor.
+    fn measuring(&self) -> bool {
+        self.explaining.as_ref().is_some_and(|asked| asked.measure)
+    }
+
+    /// Whether `asked` is for what the editor holds, on the connection
+    /// selected.
+    fn is_current(&self, asked: &PlanRequest, cx: &App) -> bool {
+        asked.connection == self.connection() && asked.sql == self.editor.read(cx).value().trim()
+    }
+
+    fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        // Estimating runs nothing: no need to be asked. Measuring does.
+        let known = self.explaining.as_ref().or(self.plan.as_ref().map(|(asked, _)| asked));
+        if tab == Tab::Plan && !self.running && !known.is_some_and(|asked| self.is_current(asked, cx)) {
+            self.estimate(cx);
+        }
+        cx.notify();
+    }
+
+    /// Ask for the estimated plan of what is in the editor.
+    fn estimate(&mut self, cx: &mut Context<Self>) {
+        let sql = self.editor.read(cx).value().trim().to_string();
+        if sql.is_empty() {
+            self.plan = None;
+            return cx.notify();
+        }
+        self.explain(PlanRequest { sql, connection: self.connection().to_string(), measure: false }, cx);
+    }
+
+    /// Run the statement whose plan is shown, to time its steps.
+    fn measure(&mut self, cx: &mut Context<Self>) {
+        if let Some((asked, _)) = &self.plan {
+            self.explain(PlanRequest { measure: true, ..asked.clone() }, cx);
+        }
+    }
+
+    fn explain(&mut self, asked: PlanRequest, cx: &mut Context<Self>) {
+        // One statement at a time, so that "Cancel" stops the right one.
+        if self.running || self.measuring() {
+            return;
+        }
+        self.explaining = Some(asked.clone());
+        cx.notify();
+        let ask = {
+            let asked = asked.clone();
+            move |b: &dyn Backend| b.explain(&asked.connection, &asked.sql, asked.measure)
+        };
+        backend::spawn(cx, ask, move |this: &mut Self, result, cx| {
+            // Renaming its connection changes the request kept, not this one.
+            let same = |now: &PlanRequest| (&now.sql, now.measure) == (&asked.sql, asked.measure);
+            // Another was asked for since: its answer is on the way.
+            let Some(asked) = this.explaining.take_if(|now| same(now)) else { return };
+            let outcome = result.unwrap_or_else(|e| PlanOutcome::Failed(failure(format!("{e:#}"))));
+            this.plan = Some((asked, outcome));
+            cx.notify();
+        });
     }
 
     fn run_sql(&mut self, sql: String, cx: &mut Context<Self>) {
+        if self.measuring() {
+            return;
+        }
         self.running = true;
         self.tab = Tab::Result;
         cx.notify();
-        let connection = self.connection.clone();
+        let connection = self.connection().to_string();
+        self.ran_on = connection.clone();
         let run = move |b: &dyn Backend| {
             let result = b.run_sql(&connection, &sql);
             (result, b.query_history(), sql)
@@ -157,13 +328,7 @@ impl ConsoleView {
             }
             this.outcome = Some(result.unwrap_or_else(|e| {
                 // A transport error (connection lost…) shows like a server error.
-                QueryOutcome::Failed(QueryError {
-                    message: format!("{e:#}"),
-                    line: None,
-                    context: String::new(),
-                    suggestion: None,
-                    elapsed_ms: 0,
-                })
+                QueryOutcome::Failed(failure(format!("{e:#}")))
             }));
             if let Some(QueryOutcome::Intercepted { draft, .. }) = &this.outcome
                 && draft.changed_rows() > 0
@@ -171,6 +336,10 @@ impl ConsoleView {
                 cx.emit(ConsoleEvent::Drafted(draft.clone()));
             }
             this.rows_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            if this.tab == Tab::Plan {
+                // Opened while the statement ran.
+                this.show_tab(Tab::Plan, cx);
+            }
             cx.notify();
         });
     }
@@ -180,10 +349,12 @@ impl ConsoleView {
         self.clearing = false;
     }
 
-    /// Read the history again: its times are relative to now.
+    /// Read the history again, its times are relative to now, and the saved
+    /// queries: their folder is open to other tools.
     pub fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        backend::spawn(cx, |b| b.query_history(), |this: &mut Self, history, cx| {
+        backend::spawn(cx, |b| (b.query_history(), b.saved_queries()), |this: &mut Self, (history, saved), cx| {
             this.set_history(history);
+            this.saved.names = saved;
             cx.notify();
         });
     }
@@ -192,13 +363,7 @@ impl ConsoleView {
         backend::spawn(cx, |b| (b.clear_history(), b.query_history()), |this: &mut Self, (result, history), cx| {
             this.set_history(history);
             if let Err(e) = result {
-                this.outcome = Some(QueryOutcome::Failed(QueryError {
-                    message: format!("The history couldn't be cleared: {e:#}"),
-                    line: None,
-                    context: String::new(),
-                    suggestion: None,
-                    elapsed_ms: 0,
-                }));
+                this.outcome = Some(QueryOutcome::Failed(failure(format!("The history couldn't be cleared: {e:#}"))));
             }
             cx.notify();
         });
@@ -213,13 +378,7 @@ impl ConsoleView {
 
     /// The last write couldn't join the drafts of its table: say why instead.
     pub fn draft_refused(&mut self, why: String, cx: &mut Context<Self>) {
-        self.outcome = Some(QueryOutcome::Failed(QueryError {
-            message: why,
-            line: None,
-            context: String::new(),
-            suggestion: None,
-            elapsed_ms: 0,
-        }));
+        self.outcome = Some(QueryOutcome::Failed(failure(why)));
         cx.notify();
     }
 
@@ -246,6 +405,78 @@ impl ConsoleView {
     }
 
     // ------------------------------------------------------------ rendering
+
+    /// The connection statements run on, in the color of its environment, and
+    /// the list to pick another.
+    fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.connection().to_string();
+        let environment = self.connections.iter().find(|(name, _)| *name == current).map(|(_, env)| *env);
+        let color = environment.map_or(FAINT, env_color);
+        let name = if current.is_empty() { "No connection".to_string() } else { current.clone() };
+        let about = if self.picked.is_some() { "Statements run here, whatever table is open" } else { "Statements run on the connection of the open table" };
+        div()
+            .relative()
+            .min_w_0()
+            .child(
+                div()
+                    .id("console-connection")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .bg(ca(color << 8 | 0x17))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ca(color << 8 | 0x2B)))
+                    .text_size(px(12.5))
+                    .child(led(color, 7.))
+                    .child(div().min_w_0().max_w(px(220.)).truncate().text_color(c(STRONG)).child(name))
+                    .children(environment.map(|env| div().flex_none().text_size(px(11.5)).text_color(c(color)).child(env.label())))
+                    .child(icon(IconName::ChevronsUpDown, 12., DIM))
+                    .tooltip(tip(about))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let just_closed = this.picker_closed.take().is_some_and(|at| at.elapsed() < Duration::from_millis(300));
+                        this.picking = !this.picking && !just_closed;
+                        cx.notify();
+                    })),
+            )
+            .when(self.picking, |d| {
+                let rows = self.connections.iter().map(|(name, env)| {
+                    let picked = name.clone();
+                    menu_row(SharedString::from(format!("console-on-{name}")), *name == current)
+                        .test_support()
+                        .child(led(env_color(*env), 7.))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).child(env.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick(Some(picked.clone()), cx)))
+                });
+                let panel = popover()
+                    .w(px(260.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.picking = false;
+                        this.picker_closed = Some(Instant::now());
+                        cx.notify();
+                    }))
+                    .child(lab("Run on").px(px(8.)).pt(px(5.)).pb(px(4.)))
+                    .child(div().id("console-connections").max_h(px(330.)).overflow_y_scrollbar().children(rows).when(self.picked.is_some(), |d| {
+                        d.child(div().my(px(4.)).h(px(1.)).bg(c(DIVIDER))).child(
+                            menu_row("console-follow", false)
+                                .test_support()
+                                .child("Follow the open table")
+                                .on_click(cx.listener(|this, _, _, cx| this.pick(None, cx))),
+                        )
+                    }));
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(30.))
+                        .left_0()
+                        .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(appear(panel, "console-picker"))).with_priority(1)),
+                )
+            })
+    }
 
     /// The result grid. Only the rows in view are built (up to 1,000 rows
     /// can come back), and each cell shows a bounded preview of its value.
@@ -305,38 +536,51 @@ impl ConsoleView {
             .into_any_element()
     }
 
-    fn render_plan(&self, rs: &ResultSet) -> AnyElement {
-        div()
-            .px(px(PAD))
-            .py(px(14.))
+    /// The plan of the statement in the editor: how it was obtained and what
+    /// to do next, then its steps.
+    fn render_plan(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some((asked, outcome)) = &self.plan else {
+            return div()
+                .pt(px(48.))
+                .child(empty_state(IconName::SquareTerminal, "No plan yet", "Write a query: its plan shows here, without running it."))
+                .into_any_element();
+        };
+        let current = self.is_current(asked, cx);
+        let plan = match outcome {
+            PlanOutcome::Plan(plan) => Some(plan),
+            _ => None,
+        };
+        let about = match plan.map(|p| p.timing) {
+            _ if !current => "The statement or its connection changed since.".to_string(),
+            Some(Some(t)) => format!("Measured by running it in full, read-only: {} ms, and {} ms to plan it.", millis(t.execution_ms), millis(t.planning_ms)),
+            Some(None) => "Estimated by Postgres: nothing was run.".to_string(),
+            None => String::new(),
+        };
+        let action = if !current || matches!(outcome, PlanOutcome::Failed(_)) {
+            Some(small_btn("plan-again", "Explain again", false).test_support().on_click(cx.listener(|this, _, _, cx| this.estimate(cx))))
+        } else {
+            plan.map(|p| {
+                small_btn("plan-measure", if p.timing.is_some() { "Measure again" } else { "Measure" }, false)
+                    .test_support()
+                    .tooltip(tip("Run the whole statement, read-only, to time each step"))
+                    .on_click(cx.listener(|this, _, _, cx| this.measure(cx)))
+            })
+        };
+        let bar = div()
             .flex()
-            .flex_col()
-            .gap(px(2.))
-            .font_family(mono())
-            .text_size(px(12.))
-            .children(rs.plan.iter().enumerate().map(|(i, n)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(30.))
-                    .pl(px(i as f32 * 22.))
-                    .when(i > 0, |d| d.child(icon(IconName::CornerDownRight, 13., FAINT)))
-                    .child(div().text_color(c(BRIGHT)).child(n.node.clone()))
-                    .child(div().text_color(c(SUBTLE)).child(n.detail.clone()))
-                    .child(
-                        div()
-                            .ml_auto()
-                            .text_color(c(if n.costly { YELLOW } else { SUBTLE }))
-                            .child(format!("{} ms", n.time_ms)),
-                    )
-            }))
-            .children(
-                rs.plan_note
-                    .clone()
-                    .map(|note| div().mt(px(10.)).font_family(sans()).child(text(note, 12., MUTED))),
-            )
-            .into_any_element()
+            .items_center()
+            .gap(px(10.))
+            .min_h(px(28.))
+            .px(px(PAD))
+            .pt(px(10.))
+            .child(text(about, 12., MUTED).flex_1().min_w_0())
+            .children(action);
+        let body = match outcome {
+            PlanOutcome::Plan(plan) => plan_steps(plan).into_any_element(),
+            PlanOutcome::Unavailable(why) => div().pt(px(36.)).child(empty_state(IconName::SquareTerminal, "No plan to show", why.clone())).into_any_element(),
+            PlanOutcome::Failed(e) => self.render_error(e, cx),
+        };
+        div().child(bar).child(div().when(!current, |d| d.opacity(0.6)).child(body)).into_any_element()
     }
 
     fn render_error(&self, e: &QueryError, cx: &mut Context<Self>) -> AnyElement {
@@ -442,7 +686,7 @@ impl ConsoleView {
 
     fn render_results(&self, cx: &mut Context<Self>) -> AnyElement {
         let mut results = div().id("results").flex_1().min_h_0().overflow_scrollbar();
-        if self.running {
+        if self.running || (self.tab == Tab::Plan && self.explaining.is_some()) {
             return results
                 .child(div().px(px(PAD)).py(px(16.)).flex().flex_col().gap(px(10.)).children(
                     [60., 85., 72., 90., 55., 80.].into_iter().map(|w| {
@@ -450,6 +694,10 @@ impl ConsoleView {
                     }),
                 ))
                 .into_any_element();
+        }
+        if self.tab == Tab::Plan {
+            // Steps shrink to the width there is: only down.
+            return div().id("results").flex_1().min_h_0().overflow_y_scrollbar().child(self.render_plan(cx)).into_any_element();
         }
         let Some(outcome) = &self.outcome else {
             return results
@@ -471,11 +719,10 @@ impl ConsoleView {
                     .text_color(c(MUTED))
                     .child(o.messages()),
             ),
-            (Tab::Result, QueryOutcome::Rows(rs)) => {
+            (_, QueryOutcome::Rows(rs)) => {
                 // The grid scrolls itself, rows virtualized.
                 return div().id("results").flex_1().min_h_0().child(self.render_rows(rs, cx)).into_any_element();
             }
-            (Tab::Plan, QueryOutcome::Rows(rs)) => results.child(self.render_plan(rs)),
             (_, QueryOutcome::Failed(e)) => results.child(self.render_error(e, cx)),
             (_, QueryOutcome::Intercepted { table, draft, .. }) => {
                 // Never sideways: a long message wraps instead of pushing the
@@ -528,7 +775,7 @@ impl ConsoleView {
             } else {
                 div().id("history-rows").flex_1().min_h_0().vertical_scrollbar(&self.history_scroll).child(list).into_any_element()
             })
-            .when(!self.saved.is_empty(), |el| el.child(self.render_saved()))
+            .child(self.render_saved(cx))
     }
 
     /// One statement of the history: its first line, then where it ran, when
@@ -566,6 +813,7 @@ impl ConsoleView {
                     // The connection stays the console's own: running there
                     // what ran elsewhere is for the user to choose.
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.leave_saved(cx);
                         this.set_text(&h.sql, window, cx);
                         this.active_history = Some(h.id.clone());
                         cx.notify();
@@ -573,36 +821,29 @@ impl ConsoleView {
             )
             .into_any_element()
     }
-
-    fn render_saved(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap(px(2.))
-            .child(div().px(px(8.)).pt(px(8.)).pb(px(4.)).child(lab("Saved")))
-            .children(self.saved.iter().map(|name| {
-                div()
-                    .id(SharedString::from(format!("saved-{name}")))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(c(CELL))
-                    .hover(|s| s.bg(c(ITEM_HOVER)))
-                    .child(name.clone())
-            }))
-    }
 }
 
 impl CommandTarget for ConsoleView {
-    fn handle_command(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn handle_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match command {
             Command::Submit => {
                 self.run(cx);
                 true
             }
+            Command::Apply => {
+                self.save_query(window, cx);
+                true
+            }
+            Command::SaveAs => {
+                self.save_query_as(window, cx);
+                true
+            }
+            Command::Dismiss if self.picking => {
+                self.picking = false;
+                cx.notify();
+                true
+            }
+            Command::Dismiss => self.dismiss_saved(window, cx),
             _ => false,
         }
     }
@@ -618,18 +859,31 @@ impl Render for ConsoleView {
             self.set_text(&sql, window, cx);
         }
         let summary = if self.running {
+            "Running…".to_string()
+        } else if self.measuring() {
+            "Measuring…".to_string()
+        } else if self.tab == Tab::Plan {
+            // It sums up the result, not the plan.
             String::new()
         } else {
-            self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default()
+            let summary = self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default();
+            // These rows aren't from the connection the header now names.
+            if self.outcome.is_some() && !self.ran_on.is_empty() && self.ran_on != self.connection() {
+                format!("From {} · {summary}", self.ran_on)
+            } else {
+                summary
+            }
         };
 
-        let on = if self.connection.is_empty() { "the default connection".to_string() } else { self.connection.clone() };
         let header = pane_header()
             .pr(px(10.))
-            .child(screen_title(format!("on {on}"), "SQL console"))
+            .gap(px(8.))
+            .child(heading("SQL console", 14.).flex_none())
+            .child(self.render_picker(cx))
             .child(div().flex_1())
+            .child(btn("save-query", "Save").tooltip("⌘S").on_click(cx.listener(|this, _, window, cx| this.save_query(window, cx))))
             .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
-            .child(if self.running {
+            .child(if self.running || self.measuring() {
                 btn("cancel-query", "Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
             } else {
                 btn_primary("run", "Run").icon(IconName::Play).tooltip("⌘↵").on_click(cx.listener(|this, _, _, cx| this.run(cx)))
@@ -646,13 +900,14 @@ impl Render for ConsoleView {
             .border_color(c(DIVIDER))
             .child(seg_group().children([(Tab::Result, "Result"), (Tab::Plan, "Query plan"), (Tab::Messages, "Messages")].into_iter().map(
                 |(tab, label)| {
-                    seg(label, label, self.tab == tab).h(px(22.)).text_size(px(12.)).on_click(cx.listener(move |this, _, _, cx| {
-                        this.tab = tab;
-                        cx.notify();
-                    }))
+                    seg(label, label, self.tab == tab)
+                        .test_support()
+                        .h(px(22.))
+                        .text_size(px(12.))
+                        .on_click(cx.listener(move |this, _, _, cx| this.show_tab(tab, cx)))
                 },
             )))
-            .child(text(if self.running { "Running…".into() } else { summary }, 12., SUBTLE).ml_auto().min_w_0().truncate());
+            .child(text(summary, 12., SUBTLE).ml_auto().min_w_0().truncate());
 
         div()
             .size_full()
@@ -684,6 +939,79 @@ impl Render for ConsoleView {
                     .child(pane().w(px(248.)).flex_none().h_full().child(self.render_history(cx))),
             )
     }
+}
+
+/// An error that doesn't come from the statement's text.
+fn failure(message: String) -> QueryError {
+    QueryError { message, line: None, context: String::new(), suggestion: None, elapsed_ms: 0 }
+}
+
+/// Milliseconds, more precise the shorter: `0.31`, `12.4`, `1,204`.
+fn millis(ms: f64) -> String {
+    match ms {
+        ms if ms < 10. => format!("{ms:.2}"),
+        ms if ms < 100. => format!("{ms:.1}"),
+        ms => thousands(ms.round() as u64),
+    }
+}
+
+/// The steps of a plan, indented under the one they feed, with the rows they
+/// give and their share of the work.
+fn plan_steps(plan: &QueryPlan) -> Div {
+    let measured = plan.timing.is_some();
+    let rows = |n: f64| thousands(n.round() as u64);
+    let cell = |w: f32| div().w(px(w)).flex_none().flex().justify_end();
+    let head = div()
+        .flex()
+        .items_center()
+        .gap(px(12.))
+        .h(px(26.))
+        .child(lab("Step").flex_1())
+        .child(cell(100.).child(lab(if measured { "Rows" } else { "Rows, est." })))
+        .when(measured, |d| d.child(cell(100.).child(lab("Expected"))))
+        .child(cell(120.).child(lab(if measured { "Time" } else { "Cost" })));
+    div()
+        .px(px(PAD))
+        .pb(px(14.))
+        .child(head)
+        .children(plan.nodes.iter().enumerate().map(|(i, n)| {
+            let percent = (n.share * 100.).round();
+            let color = if n.costly { YELLOW } else { SUBTLE };
+            div()
+                .id(("plan-step", i))
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .h(px(30.))
+                .border_t_1()
+                .border_color(c(ROWLINE))
+                .font_family(mono())
+                .text_size(px(12.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        // Past some depth the names would have no room left.
+                        .pl(px(n.depth.min(12) as f32 * 16.))
+                        .when(n.depth > 0, |d| d.child(icon(IconName::CornerDownRight, 13., FAINT)))
+                        .child(div().flex_none().text_color(c(BRIGHT)).child(n.node.clone()))
+                        .child(div().min_w_0().truncate().text_color(c(SUBTLE)).child(cell_preview(&n.detail))),
+                )
+                .child(cell(100.).text_color(c(CELL)).child(rows(n.actual_rows.unwrap_or(n.estimated_rows))))
+                .when(measured, |d| d.child(cell(100.).text_color(c(SUBTLE)).child(rows(n.estimated_rows))))
+                .child(
+                    cell(120.)
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().w(px(60.)).h(px(4.)).rounded_full().bg(c(ITEM_HOVER)).child(div().h_full().rounded_full().w(relative(n.share as f32)).bg(c(color))))
+                        .child(div().w(px(40.)).flex().justify_end().text_color(c(color)).child(format!("{percent}%"))),
+                )
+                .when(!n.detail.is_empty(), |d| d.tooltip(tip(n.detail.clone())))
+        }))
+        .children(plan.notes.iter().map(|note| div().mt(px(10.)).child(text(note.clone(), 12., MUTED))))
 }
 
 fn result_width(c: &Column) -> f32 {
@@ -725,11 +1053,15 @@ fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{AnyWindowHandle, AppContext, Context, Entity, SharedString, TestAppContext, Window, WindowBounds, WindowOptions, px, size};
 
     // Not `*`: it would bring gpui's own `test` attribute.
     use super::ConsoleView;
+    use crate::app::keymap::Command;
+    use crate::views::CommandTarget;
     use crate::backend::{self, MockBackend};
+    use strata_core::connection::Environment;
+    use strata_core::plan::PlanOutcome;
 
     fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConsoleView>) {
         let opened = cx.update(|cx| {
@@ -773,7 +1105,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |v, cx| {
-                v.set_connection("staging".into());
+                v.follow("staging".into(), cx);
                 v.load_and_run("SELECT 42", window, cx);
             })
         })
@@ -797,5 +1129,193 @@ mod tests {
         click(window, "clear-confirm", cx);
         assert_eq!(view.read_with(cx, |v, _| v.history.len()), 0);
         assert!(text(cx).starts_with("SELECT id, email"), "the editor keeps its text");
+    }
+
+    #[gpui_kit::test]
+    fn a_picked_connection_stays_until_it_is_let_go(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        let on = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.connection().to_string());
+        let follow = |name: &str, cx: &mut TestAppContext| view.update(cx, |v, cx| v.follow(name.into(), cx));
+        let saved = [("localhost", Environment::Local), ("staging", Environment::Staging), ("prod-eu", Environment::Prod)];
+        view.update(cx, |v, cx| v.set_connections(saved.map(|(n, e)| (n.to_string(), e)).into(), cx));
+        assert_eq!(on(cx), "localhost", "the first one, until a table is opened");
+        follow("staging", cx);
+        assert_eq!(on(cx), "staging");
+
+        // The button opens the list, and closes it.
+        let listed = |cx: &mut TestAppContext| cx.update_window(window, |_, window, _| window.try_find("console-on-prod-eu").is_some()).unwrap();
+        click(window, "console-connection", cx);
+        assert!(listed(cx));
+        click(window, "console-connection", cx);
+        assert!(!listed(cx));
+
+        click(window, "console-connection", cx);
+        assert!(listed(cx));
+        click(window, "console-on-prod-eu", cx);
+        assert!(!listed(cx));
+        follow("localhost", cx);
+        assert_eq!(on(cx), "prod-eu", "opening a table doesn't change it");
+        cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| v.load_and_run("SELECT 42", window, cx))).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!((v.history[0].connection.as_str(), v.ran_on.as_str()), ("prod-eu", "prod-eu")));
+
+        view.update(cx, |v, cx| v.rename_connection("prod-eu", "prod", cx));
+        assert_eq!(on(cx), "prod");
+
+        click(window, "console-connection", cx);
+        click(window, "console-follow", cx);
+        assert_eq!(on(cx), "localhost", "the table opened meanwhile");
+
+        view.update(cx, |v, cx| v.pick(Some("prod".into()), cx));
+        view.update(cx, |v, cx| v.forget_connection("prod", cx));
+        assert_eq!(on(cx), "localhost");
+    }
+
+    #[gpui_kit::test]
+    fn a_plan_is_estimated_then_measured_on_request(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        // (measured, for the text in the editor)
+        let shown = |cx: &mut TestAppContext| {
+            view.read_with(cx, |v, cx| {
+                let (asked, PlanOutcome::Plan(plan)) = v.plan.as_ref()? else { return None };
+                assert_eq!(asked.measure, plan.timing.is_some());
+                Some((asked.measure, v.is_current(asked, cx)))
+            })
+        };
+        let there = |id: &'static str, cx: &mut TestAppContext| cx.update_window(window, |_, window, _| window.try_find(id).is_some()).unwrap();
+        let type_in = |sql: &str, cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| v.set_text(sql, window, cx))).unwrap();
+            cx.run_until_parked();
+            draw(window, cx);
+        };
+        draw(window, cx);
+        let before = view.read_with(cx, |v, _| v.history.len());
+
+        click(window, "Query plan", cx);
+        assert_eq!(shown(cx), Some((false, true)));
+        view.read_with(cx, |v, _| assert!(v.outcome.is_none() && v.history.len() == before, "nothing ran"));
+        click(window, "plan-measure", cx);
+        assert_eq!(shown(cx), Some((true, true)));
+
+        // Another text: the plan says so, and isn't measured by mistake.
+        type_in("SELECT 42", cx);
+        assert_eq!(shown(cx), Some((true, false)));
+        assert!(there("plan-again", cx) && !there("plan-measure", cx));
+        click(window, "plan-again", cx);
+        assert_eq!(shown(cx), Some((false, true)), "never measured without being asked");
+
+        // So does another connection.
+        view.update(cx, |v, cx| v.pick(Some("prod-eu".into()), cx));
+        assert_eq!(shown(cx), Some((false, false)));
+        click(window, "Query plan", cx);
+        view.read_with(cx, |v, _| assert_eq!(v.plan.as_ref().unwrap().0.connection, "prod-eu"));
+        view.update(cx, |v, cx| v.rename_connection("prod-eu", "prod", cx));
+        assert_eq!(shown(cx), Some((false, true)));
+
+        type_in("DELETE FROM users", cx);
+        click(window, "plan-again", cx);
+        view.read_with(cx, |v, _| assert!(matches!(v.plan, Some((_, PlanOutcome::Unavailable(_))))));
+        assert!(!there("plan-measure", cx) && !there("plan-again", cx));
+    }
+
+    #[gpui_kit::test]
+    fn nothing_else_runs_while_a_plan_is_measured(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        click(window, "Query plan", cx);
+        view.update(cx, |v, cx| {
+            v.measure(cx);
+            assert!(v.measuring());
+            v.run(cx);
+            assert!(!v.running);
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert!(!v.measuring() && v.plan.as_ref().unwrap().0.measure));
+    }
+
+    #[gpui_kit::test]
+    fn queries_are_saved_opened_and_keep_their_edits(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        let names = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.saved.names.clone());
+        let opened = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.saved.opened.as_ref().map(|o| o.name.clone()));
+        let text = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.editor.read(cx).value().to_string());
+        let there = |id: &'static str, cx: &mut TestAppContext| cx.update_window(window, |_, window, _| window.try_find(id).is_some()).unwrap();
+        let act = |f: &dyn Fn(&mut ConsoleView, &mut Window, &mut Context<ConsoleView>), cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| f(v, window, cx))).unwrap();
+            cx.run_until_parked();
+            draw(window, cx);
+        };
+        let press = |command: Command, cx: &mut TestAppContext| act(&|v, window, cx| assert!(v.handle_command(command, window, cx)), cx);
+        let type_in = |sql: &str, cx: &mut TestAppContext| act(&|v, window, cx| v.set_text(sql, window, cx), cx);
+        let name_it = |name: &str, cx: &mut TestAppContext| {
+            act(&|v, window, cx| v.saved.name_input.update(cx, |i, cx| i.set_value(name.to_string(), window, cx)), cx);
+            press(Command::Apply, cx);
+        };
+        draw(window, cx);
+        assert_eq!(names(cx), ["inactive_users", "mrr_by_month"]);
+
+        // A new one asks for a name, which must be free.
+        click(window, "new-query", cx);
+        assert_eq!(text(cx), "");
+        type_in("SELECT 1", cx);
+        press(Command::Apply, cx);
+        name_it("mrr_by_month", cx);
+        assert!(view.read_with(cx, |v, _| v.saved.error.is_some() && v.saved.naming.is_some()));
+        name_it("one.sql", cx);
+        assert_eq!((names(cx).len(), opened(cx).as_deref()), (3, Some("one")));
+        assert!(!there("edited-one", cx));
+
+        // Left for another text, its edits wait for it.
+        type_in("SELECT 11", cx);
+        assert!(there("edited-one", cx));
+        click(window, "saved-inactive_users", cx);
+        assert!(text(cx).starts_with("SELECT id, email") && there("edited-one", cx));
+        click(window, "hist-typo", cx);
+        assert_eq!(opened(cx), None, "the history isn't a saved query");
+        click(window, "saved-one", cx);
+        assert_eq!(text(cx), "SELECT 11");
+        press(Command::Apply, cx);
+        assert!(!there("edited-one", cx));
+        let stored = |name: &str, cx: &mut TestAppContext| cx.update(|cx| backend::get(cx).read_query(name)).ok();
+        assert_eq!(stored("one", cx).as_deref(), Some("SELECT 11"));
+
+        // Changed by something else: kept, and ours goes under another name.
+        cx.update(|cx| backend::get(cx).save_query("one", "elsewhere", Some("SELECT 11"))).unwrap();
+        type_in("SELECT 12", cx);
+        press(Command::Apply, cx);
+        assert_eq!(stored("one", cx).as_deref(), Some("elsewhere"));
+        press(Command::Apply, cx);
+        assert_eq!((opened(cx).as_deref(), stored("one 2", cx).as_deref()), (Some("one 2"), Some("SELECT 12")));
+
+        // Renaming follows it; Esc backs out of a rename.
+        click(window, "rename-one 2", cx);
+        press(Command::Dismiss, cx);
+        assert!(view.read_with(cx, |v, _| v.saved.naming.is_none()));
+        click(window, "rename-one 2", cx);
+        name_it("two", cx);
+        assert_eq!(opened(cx).as_deref(), Some("two"));
+
+        // Deleting asks first, and leaves the text in the editor.
+        click(window, "delete-two", cx);
+        click(window, "delete-cancel", cx);
+        assert!(names(cx).contains(&"two".to_string()));
+        click(window, "delete-two", cx);
+        click(window, "delete-confirm", cx);
+        assert_eq!((names(cx).len(), opened(cx), text(cx).as_str()), (3, None, "SELECT 12"));
+    }
+
+    #[gpui_kit::test]
+    fn cancel_goes_where_the_statement_runs(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        view.update(cx, |v, cx| v.follow("staging".into(), cx));
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.load_and_run("SELECT 42", window, cx);
+                v.pick(Some("prod-eu".into()), cx);
+                assert!(v.running);
+                assert_eq!((v.connection(), v.ran_on.as_str()), ("prod-eu", "staging"));
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 }

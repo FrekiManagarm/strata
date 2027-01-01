@@ -116,7 +116,7 @@ impl Workspace {
 
         if let Some(first) = data.read(cx).current_table().cloned() {
             navigator.update(cx, |s, cx| s.set_current_table(&first, cx));
-            console.update(cx, |v, _| v.set_connection(first.connection.clone()));
+            console.update(cx, |v, cx| v.follow(first.connection.clone(), cx));
         }
 
         let focus = cx.focus_handle();
@@ -303,7 +303,7 @@ impl Workspace {
             Some((table, vector)) if !stays => self.open_table(table, vector, window, cx),
             _ => {
                 self.set_welcome(false, cx);
-                self.console.update(cx, |v, _| v.set_connection(there.connection.clone()));
+                self.console.update(cx, |v, cx| v.follow(there.connection.clone(), cx));
                 if let Some(t) = self.data.read(cx).current_table().cloned().filter(|_| stays) {
                     self.navigator.update(cx, |s, cx| s.set_current_table(&t, cx));
                 }
@@ -491,15 +491,15 @@ impl Workspace {
                 if !empty && std::mem::take(&mut self.dev_split) {
                     self.data.update(cx, |v, cx| v.handle_command(Command::ToggleSplit, window, cx));
                 }
-                // The console starts on the navigator's connection.
-                if self.console.read(cx).connection().is_empty()
-                    && let Some(connection) = self.navigator.read(cx).connection()
-                {
-                    self.console.update(cx, |v, cx| {
-                        v.set_connection(connection);
-                        cx.notify();
-                    });
-                }
+                let here = self.navigator.read(cx).connection();
+                let saved = catalog::connections(&catalog).iter().map(|e| (e.name().to_string(), e.environment)).collect();
+                self.console.update(cx, |v, cx| {
+                    v.set_connections(saved, cx);
+                    // It starts on the navigator's connection.
+                    if let Some(here) = here.filter(|_| !v.follows()) {
+                        v.follow(here, cx);
+                    }
+                });
                 self.remember_place(cx);
                 let channels = self.channel_names(cx);
                 self.welcome.update(cx, |w, cx| w.set_channels(channels.clone(), cx));
@@ -547,7 +547,7 @@ impl Workspace {
     fn open_table(&mut self, table: TableRef, vector: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.set_welcome(false, cx);
         let connection = table.connection.clone();
-        self.console.update(cx, |v, _| v.set_connection(connection));
+        self.console.update(cx, |v, cx| v.follow(connection, cx));
         if vector {
             self.vectors.update(cx, |v, cx| v.open_table(table, cx));
             self.navigate(Route::Vectors, cx);
@@ -640,7 +640,7 @@ impl Workspace {
             DataEvent::ConfirmApply => self.open_apply(window, cx),
             DataEvent::CurrentTable(table) => {
                 let connection = table.connection.clone();
-                self.console.update(cx, |v, _| v.set_connection(connection));
+                self.console.update(cx, |v, cx| v.follow(connection, cx));
                 self.navigator.update(cx, |s, cx| s.set_current_table(table, cx));
                 self.remember_place(cx);
             }
@@ -745,9 +745,7 @@ impl Workspace {
                 if let Some(old) = renamed_from {
                     self.data.update(cx, |v, cx| v.rename_connection(old, name, cx));
                     self.navigator.update(cx, |s, cx| s.rename_connection(old, name, cx));
-                    if self.console.read(cx).connection() == old {
-                        self.console.update(cx, |v, _| v.set_connection(name.clone()));
-                    }
+                    self.console.update(cx, |v, cx| v.rename_connection(old, name, cx));
                 }
                 self.navigator.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
@@ -756,10 +754,7 @@ impl Workspace {
                 self.close_overlay(window, cx);
                 self.data.update(cx, |v, cx| v.forget_connection(name, window, cx));
                 self.navigator.update(cx, |s, cx| s.forget_connection(name, cx));
-                if self.console.read(cx).connection() == name {
-                    // Back to the default connection.
-                    self.console.update(cx, |v, _| v.set_connection(String::new()));
-                }
+                self.console.update(cx, |v, cx| v.forget_connection(name, cx));
                 self.navigator.update(cx, |s, cx| s.reload(cx));
                 self.agents.update(cx, |a, cx| a.reload(cx));
             }

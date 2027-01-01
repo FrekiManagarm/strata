@@ -42,7 +42,7 @@ Strata sits between them and Postgres:
 <tr>
 <td><b>Agent review.</b> Each agent session shows its message and the exact rows it wants to delete or change.
 Pick which changes to keep, then apply or reject. Per-connection access: Off, Read or Draft (prod never goes past Read).</td>
-<td><b>SQL console.</b> Editor with highlighting, result grid, query plan and history.
+<td><b>SQL console.</b> Editor with highlighting, result grid, query plan, history and saved queries.
 Writes typed here are intercepted and turned into drafts.</td>
 </tr>
 <tr>
@@ -100,6 +100,8 @@ STRATA_BACKEND=mock cargo run
 
 Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
 What you run in the SQL console is kept next to it in `console_history.json`, as typed and not encrypted, readable by you only; **Clear** in the console removes it.
+Queries you save there are plain `.sql` files in the `queries` folder next to it, shared by every connection: open them in another
+editor or keep them in git.
 Paste a `postgres://` URL on the welcome screen or in New connection (<kbd>⌘N</kbd>). Strata finds the servers running on this
 machine from Docker and open local ports only; it never reads `.env` files.
 
@@ -126,7 +128,7 @@ Strata isn't running; it works as soon as you open Strata, without restarting th
 | <kbd>⌘P</kbd> | Filter the sidebar's tables |
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
-| <kbd>⌘S</kbd> | Apply pending changes |
+| <kbd>⌘S</kbd> | Apply pending changes, or save the query in the SQL console (<kbd>⌘⇧S</kbd>: under another name) |
 | <kbd>⌘I</kbd> | New row in the table |
 | <kbd>⌘D</kbd> | Duplicate the selected row |
 | <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any connection |

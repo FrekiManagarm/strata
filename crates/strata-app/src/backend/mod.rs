@@ -18,6 +18,7 @@ mod history;
 mod mock;
 pub(crate) mod pg;
 mod private_file;
+mod queries;
 mod sessions;
 mod store;
 
@@ -31,6 +32,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
+use strata_core::plan::PlanOutcome;
 use strata_core::query::{ColumnFilter, Sort, TableQuery};
 use strata_core::table::{Reference, RowKey, StoredRow, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
@@ -49,6 +51,15 @@ pub struct HistoryEntry {
     /// When it ran and how it went, e.g. `2 min ago · 6 rows · 14 ms`.
     pub detail: String,
     pub status: HistoryStatus,
+}
+
+/// How saving a query went.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SaveOutcome {
+    /// Under this name.
+    Saved(String),
+    /// Something else changed it since it was opened: left as it is.
+    ChangedOnDisk,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,6 +136,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Run one statement on `connection` (empty: the first saved one).
     /// Writes are intercepted and become drafts.
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome>;
+    /// The plan of a read on `connection`. Estimated unless `measure`: the
+    /// statement then runs in full, read-only.
+    fn explain(&self, connection: &str, sql: &str, measure: bool) -> Result<PlanOutcome>;
     /// Stop the statement running on `connection` (empty: the first saved
     /// one). The call waiting on it returns the server's cancel error.
     fn cancel_query(&self, _connection: &str) -> Result<()> {
@@ -133,7 +147,15 @@ pub trait Backend: Send + Sync + 'static {
     /// What ran from the console, newest first.
     fn query_history(&self) -> Vec<HistoryEntry>;
     fn clear_history(&self) -> Result<()>;
+    /// Names of the saved queries, shared by every connection.
     fn saved_queries(&self) -> Vec<String>;
+    fn read_query(&self, name: &str) -> Result<String>;
+    /// Save `sql` as `name`. `was` is what the query held when it was opened,
+    /// `None` for a new one: nothing else is ever overwritten.
+    fn save_query(&self, name: &str, sql: &str, was: Option<&str>) -> Result<SaveOutcome>;
+    /// Returns the name it now has (spaces and `.sql` left out).
+    fn rename_query(&self, from: &str, to: &str) -> Result<String>;
+    fn delete_query(&self, name: &str) -> Result<()>;
 
     // ---- connections
     /// Try `config` without saving it. Editing a saved connection with the
