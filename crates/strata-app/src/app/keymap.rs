@@ -16,8 +16,11 @@ pub enum Command {
     /// `Esc`: close the top overlay, else let the active view back out
     /// (cancel an edit, close a panel).
     Dismiss,
-    /// `⌘S`: apply pending changes (data viewer).
+    /// `⌘S`: apply pending changes (data viewer), save the query (console).
     Apply,
+    /// `⌘⇧S`: save the query under another name (console). Like `⌘S`
+    /// elsewhere.
+    SaveAs,
     /// `⌘↵`: the active view's main action (run query, review drafts, search).
     Submit,
     /// `⌘B`: show or hide the navigator.
@@ -51,6 +54,7 @@ pub fn command_for(keystroke: &Keystroke) -> Option<Command> {
         k if ctrl && k.len() == 1 && ("1"..="9").contains(&k) => Some(Command::Channel(k.parse::<usize>().ok()? - 1)),
         "k" if cmd => Some(Command::TogglePalette),
         "escape" => Some(Command::Dismiss),
+        "s" if cmd && keystroke.modifiers.shift => Some(Command::SaveAs),
         "s" if cmd => Some(Command::Apply),
         "enter" if cmd => Some(Command::Submit),
         "b" if cmd => Some(Command::ToggleNavigator),
@@ -78,6 +82,7 @@ mod tests {
         assert_eq!(key("ctrl-0"), None);
         assert_eq!(key("1"), None);
         assert_eq!(key("cmd-b"), Some(Command::ToggleNavigator));
+        assert_eq!((key("cmd-s"), key("cmd-shift-s")), (Some(Command::Apply), Some(Command::SaveAs)));
     }
 
     #[test]

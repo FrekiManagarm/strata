@@ -20,7 +20,7 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 ## 3. Console SQL
 
-- [ ] Requêtes sauvegardées (`saved_queries` renvoie `vec![]`).
+- [x] Requêtes sauvegardées : ⌘S écrit un fichier `.sql` dans le dossier `queries`, à côté de `connections.toml`.
 - [x] Sauvegarder l'historique des requêtes (`console_history.json`, 500 dernières).
 - [x] Sélecteur explicite de connexion, avec la couleur de l'environnement. Sans choix, la console suit la
       dernière table ouverte.

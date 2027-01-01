@@ -227,6 +227,11 @@ pub const MEASURED_PLAN: &str = r#"[{"Plan": {"Node Type": "Limit", "Total Cost"
       {"Node Type": "Seq Scan", "Relation Name": "users", "Alias": "users", "Filter": "(plan <> 'free'::plan_t)", "Total Cost": 36120.2, "Plan Rows": 101400, "Actual Total Time": 371.6, "Actual Rows": 98214, "Actual Loops": 1, "Rows Removed by Filter": 1101786}
     ]}]}]}, "Planning Time": 0.31, "Execution Time": 412.8}]"#;
 
+/// The saved queries: the first two statements of the history.
+pub fn queries() -> std::collections::BTreeMap<String, String> {
+    ["mrr_by_month", "inactive_users"].into_iter().map(String::from).zip(history().into_iter().map(|h| h.sql)).collect()
+}
+
 pub fn history() -> Vec<HistoryEntry> {
     let entry = |id: &str, title: &str, sql: &str, detail: &str, status| HistoryEntry {
         id: id.into(),

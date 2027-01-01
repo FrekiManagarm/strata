@@ -1,13 +1,17 @@
 //! SQL console: an editor, the result of the last statement (rows, query
-//! plan, server messages) and the query history.
+//! plan, server messages), the query history and the saved queries
+//! ([`saved`]).
 //!
 //! Statements go to [`crate::backend::Backend::run_sql`]. Writes never run
 //! from here: the backend intercepts them and turns them into a draft.
 
+mod saved;
+
+use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Editor, EditorState};
+use gpui_kit::component::input::{Editor, EditorState, InputEvent, InputState};
 use gpui_kit::component::scroll::ScrollableElement;
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -59,7 +63,7 @@ pub struct ConsoleView {
     /// The plan being asked for.
     explaining: Option<PlanRequest>,
     history: Vec<HistoryEntry>,
-    saved: Vec<String>,
+    saved: saved::Saved,
     /// History entry loaded in the editor, if the text was not edited since.
     active_history: Option<String>,
     /// Clearing the history asks first: it can't be undone.
@@ -92,9 +96,10 @@ impl EventEmitter<ConsoleEvent> for ConsoleView {}
 impl ConsoleView {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let editor = cx.new(|cx| EditorState::new(window, cx).language("sql").indent_guides(false));
-        // A plan shown says when it is no longer the one of this text.
+        // A plan shown says when it is no longer the one of this text, a saved
+        // query when it has edits.
         cx.observe(&editor, |this: &mut Self, _, cx| {
-            if this.tab == Tab::Plan {
+            if this.tab == Tab::Plan || this.saved.opened.is_some() {
                 cx.notify();
             }
         })
@@ -106,7 +111,7 @@ impl ConsoleView {
             |b| (b.query_history(), b.saved_queries()),
             |this: &mut Self, (history, saved), cx| {
                 this.history = history;
-                this.saved = saved;
+                this.saved.names = saved;
                 if let Some(first) = this.history.first().cloned() {
                     this.active_history = Some(first.id);
                     this.pending_text = Some(first.sql);
@@ -123,7 +128,7 @@ impl ConsoleView {
             plan: None,
             explaining: None,
             history: vec![],
-            saved: vec![],
+            saved: saved::Saved::new(window, cx),
             active_history: None,
             clearing: false,
             history_scroll: UniformListScrollHandle::new(),
@@ -141,6 +146,7 @@ impl ConsoleView {
     /// Put `sql` in the editor and run it.
     pub fn load_and_run(&mut self, sql: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.pending_text = None;
+        self.leave_saved(cx);
         self.set_text(sql, window, cx);
         self.active_history = self.history.iter().find(|h| h.sql == sql).map(|h| h.id.clone());
         self.run(cx);
@@ -343,10 +349,12 @@ impl ConsoleView {
         self.clearing = false;
     }
 
-    /// Read the history again: its times are relative to now.
+    /// Read the history again, its times are relative to now, and the saved
+    /// queries: their folder is open to other tools.
     pub fn refresh_history(&mut self, cx: &mut Context<Self>) {
-        backend::spawn(cx, |b| b.query_history(), |this: &mut Self, history, cx| {
+        backend::spawn(cx, |b| (b.query_history(), b.saved_queries()), |this: &mut Self, (history, saved), cx| {
             this.set_history(history);
+            this.saved.names = saved;
             cx.notify();
         });
     }
@@ -767,7 +775,7 @@ impl ConsoleView {
             } else {
                 div().id("history-rows").flex_1().min_h_0().vertical_scrollbar(&self.history_scroll).child(list).into_any_element()
             })
-            .when(!self.saved.is_empty(), |el| el.child(self.render_saved()))
+            .child(self.render_saved(cx))
     }
 
     /// One statement of the history: its first line, then where it ran, when
@@ -805,6 +813,7 @@ impl ConsoleView {
                     // The connection stays the console's own: running there
                     // what ran elsewhere is for the user to choose.
                     .on_click(cx.listener(move |this, _, window, cx| {
+                        this.leave_saved(cx);
                         this.set_text(&h.sql, window, cx);
                         this.active_history = Some(h.id.clone());
                         cx.notify();
@@ -812,34 +821,21 @@ impl ConsoleView {
             )
             .into_any_element()
     }
-
-    fn render_saved(&self) -> impl IntoElement {
-        div()
-            .flex()
-            .flex_none()
-            .flex_col()
-            .gap(px(2.))
-            .child(div().px(px(8.)).pt(px(8.)).pb(px(4.)).child(lab("Saved")))
-            .children(self.saved.iter().map(|name| {
-                div()
-                    .id(SharedString::from(format!("saved-{name}")))
-                    .px(px(8.))
-                    .py(px(5.))
-                    .rounded(px(8.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(c(CELL))
-                    .hover(|s| s.bg(c(ITEM_HOVER)))
-                    .child(name.clone())
-            }))
-    }
 }
 
 impl CommandTarget for ConsoleView {
-    fn handle_command(&mut self, command: Command, _window: &mut Window, cx: &mut Context<Self>) -> bool {
+    fn handle_command(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) -> bool {
         match command {
             Command::Submit => {
                 self.run(cx);
+                true
+            }
+            Command::Apply => {
+                self.save_query(window, cx);
+                true
+            }
+            Command::SaveAs => {
+                self.save_query_as(window, cx);
                 true
             }
             Command::Dismiss if self.picking => {
@@ -847,6 +843,7 @@ impl CommandTarget for ConsoleView {
                 cx.notify();
                 true
             }
+            Command::Dismiss => self.dismiss_saved(window, cx),
             _ => false,
         }
     }
@@ -884,6 +881,7 @@ impl Render for ConsoleView {
             .child(heading("SQL console", 14.).flex_none())
             .child(self.render_picker(cx))
             .child(div().flex_1())
+            .child(btn("save-query", "Save").tooltip("⌘S").on_click(cx.listener(|this, _, window, cx| this.save_query(window, cx))))
             .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
             .child(if self.running || self.measuring() {
                 btn("cancel-query", "Cancel").on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
@@ -1055,10 +1053,12 @@ fn result_row(columns: &[Column], row: &strata_core::table::Row) -> AnyElement {
 #[cfg(test)]
 mod tests {
     use gpui_kit::test::TestWindowExt;
-    use gpui_kit::{AnyWindowHandle, AppContext, Entity, SharedString, TestAppContext, WindowBounds, WindowOptions, px, size};
+    use gpui_kit::{AnyWindowHandle, AppContext, Context, Entity, SharedString, TestAppContext, Window, WindowBounds, WindowOptions, px, size};
 
     // Not `*`: it would bring gpui's own `test` attribute.
     use super::ConsoleView;
+    use crate::app::keymap::Command;
+    use crate::views::CommandTarget;
     use crate::backend::{self, MockBackend};
     use strata_core::connection::Environment;
     use strata_core::plan::PlanOutcome;
@@ -1230,6 +1230,77 @@ mod tests {
         });
         cx.run_until_parked();
         view.read_with(cx, |v, _| assert!(!v.measuring() && v.plan.as_ref().unwrap().0.measure));
+    }
+
+    #[gpui_kit::test]
+    fn queries_are_saved_opened_and_keep_their_edits(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        let names = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.saved.names.clone());
+        let opened = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.saved.opened.as_ref().map(|o| o.name.clone()));
+        let text = |cx: &mut TestAppContext| view.read_with(cx, |v, cx| v.editor.read(cx).value().to_string());
+        let there = |id: &'static str, cx: &mut TestAppContext| cx.update_window(window, |_, window, _| window.try_find(id).is_some()).unwrap();
+        let act = |f: &dyn Fn(&mut ConsoleView, &mut Window, &mut Context<ConsoleView>), cx: &mut TestAppContext| {
+            cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| f(v, window, cx))).unwrap();
+            cx.run_until_parked();
+            draw(window, cx);
+        };
+        let press = |command: Command, cx: &mut TestAppContext| act(&|v, window, cx| assert!(v.handle_command(command, window, cx)), cx);
+        let type_in = |sql: &str, cx: &mut TestAppContext| act(&|v, window, cx| v.set_text(sql, window, cx), cx);
+        let name_it = |name: &str, cx: &mut TestAppContext| {
+            act(&|v, window, cx| v.saved.name_input.update(cx, |i, cx| i.set_value(name.to_string(), window, cx)), cx);
+            press(Command::Apply, cx);
+        };
+        draw(window, cx);
+        assert_eq!(names(cx), ["inactive_users", "mrr_by_month"]);
+
+        // A new one asks for a name, which must be free.
+        click(window, "new-query", cx);
+        assert_eq!(text(cx), "");
+        type_in("SELECT 1", cx);
+        press(Command::Apply, cx);
+        name_it("mrr_by_month", cx);
+        assert!(view.read_with(cx, |v, _| v.saved.error.is_some() && v.saved.naming.is_some()));
+        name_it("one.sql", cx);
+        assert_eq!((names(cx).len(), opened(cx).as_deref()), (3, Some("one")));
+        assert!(!there("edited-one", cx));
+
+        // Left for another text, its edits wait for it.
+        type_in("SELECT 11", cx);
+        assert!(there("edited-one", cx));
+        click(window, "saved-inactive_users", cx);
+        assert!(text(cx).starts_with("SELECT id, email") && there("edited-one", cx));
+        click(window, "hist-typo", cx);
+        assert_eq!(opened(cx), None, "the history isn't a saved query");
+        click(window, "saved-one", cx);
+        assert_eq!(text(cx), "SELECT 11");
+        press(Command::Apply, cx);
+        assert!(!there("edited-one", cx));
+        let stored = |name: &str, cx: &mut TestAppContext| cx.update(|cx| backend::get(cx).read_query(name)).ok();
+        assert_eq!(stored("one", cx).as_deref(), Some("SELECT 11"));
+
+        // Changed by something else: kept, and ours goes under another name.
+        cx.update(|cx| backend::get(cx).save_query("one", "elsewhere", Some("SELECT 11"))).unwrap();
+        type_in("SELECT 12", cx);
+        press(Command::Apply, cx);
+        assert_eq!(stored("one", cx).as_deref(), Some("elsewhere"));
+        press(Command::Apply, cx);
+        assert_eq!((opened(cx).as_deref(), stored("one 2", cx).as_deref()), (Some("one 2"), Some("SELECT 12")));
+
+        // Renaming follows it; Esc backs out of a rename.
+        click(window, "rename-one 2", cx);
+        press(Command::Dismiss, cx);
+        assert!(view.read_with(cx, |v, _| v.saved.naming.is_none()));
+        click(window, "rename-one 2", cx);
+        name_it("two", cx);
+        assert_eq!(opened(cx).as_deref(), Some("two"));
+
+        // Deleting asks first, and leaves the text in the editor.
+        click(window, "delete-two", cx);
+        click(window, "delete-cancel", cx);
+        assert!(names(cx).contains(&"two".to_string()));
+        click(window, "delete-two", cx);
+        click(window, "delete-confirm", cx);
+        assert_eq!((names(cx).len(), opened(cx), text(cx).as_str()), (3, None, "SELECT 12"));
     }
 
     #[gpui_kit::test]
