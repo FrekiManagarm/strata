@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/FrekiManagarm/strata/compare/v0.3.7...v0.4.0) - 2027-01-01
+
+### Added
+
+- keep the SQL console's history across restarts
+- draft INSERT statements from the SQL console and agents
+- add and duplicate rows from the data grid
+
+### Fixed
+
+- keep the drafts made by UPDATE and DELETE in the SQL console
+- [**breaking**] refuse functions that run SQL given as text
+- refuse functions that act outside the transaction wherever a query calls them
+
 ## [0.3.7](https://github.com/FrekiManagarm/strata/compare/v0.3.6...v0.3.7) - 2026-12-29
 
 ### Added
