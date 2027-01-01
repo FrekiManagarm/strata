@@ -4,11 +4,17 @@
 # Nothing goes to crates.io: versions come from git tags (`git_only`), and only
 # `strata-app` (the `strata` binary) gets a tag `vX.Y.Z`, a GitHub Release and
 # the changelog, fed by the commits of every crate.
+#
+# `git_tag_name` is set for the whole workspace even though only `strata-app`
+# creates the tag: it is also how release-plz finds each crate's last release.
+# Without it the other crates look never released, so their breaking changes
+# don't count in the bump and the changelog repeats the whole history.
 
 [workspace]
 git_only = true
 changelog_update = false
 git_tag_enable = false
+git_tag_name = "v{{ version }}"
 git_release_enable = false
 semver_check = false
 
@@ -19,7 +25,6 @@ changelog_update = true
 changelog_path = "CHANGELOG.md"
 changelog_include = ["strata-core", "strata-db", "strata-drafts", "strata-mcp"]
 git_tag_enable = true
-git_tag_name = "v{{ version }}"
 git_release_enable = true
 git_release_name = "v{{ version }}"
 
