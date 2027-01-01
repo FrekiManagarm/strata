@@ -19,6 +19,7 @@ use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
+use strata_core::plan::PlanOutcome;
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 
@@ -270,6 +271,11 @@ impl Backend for PgBackend {
         let (result, status) = history::result_of(&outcome);
         self.record(&saved.name, sql, result, status);
         Ok(outcome)
+    }
+
+    fn explain(&self, connection: &str, sql: &str, measure: bool) -> Result<PlanOutcome> {
+        let (_, params) = self.connection(connection)?;
+        Ok(self.db.explain(&params, sql, measure)?)
     }
 
     fn cancel_query(&self, connection: &str) -> Result<()> {

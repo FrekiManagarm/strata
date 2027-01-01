@@ -172,6 +172,9 @@ impl Backend for BigTable {
             deleted: changes.delete_count(),
         })
     }
+    fn explain(&self, _: &str, _: &str, _: bool) -> Result<strata_core::plan::PlanOutcome> {
+        unimplemented!()
+    }
     fn run_sql(&self, _: &str, _: &str) -> Result<QueryOutcome> {
         bail!("not in this test")
     }

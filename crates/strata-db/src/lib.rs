@@ -32,6 +32,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ServerInfo, SslMode};
 use strata_core::console::QueryOutcome;
+use strata_core::plan::PlanOutcome;
 use strata_core::query::{Page, TableQuery};
 use strata_core::table::{Column, Reference, RowKey, TableData, TableRef};
 use tokio::runtime::Runtime;
@@ -360,6 +361,18 @@ impl Db {
             let session = session.await?;
             let mut client = session.lock().await;
             read::run_sql(&mut client, &connection, &sql).await
+        })
+    }
+
+    /// The plan of a read: estimated, or measured by running it in full in
+    /// a read-only transaction.
+    pub fn explain(&self, params: &ConnectParams, sql: &str, measure: bool) -> Result<PlanOutcome> {
+        let session = self.session(params);
+        let sql = sql.to_string();
+        self.run(async move {
+            let session = session.await?;
+            let mut client = session.lock().await;
+            read::explain(&mut client, &sql, measure).await
         })
     }
 }

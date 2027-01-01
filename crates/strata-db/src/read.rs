@@ -10,6 +10,7 @@ use std::time::Instant;
 
 use strata_core::changeset::{DraftAction, DraftProposal, DraftRow};
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::plan::{PlanOutcome, QueryPlan};
 use strata_core::query::{Page, TableQuery};
 use strata_core::table::{Column, ColumnKind, Row, TableData, TableRef, TableStats, paging_key};
 use strata_drafts::{Analysis, InsertPlan, InsertSource, MAX_DRAFT_ROWS, WriteKind, WritePlan, analyze};
@@ -200,6 +201,10 @@ fn failure(message: impl Into<String>, elapsed_ms: u64) -> QueryOutcome {
 /// A server error as the console shows it. `positioned_in` is the text the
 /// error position refers to, if it is the user's own statement.
 fn server_failure(e: Error, positioned_in: Option<&str>, elapsed_ms: u64) -> Result<QueryOutcome> {
+    server_error(e, positioned_in, elapsed_ms).map(QueryOutcome::Failed)
+}
+
+fn server_error(e: Error, positioned_in: Option<&str>, elapsed_ms: u64) -> Result<QueryError> {
     let Error::Postgres(pg) = &e else { return Err(e) };
     let Some(db) = pg.as_db_error() else { return Err(e) };
     let mut message = db.message().to_string();
@@ -210,13 +215,13 @@ fn server_failure(e: Error, positioned_in: Option<&str>, elapsed_ms: u64) -> Res
         (Some(ErrorPosition::Original(pos)), Some(sql)) => caret(sql, *pos as usize),
         _ => (None, String::new()),
     };
-    Ok(QueryOutcome::Failed(QueryError {
+    Ok(QueryError {
         message,
         line,
         context,
         suggestion: None,
         elapsed_ms,
-    }))
+    })
 }
 
 /// One statement from the console.
@@ -279,9 +284,49 @@ async fn read(client: &mut Client, sql: &str, cursor: bool, started: Instant) ->
         columns,
         rows,
         elapsed_ms: ms(started),
-        plan: vec![],
-        plan_note: note,
+        note,
     }))
+}
+
+/// The plan of a read. Estimated, nothing runs; with `measure`, the whole
+/// statement does (`EXPLAIN ANALYZE`), in a `READ ONLY` transaction that is
+/// always rolled back.
+pub async fn explain(client: &mut Client, sql: &str, measure: bool) -> Result<PlanOutcome> {
+    let started = Instant::now();
+    let sql = match analyze(sql) {
+        // `cursor`: a plain SELECT, VALUES or WITH.
+        Ok(Analysis::Read { sql, cursor: true }) => sql,
+        Ok(Analysis::Read { .. }) => return Ok(PlanOutcome::Unavailable("This statement has no plan of its own. Run it to see its result.".into())),
+        Ok(Analysis::Write(_) | Analysis::Insert(_)) => {
+            return Ok(PlanOutcome::Unavailable("Only reads have their plan shown. Nothing was run.".into()));
+        }
+        Ok(Analysis::Refused(why)) => return Ok(PlanOutcome::Unavailable(why)),
+        Err(parse_error) => {
+            // The server says where it breaks. Preparing executes nothing.
+            let text = sql.trim().trim_end_matches(';').trim();
+            return match client.prepare(text).await {
+                Err(e) => server_error(e.into(), Some(text), ms(started)).map(PlanOutcome::Failed),
+                Ok(_) => Ok(PlanOutcome::Unavailable(format!("Strata couldn't analyze this statement ({parse_error}). Nothing was run."))),
+            };
+        }
+    };
+    // First alone, for errors to point into the user's own text.
+    if let Err(e) = client.prepare(&sql).await {
+        return server_error(e.into(), Some(&sql), ms(started)).map(PlanOutcome::Failed);
+    }
+    let options = if measure { "ANALYZE, FORMAT JSON" } else { "FORMAT JSON" };
+    let tx = client.build_transaction().read_only(true).start().await?;
+    let answer = text_rows(&tx, &format!("EXPLAIN ({options}) {sql}")).await;
+    let _ = tx.rollback().await;
+    let rows = match answer {
+        Ok(rows) => rows,
+        Err(e) => return server_error(e, None, ms(started)).map(PlanOutcome::Failed),
+    };
+    let json: Vec<String> = rows.into_iter().filter_map(|r| r.values.into_iter().next().flatten()).collect();
+    Ok(match QueryPlan::parse(&json.join("\n")) {
+        Ok(plan) => PlanOutcome::Plan(plan),
+        Err(why) => PlanOutcome::Unavailable(why),
+    })
 }
 
 /// Turn an `UPDATE` or `DELETE` into a draft: read the rows it would touch
