@@ -4,6 +4,8 @@
 //! Statements go to [`crate::backend::Backend::run_sql`]. Writes never run
 //! from here: the backend intercepts them and turns them into a draft.
 
+use std::time::{Duration, Instant};
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Editor, EditorState};
 use gpui_kit::component::scroll::ScrollableElement;
@@ -12,6 +14,7 @@ use gpui_kit::*;
 
 use crate::app::keymap::Command;
 use crate::backend::{self, Backend, HistoryEntry, HistoryStatus};
+use strata_core::connection::Environment;
 use strata_core::console::{QueryError, QueryOutcome, ResultSet};
 use strata_core::changeset::{DraftAction, DraftProposal};
 use strata_core::table::{Column, ColumnKind, TableRef};
@@ -51,9 +54,21 @@ pub struct ConsoleView {
     /// Text to put in the editor at the next render (setting it needs a
     /// window, which background callbacks don't have).
     pending_text: Option<String>,
-    /// Connection statements run on: the one of the last table opened.
-    /// Empty means the backend's default (first saved connection).
-    connection: String,
+    /// The saved connections, in the explorer's order.
+    connections: Vec<(String, Environment)>,
+    /// Connection of the last table opened, which statements run on unless
+    /// one was picked. Empty until a table is opened.
+    followed: String,
+    /// Connection picked by hand: opening a table no longer changes it.
+    picked: Option<String>,
+    /// The connection picker is open.
+    picking: bool,
+    /// When a press outside the picker closed it: on its own button, that
+    /// press's click must not open it again.
+    picker_closed: Option<Instant>,
+    /// Connection the last statement was sent to, still the one to cancel it
+    /// on when another was picked since.
+    ran_on: String,
     /// Vertical scroll of the result rows, which are virtualized.
     rows_scroll: UniformListScrollHandle,
 }
@@ -90,7 +105,12 @@ impl ConsoleView {
             clearing: false,
             history_scroll: UniformListScrollHandle::new(),
             pending_text: None,
-            connection: String::new(),
+            connections: vec![],
+            followed: String::new(),
+            picked: None,
+            picking: false,
+            picker_closed: None,
+            ran_on: String::new(),
             rows_scroll: UniformListScrollHandle::new(),
         }
     }
@@ -114,9 +134,15 @@ impl ConsoleView {
         self.run_sql(sql, cx);
     }
 
-    /// The connection the next statements run on (empty: the default).
+    /// The connection the next statements run on: the one picked, else the
+    /// one of the last table opened, else the first saved one. Empty only
+    /// while the connections load.
     pub fn connection(&self) -> &str {
-        &self.connection
+        match &self.picked {
+            Some(name) => name,
+            None if self.followed.is_empty() => self.connections.first().map_or("", |(name, _)| name),
+            None => &self.followed,
+        }
     }
 
     /// Ask the server to stop the running statement. The run then ends with
@@ -125,7 +151,7 @@ impl ConsoleView {
         if !self.running {
             return;
         }
-        let connection = self.connection.clone();
+        let connection = self.ran_on.clone();
         backend::spawn(cx, move |b| b.cancel_query(&connection), |_this: &mut Self, result, _cx| {
             if let Err(e) = result {
                 tracing::warn!("couldn't cancel the statement: {e:#}");
@@ -133,16 +159,63 @@ impl ConsoleView {
         });
     }
 
-    /// Run the next statements on `connection`.
-    pub fn set_connection(&mut self, connection: String) {
-        self.connection = connection;
+    /// The saved connections to choose from.
+    pub fn set_connections(&mut self, connections: Vec<(String, Environment)>, cx: &mut Context<Self>) {
+        self.connections = connections;
+        cx.notify();
+    }
+
+    /// A table of `connection` was opened: run the next statements there,
+    /// unless a connection was picked by hand.
+    pub fn follow(&mut self, connection: String, cx: &mut Context<Self>) {
+        self.followed = connection;
+        cx.notify();
+    }
+
+    /// Whether it has a connection to follow yet.
+    pub fn follows(&self) -> bool {
+        !self.followed.is_empty()
+    }
+
+    /// Run the next statements on `connection` whatever table is opened, or
+    /// (`None`) go back to following the open table.
+    fn pick(&mut self, connection: Option<String>, cx: &mut Context<Self>) {
+        self.picked = connection;
+        self.picking = false;
+        cx.notify();
+    }
+
+    pub fn rename_connection(&mut self, old: &str, new: &str, cx: &mut Context<Self>) {
+        for name in [Some(&mut self.followed), self.picked.as_mut(), Some(&mut self.ran_on)].into_iter().flatten() {
+            if name == old {
+                *name = new.to_string();
+            }
+        }
+        for (name, _) in &mut self.connections {
+            if name == old {
+                *name = new.to_string();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn forget_connection(&mut self, name: &str, cx: &mut Context<Self>) {
+        self.connections.retain(|(n, _)| n != name);
+        if self.followed == name {
+            self.followed.clear();
+        }
+        if self.picked.as_deref() == Some(name) {
+            self.picked = None;
+        }
+        cx.notify();
     }
 
     fn run_sql(&mut self, sql: String, cx: &mut Context<Self>) {
         self.running = true;
         self.tab = Tab::Result;
         cx.notify();
-        let connection = self.connection.clone();
+        let connection = self.connection().to_string();
+        self.ran_on = connection.clone();
         let run = move |b: &dyn Backend| {
             let result = b.run_sql(&connection, &sql);
             (result, b.query_history(), sql)
@@ -246,6 +319,78 @@ impl ConsoleView {
     }
 
     // ------------------------------------------------------------ rendering
+
+    /// The connection statements run on, in the color of its environment, and
+    /// the list to pick another.
+    fn render_picker(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let current = self.connection().to_string();
+        let environment = self.connections.iter().find(|(name, _)| *name == current).map(|(_, env)| *env);
+        let color = environment.map_or(FAINT, env_color);
+        let name = if current.is_empty() { "No connection".to_string() } else { current.clone() };
+        let about = if self.picked.is_some() { "Statements run here, whatever table is open" } else { "Statements run on the connection of the open table" };
+        div()
+            .relative()
+            .min_w_0()
+            .child(
+                div()
+                    .id("console-connection")
+                    .test_support()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .px(px(8.))
+                    .rounded(px(8.))
+                    .bg(ca(color << 8 | 0x17))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(ca(color << 8 | 0x2B)))
+                    .text_size(px(12.5))
+                    .child(led(color, 7.))
+                    .child(div().min_w_0().max_w(px(220.)).truncate().text_color(c(STRONG)).child(name))
+                    .children(environment.map(|env| div().flex_none().text_size(px(11.5)).text_color(c(color)).child(env.label())))
+                    .child(icon(IconName::ChevronsUpDown, 12., DIM))
+                    .tooltip(tip(about))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        let just_closed = this.picker_closed.take().is_some_and(|at| at.elapsed() < Duration::from_millis(300));
+                        this.picking = !this.picking && !just_closed;
+                        cx.notify();
+                    })),
+            )
+            .when(self.picking, |d| {
+                let rows = self.connections.iter().map(|(name, env)| {
+                    let picked = name.clone();
+                    menu_row(SharedString::from(format!("console-on-{name}")), *name == current)
+                        .test_support()
+                        .child(led(env_color(*env), 7.))
+                        .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                        .child(div().flex_none().text_size(px(11.5)).text_color(c(DIM)).child(env.label()))
+                        .on_click(cx.listener(move |this, _, _, cx| this.pick(Some(picked.clone()), cx)))
+                });
+                let panel = popover()
+                    .w(px(260.))
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                        this.picking = false;
+                        this.picker_closed = Some(Instant::now());
+                        cx.notify();
+                    }))
+                    .child(lab("Run on").px(px(8.)).pt(px(5.)).pb(px(4.)))
+                    .child(div().id("console-connections").max_h(px(330.)).overflow_y_scrollbar().children(rows).when(self.picked.is_some(), |d| {
+                        d.child(div().my(px(4.)).h(px(1.)).bg(c(DIVIDER))).child(
+                            menu_row("console-follow", false)
+                                .test_support()
+                                .child("Follow the open table")
+                                .on_click(cx.listener(|this, _, _, cx| this.pick(None, cx))),
+                        )
+                    }));
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(30.))
+                        .left_0()
+                        .child(deferred(anchored().snap_to_window_with_margin(px(8.)).child(appear(panel, "console-picker"))).with_priority(1)),
+                )
+            })
+    }
 
     /// The result grid. Only the rows in view are built (up to 1,000 rows
     /// can come back), and each cell shows a bounded preview of its value.
@@ -603,6 +748,11 @@ impl CommandTarget for ConsoleView {
                 self.run(cx);
                 true
             }
+            Command::Dismiss if self.picking => {
+                self.picking = false;
+                cx.notify();
+                true
+            }
             _ => false,
         }
     }
@@ -620,13 +770,20 @@ impl Render for ConsoleView {
         let summary = if self.running {
             String::new()
         } else {
-            self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default()
+            let summary = self.outcome.as_ref().map(|o| o.summary()).unwrap_or_default();
+            // These rows aren't from the connection the header now names.
+            if self.outcome.is_some() && !self.ran_on.is_empty() && self.ran_on != self.connection() {
+                format!("From {} · {summary}", self.ran_on)
+            } else {
+                summary
+            }
         };
 
-        let on = if self.connection.is_empty() { "the default connection".to_string() } else { self.connection.clone() };
         let header = pane_header()
             .pr(px(10.))
-            .child(screen_title(format!("on {on}"), "SQL console"))
+            .gap(px(8.))
+            .child(heading("SQL console", 14.).flex_none())
+            .child(self.render_picker(cx))
             .child(div().flex_1())
             .child(btn("format", "Format").on_click(cx.listener(|this, _, window, cx| this.format(window, cx))))
             .child(if self.running {
@@ -730,6 +887,7 @@ mod tests {
     // Not `*`: it would bring gpui's own `test` attribute.
     use super::ConsoleView;
     use crate::backend::{self, MockBackend};
+    use strata_core::connection::Environment;
 
     fn open(cx: &mut TestAppContext) -> (AnyWindowHandle, Entity<ConsoleView>) {
         let opened = cx.update(|cx| {
@@ -773,7 +931,7 @@ mod tests {
 
         cx.update_window(window, |_, window, cx| {
             view.update(cx, |v, cx| {
-                v.set_connection("staging".into());
+                v.follow("staging".into(), cx);
                 v.load_and_run("SELECT 42", window, cx);
             })
         })
@@ -797,5 +955,61 @@ mod tests {
         click(window, "clear-confirm", cx);
         assert_eq!(view.read_with(cx, |v, _| v.history.len()), 0);
         assert!(text(cx).starts_with("SELECT id, email"), "the editor keeps its text");
+    }
+
+    #[gpui_kit::test]
+    fn a_picked_connection_stays_until_it_is_let_go(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        let on = |cx: &mut TestAppContext| view.read_with(cx, |v, _| v.connection().to_string());
+        let follow = |name: &str, cx: &mut TestAppContext| view.update(cx, |v, cx| v.follow(name.into(), cx));
+        let saved = [("localhost", Environment::Local), ("staging", Environment::Staging), ("prod-eu", Environment::Prod)];
+        view.update(cx, |v, cx| v.set_connections(saved.map(|(n, e)| (n.to_string(), e)).into(), cx));
+        assert_eq!(on(cx), "localhost", "the first one, until a table is opened");
+        follow("staging", cx);
+        assert_eq!(on(cx), "staging");
+
+        // The button opens the list, and closes it.
+        let listed = |cx: &mut TestAppContext| cx.update_window(window, |_, window, _| window.try_find("console-on-prod-eu").is_some()).unwrap();
+        click(window, "console-connection", cx);
+        assert!(listed(cx));
+        click(window, "console-connection", cx);
+        assert!(!listed(cx));
+
+        click(window, "console-connection", cx);
+        assert!(listed(cx));
+        click(window, "console-on-prod-eu", cx);
+        assert!(!listed(cx));
+        follow("localhost", cx);
+        assert_eq!(on(cx), "prod-eu", "opening a table doesn't change it");
+        cx.update_window(window, |_, window, cx| view.update(cx, |v, cx| v.load_and_run("SELECT 42", window, cx))).unwrap();
+        cx.run_until_parked();
+        view.read_with(cx, |v, _| assert_eq!((v.history[0].connection.as_str(), v.ran_on.as_str()), ("prod-eu", "prod-eu")));
+
+        view.update(cx, |v, cx| v.rename_connection("prod-eu", "prod", cx));
+        assert_eq!(on(cx), "prod");
+
+        click(window, "console-connection", cx);
+        click(window, "console-follow", cx);
+        assert_eq!(on(cx), "localhost", "the table opened meanwhile");
+
+        view.update(cx, |v, cx| v.pick(Some("prod".into()), cx));
+        view.update(cx, |v, cx| v.forget_connection("prod", cx));
+        assert_eq!(on(cx), "localhost");
+    }
+
+    #[gpui_kit::test]
+    fn cancel_goes_where_the_statement_runs(cx: &mut TestAppContext) {
+        let (window, view) = open(cx);
+        view.update(cx, |v, cx| v.follow("staging".into(), cx));
+        cx.update_window(window, |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.load_and_run("SELECT 42", window, cx);
+                v.pick(Some("prod-eu".into()), cx);
+                assert!(v.running);
+                assert_eq!((v.connection(), v.ran_on.as_str()), ("prod-eu", "staging"));
+            })
+        })
+        .unwrap();
+        cx.run_until_parked();
     }
 }

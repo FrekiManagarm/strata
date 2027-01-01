@@ -105,6 +105,8 @@ fn a_console_write_waits_in_the_grid_of_its_table(cx: &mut TestAppContext) {
     };
     run("SELECT 1", cx);
     assert_eq!(pending(cx), (0, 0));
+    // The console knows the saved connections, and names the one it runs on.
+    console.read_with(cx, |v, _| assert_eq!(v.connection(), "localhost"));
     run("UPDATE users SET plan = 'free', mrr_cents = 0 WHERE plan <> 'free'", cx);
     assert_eq!(pending(cx), (4, 0));
     run("INSERT INTO users (email, full_name) VALUES ('nora@example.com', 'Nora Haddad')", cx);
