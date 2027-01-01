@@ -16,6 +16,12 @@ pub enum Error {
     /// was written.
     #[error("{0}")]
     Conflict(String),
+    /// The connection broke while Apply was committing: Postgres may have
+    /// stored everything, or nothing. Trying again could insert rows twice.
+    #[error(
+        "The connection was lost while saving ({0}). Postgres stored either all of the changes or none of them: check the table before applying again."
+    )]
+    Unknown(String),
     #[error("the database thread stopped")]
     Stopped,
 }

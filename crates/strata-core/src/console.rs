@@ -8,8 +8,8 @@ use super::table::{Column, Row, TableRef};
 pub enum QueryOutcome {
     /// A read query returned rows.
     Rows(ResultSet),
-    /// A write was intercepted: nothing ran, the affected rows were added to
-    /// the table's draft for the user to review and apply.
+    /// A write was intercepted: nothing ran, the affected rows go to the
+    /// table's draft for the user to review and apply.
     Intercepted { table: TableRef, affected: u64, draft: DraftProposal },
     /// The server rejected the statement.
     Failed(QueryError),
@@ -52,6 +52,7 @@ impl QueryOutcome {
     pub fn summary(&self) -> String {
         match self {
             QueryOutcome::Rows(r) => format!("{} rows · {} ms", r.rows.len(), r.elapsed_ms),
+            QueryOutcome::Intercepted { draft, .. } if draft.changed_rows() == 0 => "0 rows to change".into(),
             QueryOutcome::Intercepted { .. } => "0 rows changed · draft".into(),
             QueryOutcome::Failed(e) => format!("Failed · {} ms", e.elapsed_ms),
         }
@@ -61,8 +62,9 @@ impl QueryOutcome {
     pub fn messages(&self) -> String {
         match self {
             QueryOutcome::Rows(_) => format!("Query ran read-only.\n{}.", self.summary()),
-            QueryOutcome::Intercepted { table, affected, .. } => format!(
-                "NOTICE: write query intercepted, no data changed.\n{affected} affected rows added to the {table} draft."
+            QueryOutcome::Intercepted { table, affected, draft } => format!(
+                "NOTICE: write query intercepted, no data changed.\n{affected} rows matched, {} added to the {table} draft.",
+                draft.changed_rows()
             ),
             QueryOutcome::Failed(e) => format!("ERROR:  {}\n{}", e.message, e.context),
         }

@@ -12,16 +12,16 @@ use std::time::Duration;
 use anyhow::{Result, anyhow, bail};
 
 use super::fixtures::{self, UserFixture};
-use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
+use super::{history, AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, StartView};
 use strata_core::agent::{Access, AgentSession, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
-use strata_core::changeset::{ChangeSet, DraftProposal, RowChange};
+use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph};
 use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
-use strata_core::table::{Column, ColumnKind, Reference, Row, TableData, TableRef, TableStats, Value, paging_key};
+use strata_core::table::{Column, ColumnKind, Reference, Row, StoredRow, TableData, TableRef, TableStats, Value, paging_key};
 use strata_core::vectors::{Chunk, Metric, NeighborQuery, Projection, VectorSearch};
 
 /// Mutable state behind the mock, as a server would hold it.
@@ -30,6 +30,7 @@ struct State {
     catalog: Vec<CatalogNode>,
     sessions: Vec<AgentSession>,
     access: Vec<AgentAccessEntry>,
+    history: Vec<HistoryEntry>,
     /// Settings of the connections saved or edited through the form.
     configs: Vec<ConnectionConfig>,
 }
@@ -58,6 +59,7 @@ impl MockBackend {
                 catalog: fixtures::catalog(),
                 sessions: fixtures::sessions(),
                 access,
+                history: fixtures::history(),
                 configs: vec![],
             }),
         }
@@ -65,6 +67,118 @@ impl MockBackend {
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().expect("mock state poisoned")
+    }
+
+    /// What the console gets back for `statement`.
+    fn answer(&self, statement: &str) -> Result<QueryOutcome> {
+        sleep(Duration::from_millis(550));
+        let upper = statement.trim().to_uppercase();
+        if sql::classify(statement) == StatementKind::Write {
+            let table = fixtures::users_table();
+            // Whatever the statement says: one new account, or the first paying
+            // ones, moved
+            // to the free plan or deleted.
+            let action = || match upper.starts_with("DELETE") {
+                true => DraftAction::Delete,
+                false => DraftAction::Update(vec![("plan".into(), Some("free".into())), ("mrr_cents".into(), Some("0".into()))]),
+            };
+            let paying = |u: &&fixtures::UserFixture| u.row.values[3].as_deref() != Some("free");
+            let columns = fixtures::users_columns();
+            let new = || {
+                let cells = [("email", "nora@example.com"), ("full_name", "Nora Haddad")];
+                DraftRow {
+                    stored: Row { values: vec![None; columns.len()] },
+                    action: DraftAction::Insert(cells.map(|(n, v)| (n.to_string(), Some(v.to_string()))).into()),
+                }
+            };
+            let rows: Vec<DraftRow> = if upper.starts_with("INSERT") {
+                vec![new()]
+            } else {
+                self.state().users.iter().filter(paying).take(4).map(|u| DraftRow { stored: u.row.clone(), action: action() }).collect()
+            };
+            return Ok(QueryOutcome::Intercepted {
+                affected: rows.len() as u64,
+                draft: DraftProposal { table: table.clone(), columns, rows },
+                table,
+            });
+        }
+        if upper.starts_with("SELEC ") || upper.starts_with("SELEC\n") {
+            let first_line = statement.lines().next().unwrap_or_default();
+            return Ok(QueryOutcome::Failed(QueryError {
+                message: "syntax error at or near \"SELEC\"".into(),
+                line: Some(1),
+                context: format!("LINE 1: {first_line}\n        ^"),
+                suggestion: Some(("SELEC".into(), "SELECT".into())),
+                elapsed_ms: 2,
+            }));
+        }
+        let node = |n: &str, d: &str, t: f64, costly: bool| PlanNode {
+            node: n.into(),
+            detail: d.into(),
+            time_ms: t,
+            costly,
+        };
+        let text = |v: &str| Some(v.to_string());
+        if upper.contains("DATE_TRUNC") {
+            let rows = [
+                ("2026-11-01", "412", "18,940"),
+                ("2026-10-01", "398", "18,120"),
+                ("2026-09-01", "371", "16,870"),
+                ("2026-08-01", "352", "15,990"),
+                ("2026-07-01", "340", "15,210"),
+                ("2026-06-01", "318", "14,380"),
+            ];
+            return Ok(QueryOutcome::Rows(ResultSet {
+                columns: vec![
+                    Column::new("month", "timestamptz", ColumnKind::Timestamp),
+                    Column::new("paying", "int8", ColumnKind::Number),
+                    Column::new("mrr_eur", "numeric", ColumnKind::Number),
+                ],
+                rows: rows
+                    .iter()
+                    .map(|(m, p, e)| Row {
+                        values: vec![Some(format!("{m} 00:00:00+01")), text(p), text(e)],
+                    })
+                    .collect(),
+                elapsed_ms: 14,
+                plan: vec![
+                    node("Limit", "rows=6", 0.04, false),
+                    node("Sort", "Sort Key: (date_trunc(...)) DESC", 0.11, false),
+                    node("HashAggregate", "Group Key: date_trunc(...)", 12.6, false),
+                    node("Seq Scan", "on users", 9.8, true),
+                ],
+                plan_note: Some(
+                    "Sequential scan over 1.2M rows: an index on created_at would speed this query up.".into(),
+                ),
+            }));
+        }
+        // Anything else answers with the "inactive paying accounts" result.
+        let rows = [
+            ("100228", "ines@example.com", "team", None),
+            ("100236", "nina@example.com", "pro", None),
+            ("100231", "paul@example.com", "pro", Some("2026-10-12 18:04:51+01")),
+            ("100225", "karim@example.com", "team", Some("2026-10-21 09:42:10+01")),
+        ];
+        Ok(QueryOutcome::Rows(ResultSet {
+            columns: vec![
+                Column::new("id", "int8", ColumnKind::Number),
+                Column::new("email", "text", ColumnKind::Text),
+                Column::new("plan", "plan_t", ColumnKind::Text),
+                Column::new("last_seen_at", "timestamptz", ColumnKind::Timestamp),
+            ],
+            rows: rows
+                .iter()
+                .map(|(i, e, p, s)| Row {
+                    values: vec![text(i), text(e), text(p), s.map(String::from)],
+                })
+                .collect(),
+            elapsed_ms: 9,
+            plan: vec![
+                node("Sort", "Sort Key: last_seen_at NULLS FIRST", 0.02, false),
+                node("Index Scan", "using users_last_seen_idx on users", 3.1, false),
+            ],
+            plan_note: Some("Uses the users_last_seen_idx index. Nothing to optimize.".into()),
+        }))
     }
 }
 
@@ -294,7 +408,7 @@ impl Backend for MockBackend {
         }
         let columns = fixtures::users_columns();
         let mut state = self.state();
-        let (mut updated, mut deleted) = (0, 0);
+        let (mut updated, mut deleted, mut inserted) = (0, 0, vec![]);
         for change in changes.changes(&columns) {
             match change {
                 RowChange::Update { key, cells, .. } => {
@@ -311,103 +425,52 @@ impl Backend for MockBackend {
                     state.users.retain(|u| u.row.values[0].as_deref() != Some(&key));
                     deleted += before - state.users.len();
                 }
+                RowChange::Insert { cells, .. } => {
+                    let last = state.users.iter().filter_map(|u| u.row.values[0].as_ref()?.parse::<u64>().ok()).max();
+                    let values = columns.iter().map(|col| match cells.iter().find(|(name, _)| *name == col.name) {
+                        Some((_, value)) => value.clone(),
+                        None => match col.name.as_str() {
+                            "id" => Some((last.unwrap_or(100_223) + 1).to_string()),
+                            "plan" => Some("free".into()),
+                            "mrr_cents" => Some("0".into()),
+                            "created_at" => Some("2026-12-01 09:00:00+01".into()),
+                            _ => None,
+                        },
+                    });
+                    let row = Row { values: values.collect() };
+                    inserted.push(StoredRow { columns: columns.iter().map(|c| c.name.clone()).collect(), values: row.values.clone() });
+                    state.users.push(fixtures::UserFixture { row, orders: 0, sessions: 0 });
+                }
             }
         }
-        Ok(ApplyReport { updated, deleted })
+        Ok(ApplyReport { inserted, updated, deleted })
     }
 
-    fn run_sql(&self, _connection: &str, statement: &str) -> Result<QueryOutcome> {
-        sleep(Duration::from_millis(550));
-        let upper = statement.trim().to_uppercase();
-        if sql::classify(statement) == StatementKind::Write {
-            let table = fixtures::users_table();
-            return Ok(QueryOutcome::Intercepted {
-                draft: DraftProposal { table: table.clone(), columns: vec![], rows: vec![] },
-                table,
-                affected: 4,
-            });
-        }
-        if upper.starts_with("SELEC ") || upper.starts_with("SELEC\n") {
-            let first_line = statement.lines().next().unwrap_or_default();
-            return Ok(QueryOutcome::Failed(QueryError {
-                message: "syntax error at or near \"SELEC\"".into(),
-                line: Some(1),
-                context: format!("LINE 1: {first_line}\n        ^"),
-                suggestion: Some(("SELEC".into(), "SELECT".into())),
-                elapsed_ms: 2,
-            }));
-        }
-        let node = |n: &str, d: &str, t: f64, costly: bool| PlanNode {
-            node: n.into(),
-            detail: d.into(),
-            time_ms: t,
-            costly,
+    fn run_sql(&self, connection: &str, statement: &str) -> Result<QueryOutcome> {
+        let outcome = self.answer(statement)?;
+        let (result, status) = history::result_of(&outcome);
+        let mut state = self.state();
+        state.history.retain(|h| h.sql != statement);
+        let id = format!("ran-{}", state.history.len());
+        let entry = HistoryEntry {
+            id,
+            title: history::title(statement),
+            sql: statement.into(),
+            connection: if connection.is_empty() { "localhost" } else { connection }.into(),
+            detail: format!("just now · {result}"),
+            status,
         };
-        let text = |v: &str| Some(v.to_string());
-        if upper.contains("DATE_TRUNC") {
-            let rows = [
-                ("2026-11-01", "412", "18,940"),
-                ("2026-10-01", "398", "18,120"),
-                ("2026-09-01", "371", "16,870"),
-                ("2026-08-01", "352", "15,990"),
-                ("2026-07-01", "340", "15,210"),
-                ("2026-06-01", "318", "14,380"),
-            ];
-            return Ok(QueryOutcome::Rows(ResultSet {
-                columns: vec![
-                    Column::new("month", "timestamptz", ColumnKind::Timestamp),
-                    Column::new("paying", "int8", ColumnKind::Number),
-                    Column::new("mrr_eur", "numeric", ColumnKind::Number),
-                ],
-                rows: rows
-                    .iter()
-                    .map(|(m, p, e)| Row {
-                        values: vec![Some(format!("{m} 00:00:00+01")), text(p), text(e)],
-                    })
-                    .collect(),
-                elapsed_ms: 14,
-                plan: vec![
-                    node("Limit", "rows=6", 0.04, false),
-                    node("Sort", "Sort Key: (date_trunc(...)) DESC", 0.11, false),
-                    node("HashAggregate", "Group Key: date_trunc(...)", 12.6, false),
-                    node("Seq Scan", "on users", 9.8, true),
-                ],
-                plan_note: Some(
-                    "Sequential scan over 1.2M rows: an index on created_at would speed this query up.".into(),
-                ),
-            }));
-        }
-        // Anything else answers with the "inactive paying accounts" result.
-        let rows = [
-            ("100228", "ines@example.com", "team", None),
-            ("100236", "nina@example.com", "pro", None),
-            ("100231", "paul@example.com", "pro", Some("2026-10-12 18:04:51+01")),
-            ("100225", "karim@example.com", "team", Some("2026-10-21 09:42:10+01")),
-        ];
-        Ok(QueryOutcome::Rows(ResultSet {
-            columns: vec![
-                Column::new("id", "int8", ColumnKind::Number),
-                Column::new("email", "text", ColumnKind::Text),
-                Column::new("plan", "plan_t", ColumnKind::Text),
-                Column::new("last_seen_at", "timestamptz", ColumnKind::Timestamp),
-            ],
-            rows: rows
-                .iter()
-                .map(|(i, e, p, s)| Row {
-                    values: vec![text(i), text(e), text(p), s.map(String::from)],
-                })
-                .collect(),
-            elapsed_ms: 9,
-            plan: vec![
-                node("Sort", "Sort Key: last_seen_at NULLS FIRST", 0.02, false),
-                node("Index Scan", "using users_last_seen_idx on users", 3.1, false),
-            ],
-            plan_note: Some("Uses the users_last_seen_idx index. Nothing to optimize.".into()),
-        }))
+        state.history.insert(0, entry);
+        Ok(outcome)
     }
 
     fn query_history(&self) -> Vec<HistoryEntry> {
-        fixtures::history()
+        self.state().history.clone()
+    }
+
+    fn clear_history(&self) -> Result<()> {
+        self.state().history.clear();
+        Ok(())
     }
 
     fn saved_queries(&self) -> Vec<String> {

@@ -12,6 +12,7 @@ use strata_db::{ConnectParams, Db, Secret};
 
 use super::sessions::{self, SavedChange, SavedSession, Sessions};
 use super::store::{SERVER_CHANGED, SavedConnection, SavedSsh, Store};
+use super::history::{self, History};
 use super::{AgentAccessEntry, ApplyPreview, ApplyReport, Backend, HistoryEntry, HistoryStatus};
 use strata_core::agent::{Access, AgentKind, AgentSession, Proposal, Resolution, SessionStatus};
 use strata_core::catalog::{CatalogNode, NodeKind};
@@ -21,19 +22,13 @@ use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::TableQuery;
 use strata_core::table::{Reference, TableData, TableRef, Value};
 
-/// Statements the console history keeps; older ones are dropped.
-const HISTORY_LIMIT: usize = 500;
-
 pub struct PgBackend {
     db: Db,
     store: Store,
     /// Passwords read from the keychain, so it is asked once per run.
     passwords: Mutex<HashMap<String, String>>,
-    /// Newest first, at most [`HISTORY_LIMIT`] entries.
-    history: Mutex<std::collections::VecDeque<HistoryEntry>>,
-    /// Statements recorded so far, for history ids that stay unique once
-    /// old entries are dropped.
-    recorded: std::sync::atomic::AtomicUsize,
+    /// What ran from the console, saved next to the connections.
+    history: History,
     /// What agents proposed, saved next to the connections.
     sessions: Sessions,
 }
@@ -48,10 +43,9 @@ impl PgBackend {
         Ok(Self {
             db: Db::new()?,
             sessions: Sessions::open(store.dir()),
+            history: History::open(store.dir()),
             store,
             passwords: Mutex::default(),
-            history: Mutex::default(),
-            recorded: Default::default(),
         })
     }
 
@@ -122,23 +116,11 @@ impl PgBackend {
         }))
     }
 
-    fn record(&self, sql: &str, outcome: &QueryOutcome) {
-        let title: String = sql.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or_default().chars().take(48).collect();
-        let (detail, status) = match outcome {
-            QueryOutcome::Rows(r) => (format!("just now · {} rows · {} ms", r.rows.len(), r.elapsed_ms), HistoryStatus::Ok),
-            QueryOutcome::Intercepted { affected, .. } => (format!("just now · {affected} rows drafted"), HistoryStatus::Drafted),
-            QueryOutcome::Failed(_) => ("just now · error".into(), HistoryStatus::Failed),
-        };
-        let mut history = self.history.lock().unwrap();
-        let id = format!("h{}", self.recorded.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        history.push_front(HistoryEntry {
-            id,
-            title,
-            sql: sql.to_string(),
-            detail,
-            status,
-        });
-        history.truncate(HISTORY_LIMIT);
+    /// Not being able to save the history doesn't fail the statement.
+    fn record(&self, connection: &str, sql: &str, result: String, status: HistoryStatus) {
+        if let Err(e) = self.history.record(connection, sql, result, status) {
+            tracing::warn!("couldn't save the console history: {e:#}");
+        }
     }
 }
 
@@ -260,13 +242,16 @@ impl Backend for PgBackend {
                 saved.environment().tag()
             );
         }
-        let (updated, deleted) = self.db.apply(&params, table, changes)?;
-        Ok(ApplyReport { updated, deleted })
+        let strata_db::Applied { inserted, updated, deleted } = self.db.apply(&params, table, changes)?;
+        Ok(ApplyReport { inserted, updated, deleted })
     }
 
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome> {
         let (saved, params) = self.connection(connection)?;
-        let mut outcome = self.db.run_sql(&params, sql)?;
+        let mut outcome = self.db.run_sql(&params, sql).inspect_err(|_| {
+            // The connection dropped, say: the text is still worth keeping.
+            self.record(&saved.name, sql, "error".into(), HistoryStatus::Failed);
+        })?;
         // Reading the rows a write would touch is harmless, but a read-only
         // connection doesn't even get a draft.
         if saved.read_only() && matches!(outcome, QueryOutcome::Intercepted { .. }) {
@@ -282,7 +267,8 @@ impl Backend for PgBackend {
                 elapsed_ms: 0,
             });
         }
-        self.record(sql, &outcome);
+        let (result, status) = history::result_of(&outcome);
+        self.record(&saved.name, sql, result, status);
         Ok(outcome)
     }
 
@@ -292,7 +278,11 @@ impl Backend for PgBackend {
     }
 
     fn query_history(&self) -> Vec<HistoryEntry> {
-        self.history.lock().unwrap().iter().cloned().collect()
+        self.history.list()
+    }
+
+    fn clear_history(&self) -> Result<()> {
+        self.history.clear()
     }
 
     fn saved_queries(&self) -> Vec<String> {
@@ -332,6 +322,9 @@ impl Backend for PgBackend {
                 self.passwords.lock().unwrap().insert(name.clone(), p);
             }
             self.sessions.rename_connection(old, &name)?;
+            if let Err(e) = self.history.rename_connection(old, &name) {
+                tracing::warn!("couldn't save the console history: {e:#}");
+            }
             self.db.forget(old);
         }
         if !config.password.is_empty() {
@@ -358,10 +351,9 @@ impl Backend for PgBackend {
         let current = sessions::to_session(&session, 0).status;
         let status = match resolution {
             Resolution::Reject(message) => {
-                if !matches!(current, SessionStatus::Pending | SessionStatus::Blocked) {
-                    bail!("This session is already {}.", current.label());
-                }
-                SessionStatus::Rejected(message)
+                let status = SessionStatus::Rejected(message);
+                self.sessions.close(session_id, &status)?;
+                return Ok(status);
             }
             Resolution::Apply(ids) => {
                 if current != SessionStatus::Pending {
@@ -376,13 +368,28 @@ impl Backend for PgBackend {
                     bail!("“{}” is a read-only {} connection: nothing was written.", saved.name, saved.environment().tag());
                 }
                 let batches = sessions::change_sets(&saved.name, &chosen)?;
+                // From here a second Apply is refused: it would add the new
+                // rows twice.
+                self.sessions.begin_apply(session_id)?;
                 match self.db.apply_all(&params, &batches) {
-                    Ok(_) => SessionStatus::Applied,
+                    Ok(applied) => {
+                        let created = sessions::created_keys(&chosen, &applied.inserted);
+                        self.sessions.set_applied(session_id, created)?;
+                        return Ok(SessionStatus::Applied);
+                    }
                     Err(strata_db::Error::Conflict(why)) => {
                         tracing::info!(session = session_id, "agent session stale: {why}");
                         SessionStatus::Stale
                     }
-                    Err(e) => return Err(e.into()),
+                    Err(strata_db::Error::Unknown(why)) => {
+                        tracing::warn!(session = session_id, "agent session not confirmed: {why}");
+                        SessionStatus::Unknown
+                    }
+                    Err(e) => {
+                        // Nothing was written: the user can try again.
+                        self.sessions.set_status(session_id, &SessionStatus::Pending)?;
+                        return Err(e.into());
+                    }
                 }
             }
         };
@@ -403,7 +410,7 @@ impl Backend for PgBackend {
             return Err(unknown());
         }
         if proposal.statements.is_empty() {
-            bail!("Propose at least one UPDATE or DELETE.");
+            bail!("Propose at least one INSERT, UPDATE or DELETE.");
         }
         let mut session = SavedSession {
             id: self.sessions.new_id(),
@@ -427,9 +434,9 @@ impl Backend for PgBackend {
             let n = i + 1;
             // Only writes are drafted: a read here would run for nothing.
             match strata_drafts::analyze(&statement.sql) {
-                Ok(strata_drafts::Analysis::Write(_)) => {}
+                Ok(strata_drafts::Analysis::Write(_) | strata_drafts::Analysis::Insert(_)) => {}
                 Ok(strata_drafts::Analysis::Read { .. }) => {
-                    bail!("Statement {n} is a read, not a write: only UPDATE and DELETE can be proposed. Nothing was proposed.")
+                    bail!("Statement {n} is a read, not a write: only INSERT, UPDATE and DELETE can be proposed. Nothing was proposed.")
                 }
                 Ok(strata_drafts::Analysis::Refused(why)) => bail!("Statement {n}: {why} Nothing was proposed."),
                 Err(e) => bail!("Statement {n}: {e}. Nothing was proposed."),
@@ -456,11 +463,7 @@ impl Backend for PgBackend {
         let unknown = || anyhow!("Unknown session {session_id}.");
         let session = self.sessions.get(session_id).filter(|s| s.agent == agent.tag()).ok_or_else(unknown)?;
         super::agent_connection(&self.agent_access(), &session.connection).map_err(|_| unknown())?;
-        let current = sessions::to_session(&session, 0).status;
-        if !current.is_open() {
-            bail!("This session is already {}.", current.label());
-        }
-        self.sessions.set_status(session_id, &SessionStatus::Withdrawn)?;
+        self.sessions.close(session_id, &SessionStatus::Withdrawn)?;
         Ok(SessionStatus::Withdrawn)
     }
 
@@ -557,7 +560,8 @@ pub(crate) mod tests {
             backend.run_sql("", "DELETE FROM strata_app.users WHERE id = 1").unwrap(),
             QueryOutcome::Intercepted { .. }
         ));
-        assert_eq!(backend.query_history().len(), 2);
+        let ran: Vec<_> = backend.query_history().into_iter().map(|h| (h.connection, h.status)).collect();
+        assert_eq!(ran, [("live".into(), HistoryStatus::Drafted), ("live".into(), HistoryStatus::Ok)], "newest first, under the connection's name");
 
         // The same database through a prod connection: reads fine, a write
         // doesn't even become a draft.
@@ -628,9 +632,51 @@ pub(crate) mod tests {
         let err = backend.propose_changes(&proposal(vec![statement("DELETE FROM strata_app.users WHERE id = 99")])).unwrap_err();
         assert!(err.to_string().contains("matches no row"), "{err}");
 
+        // New rows: a parent and the child that points at it, one with a key
+        // Postgres makes. The agent gets the keys once they are applied.
+        exec("CREATE TABLE strata_app.z_teams (id int PRIMARY KEY, name text NOT NULL);
+              CREATE TABLE strata_app.a_members (id serial PRIMARY KEY, team int NOT NULL REFERENCES strata_app.z_teams, role text DEFAULT 'member')");
+        let session = backend
+            .propose_changes(&proposal(vec![
+                statement("INSERT INTO strata_app.z_teams VALUES (1, 'core'), (2, 'ops')"),
+                statement("INSERT INTO strata_app.a_members (team) SELECT 1 FROM generate_series(1, 2)"),
+                statement("INSERT INTO strata_app.a_members (team, role) VALUES (2, 'lead')"),
+            ]))
+            .unwrap();
+        assert_eq!(session.changes[1].to_sql(), "INSERT INTO strata_app.a_members (team) VALUES (1), (1);");
+        assert_eq!(session.changes[1].rows[0][0], strata_core::agent::Cell::Omitted("auto".into()));
+        let ids = session.changes.iter().take(2).map(|c| c.id.clone()).collect();
+        assert_eq!(backend.resolve_session(&session.id, Resolution::Apply(ids)).unwrap(), SessionStatus::Applied);
+        let seen = crate::mcp::tools::session(&backend, &session.agent, serde_json::json!({ "session_id": session.id }).as_object().unwrap()).unwrap().0;
+        let keys: Vec<_> = seen["changes"].as_array().unwrap().iter().map(|c| c["created_keys"].clone()).collect();
+        assert_eq!(keys, [serde_json::json!(["1", "2"]), serde_json::json!(["1", "2"]), serde_json::Value::Null], "the last one wasn't kept");
+        let err = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.a_members (role) VALUES ('x')")])).unwrap_err();
+        assert!(err.to_string().contains("team of strata_app.a_members is required"), "{err}");
+
+        // A trigger fills a required column. Applied twice at once, the rows
+        // are added once.
+        exec("CREATE TABLE strata_app.posts (id serial PRIMARY KEY, title text NOT NULL, slug text NOT NULL);
+              CREATE FUNCTION strata_app.slug() RETURNS trigger LANGUAGE plpgsql AS
+                  $$ BEGIN PERFORM pg_sleep(0.5); NEW.slug := lower(NEW.title); RETURN NEW; END $$;
+              CREATE TRIGGER slug BEFORE INSERT ON strata_app.posts FOR EACH ROW EXECUTE FUNCTION strata_app.slug()");
+        let session = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.posts (title) VALUES ('Hello')")])).unwrap();
+        let apply = || backend.resolve_session(&session.id, Resolution::Apply(vec![session.changes[0].id.clone()]));
+        let results = std::thread::scope(|s| [s.spawn(apply), s.spawn(apply)].map(|t| t.join().unwrap()));
+        assert_eq!(results.iter().filter(|r| r.is_ok()).count(), 1, "{results:?}");
+        let rows = backend.fetch_table(&TableRef::new("strata_app", "posts").on("live"), &TableQuery::default()).unwrap().rows;
+        assert_eq!(rows.iter().map(|r| r.values[2].as_deref()).collect::<Vec<_>>(), [Some("hello")]);
+
+        // A failed Apply wrote nothing and can be tried again.
+        let session = backend.propose_changes(&proposal(vec![statement("INSERT INTO strata_app.posts (id, title) VALUES (1, 'Again')")])).unwrap();
+        for _ in 0..2 {
+            let err = backend.resolve_session(&session.id, Resolution::Apply(vec![session.changes[0].id.clone()])).unwrap_err();
+            assert!(err.to_string().contains("duplicate key"), "{err}");
+        }
+        assert_eq!(backend.withdraw_session(&session.id, &session.agent).unwrap(), SessionStatus::Withdrawn);
+
         // Refused proposals leave nothing behind; the history is newest first.
         let sessions = backend.agent_sessions().unwrap();
-        assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["stale", "applied"]);
+        assert_eq!(sessions.iter().map(|s| s.status.label()).collect::<Vec<_>>(), ["withdrawn", "applied", "applied", "stale", "applied"]);
 
         // ---- the MCP tools agents call, over the same backend
         use crate::mcp::tools;
@@ -759,26 +805,6 @@ pub(crate) mod tests {
 
     /// A backend over a temporary connections file. Hosts point at a closed
     /// port: a test passes only if the rule fires before any connection.
-    #[test]
-    fn history_keeps_the_newest_statements() {
-        let (backend, dir) = offline_backend(CONNECTIONS);
-        let outcome = QueryOutcome::Failed(strata_core::console::QueryError {
-            message: String::new(),
-            line: None,
-            context: String::new(),
-            suggestion: None,
-            elapsed_ms: 0,
-        });
-        for i in 0..HISTORY_LIMIT + 10 {
-            backend.record(&format!("SELECT {i}"), &outcome);
-        }
-        let history = backend.query_history();
-        assert_eq!(history.len(), HISTORY_LIMIT);
-        assert_eq!(history[0].sql, format!("SELECT {}", HISTORY_LIMIT + 9));
-        let ids: std::collections::HashSet<_> = history.iter().map(|h| h.id.clone()).collect();
-        assert_eq!(ids.len(), HISTORY_LIMIT, "ids stay unique");
-        std::fs::remove_dir_all(dir).ok();
-    }
 
     #[test]
     fn a_test_never_sends_the_stored_password_to_another_server() {
@@ -860,10 +886,14 @@ pub(crate) mod tests {
         let (backend, dir) = offline_backend(CONNECTIONS);
         let mut changes = ChangeSet::default();
         changes.toggle_delete("1");
+        let mut new_row = ChangeSet::default();
+        new_row.add_row(Default::default());
         for name in ["prod-db", "mystery", "dev"] {
             let table = TableRef::new("public", "users").on(name);
-            let err = backend.apply(&table, &changes).unwrap_err().to_string();
-            assert!(err.contains("read-only") && err.contains("nothing was written"), "{name}: {err}");
+            for changes in [&changes, &new_row] {
+                let err = backend.apply(&table, changes).unwrap_err().to_string();
+                assert!(err.contains("read-only") && err.contains("nothing was written"), "{name}: {err}");
+            }
         }
         // A writable connection gets past the rule (and fails to connect).
         let err = backend.apply(&TableRef::new("public", "users").on("staging"), &changes).unwrap_err().to_string();

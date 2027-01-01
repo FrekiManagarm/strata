@@ -190,6 +190,9 @@ impl Workspace {
         if route == Route::Vectors && !crate::backend::get(cx).explores_vectors() {
             return;
         }
+        if route == Route::Console {
+            self.console.update(cx, |v, cx| v.refresh_history(cx));
+        }
         self.route = route;
         // The sidebar marks the table the screen is on.
         let table = match route {
@@ -659,9 +662,19 @@ impl Workspace {
         }
     }
 
-    fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_console(&mut self, _: &Entity<ConsoleView>, event: &ConsoleEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            ConsoleEvent::Navigate(route) => self.navigate(*route, cx),
+            ConsoleEvent::Drafted(draft) => {
+                let staged = self.data.update(cx, |v, cx| v.stage_draft(draft, window, cx));
+                self.console.update(cx, |v, cx| match staged {
+                    Ok(new_rows) => v.draft_staged(new_rows, cx),
+                    Err(why) => v.draft_refused(why, cx),
+                });
+            }
+            ConsoleEvent::ViewDrafts(table) => {
+                self.data.update(cx, |v, cx| v.open_editable(table.clone(), window, cx));
+                self.navigate(Route::Data, cx);
+            }
         }
     }
 

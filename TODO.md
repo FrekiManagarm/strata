@@ -21,7 +21,7 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 ## 3. Console SQL
 
 - [ ] Requêtes sauvegardées (`saved_queries` renvoie `vec![]`).
-- [ ] Sauvegarder l'historique des requêtes (aujourd'hui en mémoire).
+- [x] Sauvegarder l'historique des requêtes (`console_history.json`, 500 dernières).
 - [ ] Sélecteur explicite de connexion (aujourd'hui : la connexion de la dernière table ouverte).
 
 ## 4. Vue Data : suites de la stabilisation
@@ -32,7 +32,9 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 - [ ] Ne pas rapatrier en entier les grosses valeurs (`bytea`, longs textes, JSON) : tronquer côté serveur et
       charger la valeur complète à la demande dans l'inspecteur.
 - [ ] Rouvrir au démarrage la dernière table consultée (via `Backend::start_view`).
-- [ ] Insertion de lignes depuis la grille (seuls la modification et la suppression existent).
+- [x] Insertion et duplication de lignes depuis la grille, en brouillon comme le reste.
+- [x] `INSERT` depuis la console et les agents, sur les mêmes brouillons.
+- [ ] Insertion dans les tables sans clé primaire ou à clé composite (en lecture seule aujourd'hui).
 
 ## 5. Grandes fonctionnalités : la confiance entre l'agent, l'utilisateur et la base
 
@@ -55,7 +57,7 @@ Dans cet ordre. Le relais MCP (§1), dont dépend tout ce qui touche aux agents,
 ### 5.3 Changements de schéma en drafts (DDL)
 
 - [ ] Intercepter les `ALTER TABLE`, `CREATE INDEX`, `DROP …` (console et agents) comme drafts, au même titre
-      que `UPDATE` et `DELETE`.
+      que les `INSERT`, `UPDATE` et `DELETE`.
 - [ ] Review avec un diff de schéma et une analyse de risque : verrou `ACCESS EXCLUSIVE`, réécriture de table,
       `CREATE INDEX` sans `CONCURRENTLY`, `NOT NULL` sans valeur par défaut sur une grosse table.
 - [ ] Exporter le draft en fichier de migration (sqlx, Prisma, Drizzle, Rails…) au lieu de l'appliquer.

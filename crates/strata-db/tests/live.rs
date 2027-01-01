@@ -208,7 +208,7 @@ fn live_round_trip() {
     // ---- apply the update draft for real
     let mut changes = ChangeSet::default();
     draft.stage_into(&mut changes);
-    assert_eq!(db.apply(&p, &users(), &changes).unwrap(), (2, 0));
+    assert_eq!(db.apply(&p, &users(), &changes).unwrap().counts(), (0, 2, 0));
     let QueryOutcome::Rows(rs) =
         db.run_sql(&p, "SELECT count(*) FROM strata_live.users WHERE plan = 'free' AND mrr_cents = 0").unwrap()
     else {

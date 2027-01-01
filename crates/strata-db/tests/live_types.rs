@@ -218,7 +218,7 @@ fn awkward_names_page_and_apply() {
     let mut changes = ChangeSet::default();
     changes.stage_row("1", [("select".into(), Some("chosen".into())), ("a.b".into(), None)], &page.rows[0], &page.columns);
     changes.toggle_delete("2");
-    assert_eq!(db.apply(&p, &table, &changes).unwrap(), (1, 1));
+    assert_eq!(db.apply(&p, &table, &changes).unwrap().counts(), (0, 1, 1));
     assert_eq!(
         common::value(&p, r#"SELECT "select" || coalesce("a.b", '∅') || (SELECT count(*) FROM "Ünï Cødé 2"."we""ird tab") FROM "Ünï Cødé 2"."we""ird tab" WHERE "Id" = 1"#).as_deref(),
         Some("chosen∅1204")

@@ -155,6 +155,7 @@ fn status_tag(status: &SessionStatus) -> &'static str {
         SessionStatus::Applied => "applied",
         SessionStatus::Rejected(_) => "rejected",
         SessionStatus::Stale => "stale",
+        SessionStatus::Unknown => "unknown",
         SessionStatus::Withdrawn => "withdrawn",
     }
 }
@@ -166,6 +167,9 @@ fn status_detail(status: &SessionStatus) -> &'static str {
         SessionStatus::Applied => "The user applied the changes they kept, in one transaction.",
         SessionStatus::Rejected(_) => "The user rejected it: nothing was written. Read their reply.",
         SessionStatus::Stale => "Rows changed since you proposed: nothing was written. Read them again and propose again.",
+        SessionStatus::Unknown => {
+            "The user applied it, but the connection dropped before the database confirmed: read the tables to see whether it was written, before proposing again."
+        }
         SessionStatus::Withdrawn => "You withdrew it: nothing was written.",
     }
 }
@@ -175,10 +179,14 @@ fn session_json(session: &AgentSession) -> Value {
         .changes
         .iter()
         .map(|c| {
-            json!({
+            let mut change = json!({
                 "id": c.id, "kind": c.kind.keyword(), "table": c.table, "summary": c.summary,
                 "rows": c.rows.len(), "sql": c.to_sql(),
-            })
+            });
+            if !c.created_keys.is_empty() {
+                change["created_keys"] = json!(c.created_keys);
+            }
+            change
         })
         .collect();
     let mut value = json!({

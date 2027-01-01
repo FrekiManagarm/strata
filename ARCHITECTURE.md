@@ -50,8 +50,30 @@ Edits in the data viewer never write immediately. They go into a
 `strata_core::changeset::ChangeSet` (per table), are shown in the grid, and are
 sent with `Backend::apply` in one transaction after the user confirms in
 `views::data::apply_dialog`. Writes typed in the SQL console are intercepted
-by the backend the same way. Agents' changes arrive as `AgentSession`s and are
+by the backend, and the rows they would change join the drafts of their
+table (`DataView::stage_draft`), which opens to show them. Agents' changes arrive as `AgentSession`s and are
 applied or rejected from the agent review screen.
+
+New rows (`views/data/new_rows.rs`) are a list of their own in the
+`ChangeSet`, under provisional keys no stored row can have (`is_new_key`);
+`apply_statements` refuses such a key in an `UPDATE` or a `DELETE`. Only the
+values given are sent: a column left alone is absent from the `INSERT`, and
+the screen shows what Postgres will store (`Column::when_omitted`). Apply runs
+updates, deletes, then inserts, and each `INSERT` returns the row as stored,
+which the inspector shows even when the page or the filters leave it out.
+
+A typed `INSERT` becomes such rows (`strata_drafts::InsertPlan`): its values,
+from `VALUES` or a `SELECT`, are computed in a read-only transaction and cast
+to their column's type, and nothing is inserted. Columns left out or given as
+`DEFAULT` stay up to Postgres. `ON CONFLICT`, `RETURNING`, `OVERRIDING` and
+`nextval()` are refused.
+
+A read-only transaction doesn't stop everything: `strata-drafts` also refuses
+functions that act outside it (`pg_terminate_backend()`, `pg_sleep()`,
+`dblink()`…) and those that run SQL given as text (`query_to_xml()`,
+`ts_stat()`…), wherever they are called. `crosstab()` is allowed when its
+queries are plain string constants, checked in turn. A function written by the
+user that runs such SQL itself isn't detected.
 
 ## Releases and self-update
 
@@ -126,6 +148,9 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   data-modifying CTE) and the whole query by `analyze`, then runs in a
   `READ ONLY` transaction. The statement shown above the grid is
   `TableQuery::to_sql`.
+- **New rows.** They are listed above the loaded rows, whatever the sort and
+  the filters, until Apply writes them. Grid positions count them first
+  (`DataView::key_at`, `position_of`).
 - **Read-only tables.** Rows are edited by their primary key, so only
   tables with a single-column one are editable (`TableData::read_only_reason`).
   Composite keys, no key, no columns, or a read-only connection (prod): the
@@ -143,6 +168,9 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 `main.rs` installs `backend::PgBackend` by default, or `MockBackend` with
 `STRATA_BACKEND=mock` (fixtures, no server; used by `cook/shoot.sh`).
 
+- `backend/history.rs`: what ran from the console, in `console_history.json`
+  (0600, next to `connections.toml`): the last 500 statements, at most 2 MB of
+  SQL. An `ALTER ROLE … PASSWORD` stays in memory. Agents' reads aren't in it.
 - `backend/store.rs`: saved connections in `connections.toml` (OS config
   dir, or `$STRATA_CONFIG_DIR`), passwords in the system keychain
   (`keyring`, service `dev.strata.Strata`). The file never holds a secret.
@@ -150,7 +178,7 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   setting. A new connection can't take an existing name; editing (the button
   on its row in the sidebar) replaces the connection in place, and an
   empty password field keeps the stored password (a test uses it too).
-  Renaming moves its keychain entry, agent access and agent sessions with it, and its open
+  Renaming moves its keychain entry, agent access, agent sessions and console history with it, and its open
   tabs follow, drafts included. Deleting (from the same screen, after a
   confirmation) removes its settings, its password and its tabs. Neither is
   allowed while its tables have drafts not yet applied. A missing or unknown `environment` is prod, and prod is
@@ -171,15 +199,17 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
 - Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
   saved in `connections.toml`; missing means `none`, and a read-only
   connection (prod included) never gets more than `read`.
-  `Backend::propose_changes` takes an agent's `UPDATE`s and `DELETE`s and
-  drafts them like the console does (`strata_drafts::analyze`, then the
+  `Backend::propose_changes` takes an agent's `INSERT`s, `UPDATE`s and
+  `DELETE`s and drafts them like the console does (`strata_drafts::analyze`, then the
   preview `SELECT`), so the values shown as "before" come from the database.
   With `read` access the attempt is recorded as `Blocked` and nothing runs.
   `backend/sessions.rs` keeps sessions in `agent_sessions.json` (0600, next
   to the connections; pending ones always, plus the last 200 resolved).
   Apply writes exactly the reviewed rows, by primary key, for every table
   in one transaction (`Db::apply_all`); a row changed since the agent read
-  it makes the session `Stale` and nothing is written.
+  it makes the session `Stale` and nothing is written. Tables are written in
+  the order the statements name them, and the keys of the rows inserted are
+  kept with the session: `get_session` returns them (`created_keys`).
 
 ## Tests
 

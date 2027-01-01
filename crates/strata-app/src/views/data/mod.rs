@@ -9,6 +9,7 @@
 //! - [`grid`]: the table itself
 //! - [`column_filter`]: the filter popover of a column header
 //! - [`inspector`]: the row panel and its live fields
+//! - [`new_rows`]: rows added from the grid
 //! - [`apply_dialog`]: the confirmation overlay
 //! - [`tabs`]: which tables are open in which pane
 //! - [`lens`]: tab bars, breadcrumb, actions menu and the split layout
@@ -21,9 +22,11 @@ mod grid;
 mod grid_tests;
 mod inspector;
 mod lens;
+mod new_rows;
 mod side_pane;
 mod tabs;
 
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::time::Instant;
 
@@ -44,7 +47,7 @@ use inspector::RowEditor;
 use lens::Popup;
 use side_pane::SidePane;
 use strata_core::catalog::CatalogNode;
-use strata_core::changeset::ChangeSet;
+use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, is_new_key};
 use strata_core::query::{ColumnFilter, Filter, Sort, TableQuery};
 use strata_core::sql;
 use strata_core::table::{
@@ -83,6 +86,7 @@ struct Parked {
     selected: Option<RowKey>,
     changes: ChangeSet,
     originals: BTreeMap<RowKey, Row>,
+    layout: Vec<String>,
 }
 
 /// Fetch the next page when fewer than this many loaded rows remain below
@@ -187,6 +191,15 @@ pub struct DataView {
     /// made scrolling and hovering lag.
     pretty_json: std::cell::RefCell<HashMap<u64, SharedString>>,
     originals: BTreeMap<RowKey, Row>,
+    /// The columns `originals` and `written` have a value for, in order: the
+    /// ones last loaded.
+    layout: Vec<String>,
+    /// The last row Apply inserted, as stored: the inspector shows it even
+    /// when it isn't among the loaded rows. Dropped by the next reload.
+    written: Option<(RowKey, Row)>,
+    /// The table Apply is writing to: its drafts can't be sent again, nor
+    /// changed, until it is done.
+    applying: Option<TableRef>,
     show_pending_sql: bool,
     toast: Option<Toast>,
 }
@@ -246,6 +259,9 @@ impl DataView {
             changes: ChangeSet::default(),
             originals: BTreeMap::new(),
             pretty_json: Default::default(),
+            written: None,
+            layout: vec![],
+            applying: None,
             show_pending_sql: false,
             toast: None,
         };
@@ -273,7 +289,16 @@ impl DataView {
         self.sync_tabs(window, cx);
     }
 
-    /// The table in the focused pane, once one is open.
+    /// Open `table` in the left pane, the one that edits, even if the right
+    /// one has it.
+    pub fn open_editable(&mut self, table: TableRef, window: &mut Window, cx: &mut Context<Self>) {
+        self.tabs.focus = Side::Left;
+        if self.tabs.right.contains(&table) {
+            self.tabs.move_to(Side::Left, &table);
+        }
+        self.open_table(table, window, cx);
+    }
+
     /// Open `table` on the row where `key_column = key` (back from the
     /// relations graph): the WHERE filter narrows the grid to it, and the
     /// inspector shows it.
@@ -324,6 +349,7 @@ impl DataView {
                 selected: self.selected.take(),
                 changes: std::mem::take(&mut self.changes),
                 originals: std::mem::take(&mut self.originals),
+                layout: std::mem::take(&mut self.layout),
             },
         );
         let back = self.parked.remove(&table).unwrap_or_default();
@@ -333,6 +359,7 @@ impl DataView {
         self.selected = back.selected;
         self.changes = back.changes;
         self.originals = back.originals;
+        self.layout = back.layout;
         let typed = self.custom_where.clone();
         self.where_input.update(cx, |input, cx| input.set_value(typed, window, cx));
         self.filter_popover = None;
@@ -455,6 +482,7 @@ impl DataView {
         self.loading = true;
         self.loading_more = false;
         self.next_page = None;
+        self.written = None;
         self.generation += 1;
         let generation = self.generation;
         self.grid_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -476,6 +504,7 @@ impl DataView {
                         }
                         this.next_page = next_query(&query, &data, data.rows.len());
                         this.data = Some(data);
+                        this.follow_columns();
                         // Its fields may hold older values.
                         this.editor = None;
                         this.load_references(cx);
@@ -552,8 +581,9 @@ impl DataView {
             return;
         }
         // Foreign keys point at a single-column key; positional row ids
-        // (tables without one) mean nothing to the server.
-        if self.data.as_ref().is_some_and(|d| d.single_key().is_none()) {
+        // (tables without one) mean nothing to the server, nor do the keys
+        // of rows it doesn't have yet.
+        if is_new_key(&key) || self.data.as_ref().is_some_and(|d| d.single_key().is_none()) {
             self.references = Some((key, vec![]));
             self.references_error = None;
             return;
@@ -588,7 +618,10 @@ impl DataView {
 
     /// The row as stored in the database (before drafts).
     fn stored_row(&self, key: &str) -> Option<&Row> {
-        self.originals.get(key).or_else(|| self.data.as_ref()?.row_by_key(key))
+        self.originals
+            .get(key)
+            .or_else(|| self.data.as_ref()?.row_by_key(key))
+            .or_else(|| self.written.as_ref().filter(|(k, _)| k == key).map(|(_, row)| row))
     }
 
     fn select(&mut self, key: RowKey, cx: &mut Context<Self>) {
@@ -646,19 +679,89 @@ impl DataView {
     }
 
     fn toggle_delete(&mut self, key: &str, cx: &mut Context<Self>) {
-        if self.read_only().is_some() {
+        if self.read_only().is_some() || self.locked(cx) {
             return;
         }
-        self.remember_original(key);
+        if is_new_key(key) {
+            self.originals.remove(key);
+        } else {
+            self.remember_original(key);
+        }
         self.changes.toggle_delete(key);
+        self.forget_missing_selection(cx);
         self.editor = None;
         self.toast = None;
         cx.notify();
     }
 
+    /// Add the rows of a console write to the drafts of its table, which is
+    /// opened: drafts never wait where nothing shows them. Returns how many
+    /// new rows wait there in all; `Err` says why these can't be added.
+    pub fn stage_draft(&mut self, draft: &DraftProposal, window: &mut Window, cx: &mut Context<Self>) -> Result<usize, String> {
+        let Some(key_index) = paging_key(&draft.columns).and_then(|k| draft.columns.iter().position(|c| c.name == k.name)) else {
+            return Err(format!("{} needs a single-column primary key for its rows to become a draft.", draft.table));
+        };
+        if self.applying.as_ref() == Some(&draft.table) {
+            return Err(format!(
+                "The last changes to {} are still being applied. Nothing was drafted: run this again in a moment.",
+                draft.table
+            ));
+        }
+        self.open_editable(draft.table.clone(), window, cx);
+
+        // The console just read the table: its columns are the current ones.
+        let names: Vec<String> = draft.columns.iter().map(|c| c.name.clone()).collect();
+        if self.layout.is_empty() {
+            self.layout = names.clone();
+        }
+        for row in draft.rows.iter().filter(|r| !matches!(r.action, DraftAction::Insert(_))) {
+            let key = row.stored.values[key_index].clone().unwrap_or_default();
+            let fresh = |name: &String| names.iter().position(|n| n == name).and_then(|i| row.stored.values[i].clone());
+            match self.originals.entry(key) {
+                Entry::Vacant(e) => {
+                    e.insert(Row { values: self.layout.iter().map(fresh).collect() });
+                }
+                // Drafted before: only the cells set again were read again.
+                Entry::Occupied(mut e) => {
+                    let DraftAction::Update(cells) = &row.action else { continue };
+                    for (name, _) in cells {
+                        if let Some(i) = self.layout.iter().position(|n| n == name) {
+                            e.get_mut().values[i] = fresh(name);
+                        }
+                    }
+                }
+            }
+        }
+        let new_before = self.changes.insert_count();
+        draft.stage_into(&mut self.changes);
+        for row in &self.changes.new_rows()[new_before..] {
+            self.originals.insert(row.key.clone(), Row { values: vec![None; self.layout.len()] });
+        }
+        self.originals.retain(|key, _| is_new_key(key) || self.changes.is_edited(key) || self.changes.is_deleted(key));
+        self.editor = None;
+        self.toast = None;
+        let added = self.changes.new_rows().get(new_before).map(|r| r.key.clone());
+        let first = added.or_else(|| draft.rows.iter().filter_map(|r| r.stored.values[key_index].clone()).find(|k| self.originals.contains_key(k)));
+        if let Some(key) = first {
+            if let Some(at) = self.position_of(&key).filter(|_| is_new_key(&key)) {
+                self.grid_scroll.scroll_to_item(at, ScrollStrategy::Center);
+            }
+            self.select(key, cx);
+        }
+        if self.layout != names {
+            self.reload(cx);
+        }
+        cx.notify();
+        Ok(self.changes.insert_count())
+    }
+
     fn discard_all(&mut self, cx: &mut Context<Self>) {
+        if self.locked(cx) {
+            return;
+        }
         self.changes.clear();
         self.originals.clear();
+        self.forget_missing_selection(cx);
         self.editor = None;
         cx.notify();
     }
@@ -681,22 +784,29 @@ impl DataView {
 
     /// Send the changeset in one transaction, then reload the page.
     pub fn apply(&mut self, cx: &mut Context<Self>) {
+        if self.applying.is_some() {
+            return;
+        }
+        self.applying = Some(self.table.clone());
         let (table, changes) = (self.table.clone(), self.changes.clone());
+        let applied_to = table.clone();
         backend::spawn(
             cx,
             move |b| b.apply(&table, &changes),
-            |this, result, cx| {
+            move |this, result, cx| {
+                this.applying = None;
                 match result {
-                    Ok(report) => {
-                        this.changes.clear();
-                        this.originals.clear();
-                        this.references = None;
-                        this.toast = Some(Toast::Success(format!(
-                            "Applied: {} updated, {} deleted.",
-                            plural(report.updated as usize, "row"),
-                            plural(report.deleted as usize, "row")
-                        )));
-                        this.reload(cx);
+                    Ok(mut report) => {
+                        let counts = count_rows(&[(report.inserted.len(), "added"), (report.updated, "updated"), (report.deleted, "deleted")]);
+                        this.applied(&applied_to, report.inserted.pop(), cx);
+                        this.toast = Some(Toast::Success(format!("Applied: {counts}.")));
+                    }
+                    // Show what is there now, for the user to compare.
+                    Err(e) if matches!(e.downcast_ref(), Some(strata_db::Error::Unknown(_))) => {
+                        if applied_to == this.table {
+                            this.reload(cx);
+                        }
+                        this.toast = Some(Toast::Error(format!("{e:#}")));
                     }
                     Err(e) => {
                         this.toast = Some(Toast::Error(format!(
@@ -841,13 +951,8 @@ impl DataView {
         if self.changes.is_empty() {
             return None;
         }
-        let (updated, deleted) = (self.changes.update_count(), self.changes.delete_count());
-        let detail = [(updated, "updated"), (deleted, "deleted")]
-            .into_iter()
-            .filter(|(n, _)| *n > 0)
-            .map(|(n, what)| format!("{} {what}", plural(n, "row")))
-            .collect::<Vec<_>>()
-            .join(", ");
+        let changes = &self.changes;
+        let detail = count_rows(&[(changes.insert_count(), "added"), (changes.update_count(), "updated"), (changes.delete_count(), "deleted")]);
         Some(
             appear(
                 action_bar()
@@ -866,7 +971,7 @@ impl DataView {
                         cx.notify();
                     })))
                     .child(btn("discard", "Discard").on_click(cx.listener(|this, _, _, cx| this.discard_all(cx))))
-                    .child(btn_primary("apply", "Review and apply…").tooltip("⌘S").on_click(cx.listener(|this, _, _, cx| this.review(cx)))),
+                    .child(btn_primary("apply", "Review and apply…").tooltip("⌘S").on_click(cx.listener(|this, _, window, cx| this.review(window, cx)))),
                 "pending-in",
             ),
         )
@@ -915,7 +1020,9 @@ impl CommandTarget for DataView {
                 cx.notify();
             }
             Command::ToggleSplit => self.toggle_split(window, cx),
-            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(cx),
+            Command::Apply | Command::Submit if !self.changes.is_empty() => self.review(window, cx),
+            Command::InsertRow if self.can_insert() => self.insert_row(window, cx),
+            Command::DuplicateRow if self.can_insert() => self.duplicate_row(window, cx),
             Command::Dismiss if self.inspector_open => {
                 self.inspector_open = false;
                 cx.notify();
@@ -982,6 +1089,12 @@ impl Render for DataView {
             .children(inspector)
             .into_any_element()
     }
+}
+
+/// `2 rows added, 1 row deleted`, leaving out the zeros.
+fn count_rows(counts: &[(usize, &str)]) -> String {
+    let some = counts.iter().filter(|(n, _)| *n > 0);
+    some.map(|(n, what)| format!("{} {what}", plural(*n, "row"))).collect::<Vec<_>>().join(", ")
 }
 
 /// `1248903` → `1,248,903`.

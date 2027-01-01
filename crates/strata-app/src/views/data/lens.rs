@@ -437,6 +437,14 @@ impl DataView {
                     .flex_none()
                     .items_center()
                     .gap(px(2.))
+                    .when(self.can_insert(), |d| {
+                        d.child(
+                            icon_btn("insert-row", IconName::Plus)
+                                .test_support()
+                                .tooltip(tip("New row  ⌘I"))
+                                .on_click(cx.listener(|this, _, window, cx| this.insert_row(window, cx))),
+                        )
+                    })
                     .child(
                         icon_box("refresh", false)
                             .child(refresh_icon)

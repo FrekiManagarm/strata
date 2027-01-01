@@ -1,6 +1,6 @@
 //! Agent sessions: what coding agents propose over MCP, and what they may do.
 //!
-//! Agents never write directly. Their `UPDATE`s and `DELETE`s arrive as a
+//! Agents never write directly. Their `INSERT`s, `UPDATE`s and `DELETE`s arrive as a
 //! session of proposed changes that the user approves (all or some) or
 //! rejects with a message the agent receives.
 
@@ -14,7 +14,8 @@ fn literal(value: Option<&str>) -> String {
     let Some(value) = value else { return "NULL".into() };
     let digits = value.strip_prefix('-').unwrap_or(value);
     let (int, frac) = digits.split_once('.').unwrap_or((digits, "0"));
-    let number = !int.is_empty() && !frac.is_empty() && (int.chars().chain(frac.chars())).all(|c| c.is_ascii_digit());
+    // `0612` is a phone number or a code, not 612.
+    let number = !(int.len() > 1 && int.starts_with('0')) && !int.is_empty() && !frac.is_empty() && (int.chars().chain(frac.chars())).all(|c| c.is_ascii_digit());
     if number { value.to_string() } else { quote(value) }
 }
 
@@ -82,11 +83,17 @@ impl AgentKind {
 }
 
 /// A cell of a proposed row: unchanged, or changed from one value to
-/// another. `None` is SQL `NULL`.
+/// another; or, in a new row, given or left to Postgres. `None` is SQL
+/// `NULL`.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cell {
     Plain(Value),
     Diff { from: Value, to: Value },
+    Given(Value),
+    /// What Postgres will store, as [`Column::when_omitted`] says it.
+    ///
+    /// [`Column::when_omitted`]: super::table::Column::when_omitted
+    Omitted(String),
 }
 
 impl Cell {
@@ -104,7 +111,8 @@ impl Cell {
     /// The value after the change.
     pub fn new_value(&self) -> Option<&str> {
         match self {
-            Cell::Plain(v) | Cell::Diff { to: v, .. } => v.as_deref(),
+            Cell::Plain(v) | Cell::Diff { to: v, .. } | Cell::Given(v) => v.as_deref(),
+            Cell::Omitted(_) => None,
         }
     }
 }
@@ -118,6 +126,7 @@ pub fn display(value: &Value) -> &str {
 pub enum ChangeKind {
     Update,
     Delete,
+    Insert,
 }
 
 impl ChangeKind {
@@ -125,6 +134,7 @@ impl ChangeKind {
         match self {
             ChangeKind::Update => "UPDATE",
             ChangeKind::Delete => "DELETE",
+            ChangeKind::Insert => "INSERT",
         }
     }
 }
@@ -140,6 +150,8 @@ pub struct ProposedChange {
     pub summary: String,
     pub columns: Vec<String>,
     pub rows: Vec<Vec<Cell>>,
+    /// Once applied, the primary keys of the rows it inserted, in order.
+    pub created_keys: Vec<String>,
 }
 
 impl ProposedChange {
@@ -156,6 +168,21 @@ impl ProposedChange {
                 let ids: Vec<String> = self.rows.iter().map(id).collect();
                 format!("DELETE FROM {table} WHERE {key} IN ({});", ids.join(", "))
             }
+            ChangeKind::Insert => {
+                let given = |i: &usize| self.rows.iter().any(|r| matches!(r[*i], Cell::Given(_)));
+                let columns: Vec<usize> = (0..self.columns.len()).filter(given).collect();
+                if columns.is_empty() {
+                    return vec![format!("INSERT INTO {table} DEFAULT VALUES;"); self.rows.len()].join("\n");
+                }
+                let names: Vec<String> = columns.iter().map(|&i| ident(&self.columns[i])).collect();
+                let value = |cell: &Cell| match cell {
+                    Cell::Omitted(_) => "DEFAULT".into(),
+                    cell => literal(cell.new_value()),
+                };
+                let rows: Vec<String> =
+                    self.rows.iter().map(|r| format!("({})", columns.iter().map(|&i| value(&r[i])).collect::<Vec<_>>().join(", "))).collect();
+                format!("INSERT INTO {table} ({}) VALUES {};", names.join(", "), rows.join(", "))
+            }
             ChangeKind::Update => self
                 .rows
                 .iter()
@@ -166,7 +193,7 @@ impl ProposedChange {
                         .zip(r)
                         .filter_map(|(name, cell)| match cell {
                             Cell::Diff { to, .. } => Some(format!("{} = {}", ident(name), literal(to.as_deref()))),
-                            Cell::Plain(_) => None,
+                            _ => None,
                         })
                         .collect();
                     format!("UPDATE {table} SET {} WHERE {key} = {};", set.join(", "), id(r))
@@ -189,6 +216,9 @@ pub enum SessionStatus {
     /// Approved, but rows changed since the agent proposed: nothing was
     /// written, the agent has to read again and propose again.
     Stale,
+    /// Approved, but Postgres never confirmed: written or not, only the
+    /// tables can tell. Never applied again, it could add rows twice.
+    Unknown,
     /// Taken back by the agent before the user decided.
     Withdrawn,
 }
@@ -201,13 +231,9 @@ impl SessionStatus {
             SessionStatus::Applied => "applied",
             SessionStatus::Rejected(_) => "rejected",
             SessionStatus::Stale => "stale",
+            SessionStatus::Unknown => "unconfirmed",
             SessionStatus::Withdrawn => "withdrawn",
         }
-    }
-
-    /// Still waiting for the user: the agent may take it back.
-    pub fn is_open(&self) -> bool {
-        matches!(self, SessionStatus::Pending | SessionStatus::Blocked)
     }
 }
 
@@ -226,8 +252,8 @@ pub struct AgentSession {
     pub status: SessionStatus,
 }
 
-/// What an agent sends to propose changes: one or more `UPDATE`s and
-/// `DELETE`s on one connection. They become one session, reviewed and
+/// What an agent sends to propose changes: one or more `INSERT`s, `UPDATE`s
+/// and `DELETE`s on one connection. They become one session, reviewed and
 /// applied in one transaction.
 #[derive(Clone, Debug)]
 pub struct Proposal {
@@ -310,6 +336,7 @@ mod tests {
             summary: String::new(),
             columns: vec!["id".into(), "plan".into(), "mrr_cents".into()],
             rows,
+            created_keys: vec![],
         }
     }
 
@@ -329,6 +356,16 @@ mod tests {
         assert_eq!(c.to_sql(), r#"UPDATE public.users SET plan = NULL WHERE "Code" = 'ab';"#);
         c.kind = ChangeKind::Delete;
         assert_eq!(c.to_sql(), r#"DELETE FROM public.users WHERE "Code" IN ('ab');"#);
+    }
+
+    #[test]
+    fn insert_sql_leaves_to_postgres_what_wasnt_given() {
+        let auto = || Cell::Omitted("auto".into());
+        let given = |v: &str| Cell::Given(Some(v.into()));
+        let c = change(ChangeKind::Insert, vec![vec![auto(), given("it's"), given("0612")], vec![auto(), Cell::Omitted("'free'".into()), Cell::Given(None)]]);
+        assert_eq!(c.to_sql(), "INSERT INTO public.users (plan, mrr_cents) VALUES ('it''s', '0612'), (DEFAULT, NULL);");
+        let c = change(ChangeKind::Insert, vec![vec![auto(), auto(), auto()]]);
+        assert_eq!(c.to_sql(), "INSERT INTO public.users DEFAULT VALUES;");
     }
 
     #[test]

@@ -1,8 +1,8 @@
 //! Draft changes to one table, waiting for the user to hit Apply.
 //!
-//! Strata never writes as you type: edits and deletes accumulate here, are
-//! shown in the grid (underlined / struck through), and are sent to the
-//! backend in one transaction when the user confirms.
+//! Strata never writes as you type: edits, deletes and new rows accumulate
+//! here, are shown in the grid, and are sent to the backend in one
+//! transaction when the user confirms.
 
 use std::collections::BTreeMap;
 
@@ -20,6 +20,42 @@ pub struct ChangeSet {
     expected: BTreeMap<RowKey, BTreeMap<String, Value>>,
     /// Rows to delete, in the order the user marked them.
     deletes: Vec<RowKey>,
+    /// Rows to insert, in the order they were added.
+    inserts: Vec<NewRow>,
+    /// Rows ever added, so a provisional key is never used twice.
+    added: u64,
+}
+
+/// A row to insert.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NewRow {
+    /// Its provisional key (see [`is_new_key`]).
+    pub key: RowKey,
+    /// The values given. A column that isn't here is left out of the
+    /// `INSERT`, and Postgres decides; `None` is an explicit `NULL`.
+    pub cells: BTreeMap<String, Value>,
+}
+
+/// Starts the provisional keys of new rows. Postgres refuses this character
+/// in any text, so no stored row can have such a key.
+const NEW_KEY: char = '\0';
+
+/// Whether `key` is the provisional key of a new row. Never put it in SQL.
+pub fn is_new_key(key: &str) -> bool {
+    key.starts_with(NEW_KEY)
+}
+
+/// The values a copy of `row` starts with. The key, the unique columns and
+/// the ones Postgres computes are left out: they can't be the same.
+pub fn duplicate(columns: &[Column], row: &Row) -> BTreeMap<String, Value> {
+    columns
+        .iter()
+        .zip(&row.values)
+        .filter(|(c, _)| !c.primary_key && !c.unique && !c.generated)
+        // A NULL only needs saying when Postgres would store something else.
+        .filter(|(c, v)| v.is_some() || c.default.is_some())
+        .map(|(c, v)| (c.name.clone(), v.clone()))
+        .collect()
 }
 
 /// Rows a console write would touch, turned into a draft instead of run.
@@ -32,8 +68,19 @@ pub struct DraftProposal {
 }
 
 impl DraftProposal {
+    /// How many rows it would change: a row that already holds the values
+    /// set isn't one.
+    pub fn changed_rows(&self) -> usize {
+        let at = |name: &str| self.columns.iter().position(|c| c.name == name);
+        let changes = |row: &&DraftRow| match &row.action {
+            DraftAction::Delete | DraftAction::Insert(_) => true,
+            DraftAction::Update(cells) => cells.iter().any(|(name, to)| at(name).is_some_and(|i| row.stored.values[i] != *to)),
+        };
+        self.rows.iter().filter(changes).count()
+    }
+
     /// Add these rows to `changes`: deletes are marked (never un-marked),
-    /// updates are staged like inspector edits. Rows are identified by the
+    /// updates are staged like inspector edits, new rows are added. Rows are identified by the
     /// primary key; without a single-column one, nothing is staged.
     pub fn stage_into(&self, changes: &mut ChangeSet) {
         let Some(key) = crate::table::paging_key(&self.columns).and_then(|k| self.columns.iter().position(|c| c.name == k.name))
@@ -43,6 +90,9 @@ impl DraftProposal {
         for row in &self.rows {
             let id = row.stored.values[key].clone().unwrap_or_default();
             match &row.action {
+                DraftAction::Insert(cells) => {
+                    changes.add_row(cells.iter().cloned().collect());
+                }
                 DraftAction::Delete if !changes.is_deleted(&id) => changes.toggle_delete(&id),
                 DraftAction::Delete => {}
                 DraftAction::Update(cells) => changes.stage_row(&id, cells.iter().cloned(), &row.stored, &self.columns),
@@ -63,6 +113,9 @@ pub enum DraftAction {
     Delete,
     /// `(column, new value)` pairs, as the statement's `SET` computed them.
     Update(Vec<(String, Value)>),
+    /// The values given, in table column order; the others are left to
+    /// Postgres. `stored` is then all `NULL`.
+    Insert(Vec<(String, Value)>),
 }
 
 /// One pending statement, as listed in the Apply dialog.
@@ -78,16 +131,22 @@ pub enum RowChange {
     Delete {
         key: RowKey,
     },
+    Insert {
+        /// Provisional: for display and error messages only.
+        key: RowKey,
+        /// `(column, value)` in table column order, only the ones given.
+        cells: Vec<(String, Value)>,
+    },
 }
 
 impl ChangeSet {
     pub fn is_empty(&self) -> bool {
-        self.edits.is_empty() && self.deletes.is_empty()
+        self.edits.is_empty() && self.deletes.is_empty() && self.inserts.is_empty()
     }
 
     /// Number of statements Apply would run.
     pub fn pending_count(&self) -> usize {
-        self.update_count() + self.deletes.len()
+        self.update_count() + self.deletes.len() + self.inserts.len()
     }
 
     /// Updates that will run (an edited row that is also deleted only deletes).
@@ -99,6 +158,53 @@ impl ChangeSet {
         self.deletes.len()
     }
 
+    pub fn insert_count(&self) -> usize {
+        self.inserts.len()
+    }
+
+    /// Add a row to insert, with the values it starts with. Returns its
+    /// provisional key.
+    pub fn add_row(&mut self, cells: BTreeMap<String, Value>) -> RowKey {
+        self.added += 1;
+        let key = format!("{NEW_KEY}new-{}", self.added);
+        self.inserts.push(NewRow { key: key.clone(), cells });
+        key
+    }
+
+    /// The rows to insert, in the order they were added.
+    pub fn new_rows(&self) -> &[NewRow] {
+        &self.inserts
+    }
+
+    pub fn new_row(&self, key: &str) -> Option<&NewRow> {
+        self.inserts.iter().find(|r| r.key == key)
+    }
+
+    /// Set a column of the new row `key`, or leave it to Postgres (`None`).
+    pub fn set_new_cell(&mut self, key: &str, column: &str, value: Option<Value>) {
+        let Some(row) = self.inserts.iter_mut().find(|r| r.key == key) else { return };
+        match value {
+            Some(v) => row.cells.insert(column.to_string(), v),
+            None => row.cells.remove(column),
+        };
+    }
+
+    /// Drop the values drafted for columns that aren't in `columns` any more:
+    /// nothing could show or write them. Returns those columns' names.
+    pub fn forget_missing_columns(&mut self, columns: &[Column]) -> Vec<String> {
+        let known = |name: &str| columns.iter().any(|c| c.name == name);
+        let mut gone = std::collections::BTreeSet::new();
+        let cells = self.edits.values_mut().chain(self.inserts.iter_mut().map(|r| &mut r.cells));
+        for cells in cells {
+            gone.extend(cells.keys().filter(|n| !known(n)).cloned());
+            cells.retain(|n, _| known(n));
+        }
+        self.expected.values_mut().for_each(|cells| cells.retain(|n, _| known(n)));
+        self.edits.retain(|_, cells| !cells.is_empty());
+        self.expected.retain(|_, cells| !cells.is_empty());
+        gone.into_iter().collect()
+    }
+
     pub fn is_deleted(&self, key: &str) -> bool {
         self.deletes.iter().any(|k| k == key)
     }
@@ -107,9 +213,12 @@ impl ChangeSet {
         &self.deletes
     }
 
-    /// Mark a row for deletion, or restore it if it already was.
+    /// Mark a row for deletion, or restore it if it already was. A new row
+    /// isn't stored yet: it just leaves the draft.
     pub fn toggle_delete(&mut self, key: &str) {
-        if let Some(i) = self.deletes.iter().position(|k| k == key) {
+        if is_new_key(key) {
+            self.inserts.retain(|r| r.key != key);
+        } else if let Some(i) = self.deletes.iter().position(|k| k == key) {
             self.deletes.remove(i);
         } else {
             self.deletes.push(key.to_string());
@@ -169,14 +278,15 @@ impl ChangeSet {
         }
     }
 
-    /// Whether row `key` has edited cells (not counting a delete).
+    /// Whether row `key` has values to overlay on the stored row: edited
+    /// cells (not counting a delete), or a new row's.
     pub fn is_edited(&self, key: &str) -> bool {
-        self.edits.contains_key(key)
+        self.edits.contains_key(key) || self.new_row(key).is_some()
     }
 
     /// Overlay the draft on `row` and return the indices of edited columns.
     pub fn apply_to(&self, key: &str, row: &mut Row, columns: &[Column]) -> Vec<usize> {
-        let Some(cells) = self.edits.get(key) else {
+        let Some(cells) = self.edits.get(key).or_else(|| Some(&self.new_row(key)?.cells)) else {
             return vec![];
         };
         let mut edited = vec![];
@@ -189,7 +299,8 @@ impl ChangeSet {
         edited
     }
 
-    /// Pending statements: updates first, then deletes.
+    /// Pending statements: updates, then deletes, then inserts, which can
+    /// then take a unique value the others freed.
     pub fn changes(&self, columns: &[Column]) -> Vec<RowChange> {
         let mut out = vec![];
         for (key, cells) in &self.edits {
@@ -213,6 +324,12 @@ impl ChangeSet {
         }
         for key in &self.deletes {
             out.push(RowChange::Delete { key: key.clone() });
+        }
+        for row in &self.inserts {
+            out.push(RowChange::Insert {
+                key: row.key.clone(),
+                cells: columns.iter().filter_map(|c| Some((c.name.clone(), row.cells.get(&c.name)?.clone()))).collect(),
+            });
         }
         out
     }
@@ -241,6 +358,15 @@ impl ChangeSet {
                 RowChange::Delete { key } => {
                     format!("DELETE FROM {} WHERE {} = {};", table.sql(), sql::ident(&key_column.name), key_lit(&key))
                 }
+                RowChange::Insert { cells, .. } if cells.is_empty() => format!("INSERT INTO {} DEFAULT VALUES;", table.sql()),
+                RowChange::Insert { cells, .. } => {
+                    let names: Vec<String> = cells.iter().map(|(name, _)| sql::ident(name)).collect();
+                    let values: Vec<String> = cells
+                        .iter()
+                        .map(|(name, v)| sql::literal(columns.iter().find(|c| c.name == *name).unwrap(), v))
+                        .collect();
+                    format!("INSERT INTO {} ({}) VALUES ({});", table.sql(), names.join(", "), values.join(", "))
+                }
             })
             .collect()
     }
@@ -249,6 +375,7 @@ impl ChangeSet {
         self.edits.clear();
         self.expected.clear();
         self.deletes.clear();
+        self.inserts.clear();
     }
 }
 
@@ -352,10 +479,82 @@ mod tests {
                 DraftRow { stored: row("2", "pro"), action: DraftAction::Delete },
             ],
         };
+        assert_eq!(proposal.changed_rows(), 2);
         let mut changes = ChangeSet::default();
         changes.toggle_delete("2");
         proposal.stage_into(&mut changes);
         assert_eq!(changes.update_count(), 1);
         assert!(changes.is_deleted("2"), "an already deleted row stays deleted");
+    }
+
+    #[test]
+    fn a_new_row_is_an_insert_of_the_values_given() {
+        let table = TableRef::new("public", "users");
+        let mut cs = ChangeSet::default();
+        let key = cs.add_row(BTreeMap::new());
+        assert!(is_new_key(&key) && !is_new_key("new-1") && !is_new_key("#1"));
+        assert_eq!((cs.pending_count(), cs.insert_count(), cs.is_empty()), (1, 1, false));
+        assert_eq!(cs.to_sql(&table, &columns(), &columns()[0]), ["INSERT INTO public.users DEFAULT VALUES;"]);
+
+        cs.set_new_cell(&key, "mrr", Some(None));
+        cs.set_new_cell(&key, "plan", Some(Some("it's".into())));
+        assert_eq!(cs.to_sql(&table, &columns(), &columns()[0]), ["INSERT INTO public.users (plan, mrr) VALUES ('it''s', NULL);"]);
+        let mut shown = Row { values: vec![None; 3] };
+        assert_eq!(cs.apply_to(&key, &mut shown, &columns()), [1, 2], "an explicit NULL counts as given");
+
+        cs.set_new_cell(&key, "mrr", None);
+        assert_eq!(cs.new_rows()[0].cells.len(), 1, "back to Postgres's choice");
+    }
+
+    #[test]
+    fn deleting_a_new_row_only_drops_it() {
+        let mut cs = ChangeSet::default();
+        let first = cs.add_row(BTreeMap::new());
+        let second = cs.add_row(BTreeMap::new());
+        cs.toggle_delete(&first);
+        assert_eq!((cs.pending_count(), cs.delete_count()), (1, 0));
+        assert_eq!(cs.new_rows()[0].key, second);
+        cs.clear();
+        assert!(cs.is_empty());
+        let third = cs.add_row(BTreeMap::new());
+        assert!(third != first && third != second, "keys are never reused");
+    }
+
+    #[test]
+    fn inserts_come_after_updates_and_deletes() {
+        let mut cs = ChangeSet::default();
+        cs.add_row(BTreeMap::new());
+        cs.toggle_delete("2");
+        cs.stage_diff("1", [("plan".into(), Some("free".into()), Some("pro".into()))]);
+        let kinds: Vec<&str> = cs
+            .changes(&columns())
+            .iter()
+            .map(|c| match c {
+                RowChange::Update { .. } => "update",
+                RowChange::Delete { .. } => "delete",
+                RowChange::Insert { .. } => "insert",
+            })
+            .collect();
+        assert_eq!(kinds, ["update", "delete", "insert"]);
+    }
+
+    #[test]
+    fn a_copy_leaves_out_what_cannot_be_the_same() {
+        use crate::table::ColumnDefault;
+        let text = |n: &str| Column::new(n, "text", ColumnKind::Text);
+        let mut computed = text("slug");
+        computed.generated = true;
+        let columns = [
+            text("id").primary_key(),
+            text("email").unique(),
+            computed,
+            text("plan").default(ColumnDefault::Expression("'free'".into())),
+            text("note"),
+            text("name"),
+        ];
+        let some = |v: &str| Some(v.to_string());
+        let row = Row { values: vec![some("1"), some("a@b.c"), some("a"), None, None, some("Ana")] };
+        let cells: Vec<(String, Value)> = duplicate(&columns, &row).into_iter().collect();
+        assert_eq!(cells, [("name".into(), some("Ana")), ("plan".into(), None)], "plan's NULL isn't its default");
     }
 }

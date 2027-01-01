@@ -14,8 +14,10 @@
 //! one all fit) and keep async runtimes out of the views.
 
 mod fixtures;
+mod history;
 mod mock;
 pub(crate) mod pg;
+mod private_file;
 mod sessions;
 mod store;
 
@@ -30,18 +32,20 @@ use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
 use strata_core::query::{ColumnFilter, Sort, TableQuery};
-use strata_core::table::{Reference, RowKey, TableData, TableRef, Value};
+use strata_core::table::{Reference, RowKey, StoredRow, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
 
 pub use mock::MockBackend;
 pub use pg::PgBackend;
 
-/// A saved query shown in the console's history.
+/// A statement shown in the console's history.
 #[derive(Clone, Debug)]
 pub struct HistoryEntry {
     pub id: String,
     pub title: String,
     pub sql: String,
+    /// The connection it ran on.
+    pub connection: String,
     /// When it ran and how it went, e.g. `2 min ago · 6 rows · 14 ms`.
     pub detail: String,
     pub status: HistoryStatus,
@@ -64,6 +68,8 @@ pub struct ApplyPreview {
 
 #[derive(Clone, Debug)]
 pub struct ApplyReport {
+    /// The new rows as stored, in the order they were added.
+    pub inserted: Vec<StoredRow>,
     pub updated: usize,
     pub deleted: usize,
 }
@@ -124,7 +130,9 @@ pub trait Backend: Send + Sync + 'static {
     fn cancel_query(&self, _connection: &str) -> Result<()> {
         Ok(())
     }
+    /// What ran from the console, newest first.
     fn query_history(&self) -> Vec<HistoryEntry>;
+    fn clear_history(&self) -> Result<()>;
     fn saved_queries(&self) -> Vec<String>;
 
     // ---- connections
@@ -198,7 +206,7 @@ pub fn agent_connection(entries: &[AgentAccessEntry], name: &str) -> Result<Agen
 /// Agents read through `agent_read`; writes go through `propose_changes`.
 fn only_reads(sql: &str) -> Result<()> {
     match strata_drafts::analyze(sql) {
-        Ok(strata_drafts::Analysis::Write(_)) => {
+        Ok(strata_drafts::Analysis::Write(_) | strata_drafts::Analysis::Insert(_)) => {
             anyhow::bail!("This is a write: propose it with propose_changes, the user reviews it first. Nothing was run.")
         }
         Ok(strata_drafts::Analysis::Refused(why)) => anyhow::bail!("{why}"),

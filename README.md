@@ -21,7 +21,7 @@ Nothing touches your database until you've seen the diff and pressed Apply.
 Coding agents are good at SQL. Letting them run it against a real database is a different story.
 Strata sits between them and Postgres:
 
-- **Drafts, not writes.** Edits in the grid, `UPDATE`s typed in the console and changes from agents all go into a change set.
+- **Drafts, not writes.** Edits in the grid, rows added there, `INSERT`s, `UPDATE`s and `DELETE`s typed in the console, and changes from agents all go into a change set.
   You review the diff row by row, then Apply runs it in one transaction.
 - **Prod is read-only.** Every connection has an environment (`local`, `staging`, `prod`). Prod, or any connection
   with no environment, can't be written to, and agents can never be given write access to it.
@@ -62,7 +62,7 @@ Strata is an early preview. Here's where each part stands:
 
 | Area | State |
 | --- | --- |
-| Data viewer: browse, filter, sort, paginate, edit, Apply | Works against real Postgres |
+| Data viewer: browse, filter, sort, paginate, add, edit and delete rows, Apply | Works against real Postgres |
 | Saved connections, keychain, environments, read-only prod | Works |
 | SQL console with write interception | Works |
 | Agent review and per-connection access | Works: sessions and access are saved |
@@ -99,6 +99,7 @@ STRATA_BACKEND=mock cargo run
 ```
 
 Connections are saved to `connections.toml` in your OS config directory (override with `STRATA_CONFIG_DIR`).
+What you run in the SQL console is kept next to it in `console_history.json`, as typed and not encrypted, readable by you only; **Clear** in the console removes it.
 Paste a `postgres://` URL on the welcome screen or in New connection (<kbd>⌘N</kbd>). Strata finds the servers running on this
 machine from Docker and open local ports only; it never reads `.env` files.
 
@@ -126,6 +127,8 @@ Strata isn't running; it works as soon as you open Strata, without restarting th
 | <kbd>⌘E</kbd> | SQL console |
 | <kbd>⌘↵</kbd> | Run, save or search (the screen's main action) |
 | <kbd>⌘S</kbd> | Apply pending changes |
+| <kbd>⌘I</kbd> | New row in the table |
+| <kbd>⌘D</kbd> | Duplicate the selected row |
 | <kbd>⌘\\</kbd> | Split the data viewer: a second table side by side, from any connection |
 | <kbd>⌃1</kbd>…<kbd>⌃9</kbd> | Switch to a connection |
 | <kbd>⌘N</kbd> | New connection |

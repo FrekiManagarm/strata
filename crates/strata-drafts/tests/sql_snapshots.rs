@@ -99,6 +99,46 @@ fn apply_dialog_and_apply_statements() {
 }
 
 #[test]
+fn new_rows() {
+    let table = TableRef::new("Sales Team", "order");
+    let cols = columns();
+    let mut changes = ChangeSet::default();
+    changes.add_row(Default::default());
+    changes.add_row(
+        [
+            ("plan".to_string(), Some("pro".to_string())),
+            ("Created At".to_string(), None),
+            ("email".to_string(), Some("o'brien@example.com".to_string())),
+            ("metadata".to_string(), Some(r#"{"a": 1}"#.to_string())),
+        ]
+        .into(),
+    );
+    changes.toggle_delete("9");
+    changes.stage_row("8", [("plan".to_string(), Some("pro".to_string()))], &row("8"), &cols);
+
+    let shown = sql::transaction(&changes.to_sql(&table, &cols, &cols[0]));
+    let run: Vec<String> = apply_statements(&table, &cols, &changes)
+        .unwrap()
+        .into_iter()
+        .map(|s| format!("{:?}: {}\n  params: {:?}", s.kind, s.sql, s.params))
+        .collect();
+    assert!(!run.concat().contains("new-"), "a provisional key never reaches SQL");
+    insta::assert_snapshot!(format!("-- shown in the Apply dialog\n{shown}\n\n-- run by Apply\n{}", run.join("\n")));
+
+    // A provisional key in an update, a column that is gone, or one Postgres computes.
+    let mut update = ChangeSet::default();
+    let key = changes.new_rows()[0].key.clone();
+    update.stage_diff(&key, [("plan".to_string(), None, Some("pro".to_string()))]);
+    assert!(apply_statements(&table, &cols, &update).unwrap_err().contains("isn't stored yet"));
+    let mut gone = ChangeSet::default();
+    gone.add_row([("dropped".to_string(), None)].into());
+    assert!(apply_statements(&table, &cols, &gone).unwrap_err().contains("no column dropped"));
+    let mut computed = cols.clone();
+    computed.iter_mut().find(|c| c.name == "email").unwrap().generated = true;
+    assert!(apply_statements(&table, &computed, &changes).unwrap_err().contains("computes email"));
+}
+
+#[test]
 fn console_write_previews() {
     let writes = [
         "UPDATE users SET plan = 'free' WHERE email LIKE 'test%'",

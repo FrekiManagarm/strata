@@ -69,7 +69,7 @@ impl ApplyDialog {
         let r = &self.request;
         let key_name = &r.columns[r.key_index].name;
         match change {
-            RowChange::Update { key, cells, .. } => change_card("Update", ACCENT2, key_name, key, self.who(key))
+            RowChange::Update { key, cells, .. } => change_card("Update", ACCENT2, format!("{key_name} = {key}"), self.who(key))
                 .children(cells.iter().map(|(name, to)| {
                     let i = r.columns.iter().position(|c| &c.name == name).unwrap();
                     let from = r
@@ -95,8 +95,28 @@ impl ApplyDialog {
                     .as_ref()
                     .and_then(|p| p.warnings.iter().find(|(k, _)| k == key))
                     .map(|(_, w)| div().flex().items_center().gap(px(6.)).child(icon(IconName::TriangleAlert, 13., YELLOW)).child(text(w.clone(), 12.5, YELLOW)));
-                change_card("Delete", RED, key_name, key, self.who(key))
+                change_card("Delete", RED, format!("{key_name} = {key}"), self.who(key))
                     .children(warning)
+                    .into_any_element()
+            }
+            RowChange::Insert { cells, .. } => {
+                let left: Vec<&str> = r.columns.iter().map(|c| c.name.as_str()).filter(|n| cells.iter().all(|(name, _)| name != n)).collect();
+                change_card("Insert", GREEN_SOFT, "new row".into(), String::new())
+                    .children(cells.iter().map(|(name, value)| {
+                        let shown = match value.as_deref() {
+                            None => ("NULL".into(), SUBTLE),
+                            Some("") => ("empty text".into(), SUBTLE),
+                            Some(v) => (cell_preview(v), DIFF_NEW),
+                        };
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .font_family(mono())
+                            .text_size(px(11.5))
+                            .child(div().w(px(110.)).flex_none().truncate().text_color(c(SUBTLE)).child(name.clone()))
+                            .child(div().min_w_0().truncate().text_color(c(shown.1)).font_weight(FontWeight::MEDIUM).child(shown.0))
+                    }))
+                    .when(!left.is_empty(), |d| d.child(text(format!("Left to Postgres: {}", left.join(", ")), 12., SUBTLE)))
                     .into_any_element()
             }
         }
@@ -110,7 +130,7 @@ impl Render for ApplyDialog {
         let statements = r.changes.to_sql(&r.table, &r.columns, &r.columns[r.key_index]);
         let cards: Vec<AnyElement> = changes.iter().map(|ch| self.render_change(ch)).collect();
 
-        let counts: Vec<String> = [(r.changes.update_count(), "update"), (r.changes.delete_count(), "delete")]
+        let counts: Vec<String> = [(r.changes.update_count(), "update"), (r.changes.delete_count(), "delete"), (r.changes.insert_count(), "insert")]
             .into_iter()
             .filter(|(n, _)| *n > 0)
             .map(|(n, what)| plural(n, what))
@@ -140,7 +160,7 @@ impl Render for ApplyDialog {
                                     .flex_wrap()
                                     .gap(px(4.))
                                     .text_color(c(MUTED))
-                                    .child(format!("{} on", counts.join(" and ")))
+                                    .child(format!("{} on", counts.join(", ")))
                                     .child(mono_text(r.table.to_string(), 12.5, STRONG))
                                     .child("in a single transaction."),
                             ),
@@ -199,8 +219,8 @@ impl Render for ApplyDialog {
     }
 }
 
-/// Card header shared by updates and deletes: `Kind key = value   who`.
-fn change_card(kind: &'static str, color: u32, key_name: &str, key: &str, who: String) -> Div {
+/// Card header shared by every change: `Kind key = value   who`.
+fn change_card(kind: &'static str, color: u32, which: String, who: String) -> Div {
     div()
         .flex()
         .flex_col()
@@ -217,7 +237,7 @@ fn change_card(kind: &'static str, color: u32, key_name: &str, key: &str, who: S
                 .items_center()
                 .gap(px(8.))
                 .child(tag(kind, color))
-                .child(mono_text(format!("{key_name} = {key}"), 12., CELL).flex_none())
+                .child(mono_text(which, 12., CELL).flex_none())
                 .child(mono_text(who, 12., SUBTLE).ml_auto().min_w_0().truncate()),
         )
 }
