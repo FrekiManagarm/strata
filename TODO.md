@@ -1,6 +1,6 @@
 # TODO
 
-Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2026-12-29.
+Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le 2027-01-01.
 
 ## 1. Agents : le relais MCP (« build step 6 »)
 
@@ -22,7 +22,10 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 
 - [ ] Requêtes sauvegardées (`saved_queries` renvoie `vec![]`).
 - [x] Sauvegarder l'historique des requêtes (`console_history.json`, 500 dernières).
-- [ ] Sélecteur explicite de connexion (aujourd'hui : la connexion de la dernière table ouverte).
+- [x] Sélecteur explicite de connexion, avec la couleur de l'environnement. Sans choix, la console suit la
+      dernière table ouverte.
+- [ ] Plan de requête : `EXPLAIN` estimé d'abord, puis un bouton « Measure » qui lance `EXPLAIN ANALYZE` en lecture
+      seule, jamais automatiquement (sur une vraie base, le plan est toujours vide aujourd'hui).
 
 ## 4. Vue Data : suites de la stabilisation
 
@@ -80,4 +83,5 @@ Dans cet ordre. Le relais MCP (§1), dont dépend tout ce qui touche aux agents,
 
 ## Plus tard
 
+- [ ] Builds Windows dans les releases (voir aussi `strata mcp` sur Windows, §1).
 - [ ] MySQL et SQLite (marqués « soon » dans le formulaire, pas prévus pour l'instant).

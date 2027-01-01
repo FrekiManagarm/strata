@@ -193,7 +193,8 @@ left out. The graph keeps a trail of centered rows for ← Back and ⌫.
   (the only way to use a key with a passphrase).
 - `backend/pg.rs`: `PgBackend` maps saved connections to `strata-db`. Tables
   carry their connection (`TableRef::connection`); the console runs on the
-  connection of the last table opened (first saved one by default). The
+  connection picked in its header, else the one of the last table opened
+  (first saved one by default). The
   vector explorer only runs on the mock: `Backend::explores_vectors` hides it
   here, and vector tables open in the data viewer.
 - Agents: each connection's `agent_access` (`none`, `read` or `draft`) is
