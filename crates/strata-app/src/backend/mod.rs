@@ -31,6 +31,7 @@ use strata_core::catalog::CatalogNode;
 use strata_core::changeset::ChangeSet;
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::console::{QueryOutcome, ResultSet};
+use strata_core::plan::PlanOutcome;
 use strata_core::query::{ColumnFilter, Sort, TableQuery};
 use strata_core::table::{Reference, RowKey, StoredRow, TableData, TableRef, Value};
 use strata_core::vectors::{NeighborQuery, VectorSearch};
@@ -125,6 +126,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Run one statement on `connection` (empty: the first saved one).
     /// Writes are intercepted and become drafts.
     fn run_sql(&self, connection: &str, sql: &str) -> Result<QueryOutcome>;
+    /// The plan of a read on `connection`. Estimated unless `measure`: the
+    /// statement then runs in full, read-only.
+    fn explain(&self, connection: &str, sql: &str, measure: bool) -> Result<PlanOutcome>;
     /// Stop the statement running on `connection` (empty: the first saved
     /// one). The call waiting on it returns the server's cancel error.
     fn cancel_query(&self, _connection: &str) -> Result<()> {

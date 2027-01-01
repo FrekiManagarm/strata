@@ -24,6 +24,7 @@ pub mod connection;
 pub mod console;
 pub mod graph;
 pub mod json;
+pub mod plan;
 pub mod query;
 pub mod sql;
 pub mod table;

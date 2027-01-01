@@ -24,8 +24,8 @@ Ce qui reste à faire côté fonctionnel, par ordre de priorité. Mis à jour le
 - [x] Sauvegarder l'historique des requêtes (`console_history.json`, 500 dernières).
 - [x] Sélecteur explicite de connexion, avec la couleur de l'environnement. Sans choix, la console suit la
       dernière table ouverte.
-- [ ] Plan de requête : `EXPLAIN` estimé d'abord, puis un bouton « Measure » qui lance `EXPLAIN ANALYZE` en lecture
-      seule, jamais automatiquement (sur une vraie base, le plan est toujours vide aujourd'hui).
+- [x] Plan de requête : `EXPLAIN` estimé d'abord, puis un bouton « Measure » qui lance `EXPLAIN ANALYZE` en lecture
+      seule, jamais automatiquement.
 
 ## 4. Vue Data : suites de la stabilisation
 

@@ -18,7 +18,8 @@ use strata_core::catalog::{CatalogNode, NodeKind};
 use strata_core::changeset::{ChangeSet, DraftAction, DraftProposal, DraftRow, RowChange};
 use strata_core::connection::{ConnectionConfig, Environment, ServerInfo};
 use strata_core::graph::{CENTER_FIELDS, CHILD_ROWS, Children, GraphRow, RowGraph};
-use strata_core::console::{PlanNode, QueryError, QueryOutcome, ResultSet};
+use strata_core::console::{QueryError, QueryOutcome, ResultSet};
+use strata_core::plan::{PlanOutcome, QueryPlan};
 use strata_core::query::{ColumnFilter, Page, Sort, TableQuery};
 use strata_core::sql::{self, StatementKind};
 use strata_core::table::{Column, ColumnKind, Reference, Row, StoredRow, TableData, TableRef, TableStats, Value, paging_key};
@@ -112,12 +113,6 @@ impl MockBackend {
                 elapsed_ms: 2,
             }));
         }
-        let node = |n: &str, d: &str, t: f64, costly: bool| PlanNode {
-            node: n.into(),
-            detail: d.into(),
-            time_ms: t,
-            costly,
-        };
         let text = |v: &str| Some(v.to_string());
         if upper.contains("DATE_TRUNC") {
             let rows = [
@@ -141,15 +136,7 @@ impl MockBackend {
                     })
                     .collect(),
                 elapsed_ms: 14,
-                plan: vec![
-                    node("Limit", "rows=6", 0.04, false),
-                    node("Sort", "Sort Key: (date_trunc(...)) DESC", 0.11, false),
-                    node("HashAggregate", "Group Key: date_trunc(...)", 12.6, false),
-                    node("Seq Scan", "on users", 9.8, true),
-                ],
-                plan_note: Some(
-                    "Sequential scan over 1.2M rows: an index on created_at would speed this query up.".into(),
-                ),
+                note: None,
             }));
         }
         // Anything else answers with the "inactive paying accounts" result.
@@ -173,11 +160,7 @@ impl MockBackend {
                 })
                 .collect(),
             elapsed_ms: 9,
-            plan: vec![
-                node("Sort", "Sort Key: last_seen_at NULLS FIRST", 0.02, false),
-                node("Index Scan", "using users_last_seen_idx on users", 3.1, false),
-            ],
-            plan_note: Some("Uses the users_last_seen_idx index. Nothing to optimize.".into()),
+            note: None,
         }))
     }
 }
@@ -462,6 +445,17 @@ impl Backend for MockBackend {
         };
         state.history.insert(0, entry);
         Ok(outcome)
+    }
+
+    fn explain(&self, _connection: &str, statement: &str, measure: bool) -> Result<PlanOutcome> {
+        sleep(Duration::from_millis(if measure { 550 } else { 120 }));
+        if sql::classify(statement) == StatementKind::Write {
+            return Ok(PlanOutcome::Unavailable("Only reads have their plan shown. Nothing was run.".into()));
+        }
+        Ok(match QueryPlan::parse(if measure { fixtures::MEASURED_PLAN } else { fixtures::ESTIMATED_PLAN }) {
+            Ok(plan) => PlanOutcome::Plan(plan),
+            Err(why) => PlanOutcome::Unavailable(why),
+        })
     }
 
     fn query_history(&self) -> Vec<HistoryEntry> {

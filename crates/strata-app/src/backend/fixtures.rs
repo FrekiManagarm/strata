@@ -213,6 +213,20 @@ pub fn catalog() -> Vec<CatalogNode> {
 
 // ------------------------------------------------------------------ console
 
+/// What Postgres would answer to `EXPLAIN (FORMAT JSON)`.
+pub const ESTIMATED_PLAN: &str = r#"[{"Plan": {"Node Type": "Limit", "Total Cost": 41210.4, "Plan Rows": 6, "Plans": [
+  {"Node Type": "Sort", "Sort Key": ["(date_trunc('month'::text, created_at)) DESC"], "Total Cost": 41210.4, "Plan Rows": 48, "Plans": [
+    {"Node Type": "Aggregate", "Strategy": "Hashed", "Group Key": ["date_trunc('month'::text, created_at)"], "Total Cost": 41208.9, "Plan Rows": 48, "Plans": [
+      {"Node Type": "Seq Scan", "Relation Name": "users", "Alias": "users", "Filter": "(plan <> 'free'::plan_t)", "Total Cost": 36120.2, "Plan Rows": 101400}
+    ]}]}]}}]"#;
+
+/// The same once run: `EXPLAIN (ANALYZE, FORMAT JSON)`.
+pub const MEASURED_PLAN: &str = r#"[{"Plan": {"Node Type": "Limit", "Total Cost": 41210.4, "Plan Rows": 6, "Actual Total Time": 412.5, "Actual Rows": 6, "Actual Loops": 1, "Plans": [
+  {"Node Type": "Sort", "Sort Key": ["(date_trunc('month'::text, created_at)) DESC"], "Total Cost": 41210.4, "Plan Rows": 48, "Actual Total Time": 412.5, "Actual Rows": 6, "Actual Loops": 1, "Plans": [
+    {"Node Type": "Aggregate", "Strategy": "Hashed", "Group Key": ["date_trunc('month'::text, created_at)"], "Total Cost": 41208.9, "Plan Rows": 48, "Actual Total Time": 412.4, "Actual Rows": 48, "Actual Loops": 1, "Plans": [
+      {"Node Type": "Seq Scan", "Relation Name": "users", "Alias": "users", "Filter": "(plan <> 'free'::plan_t)", "Total Cost": 36120.2, "Plan Rows": 101400, "Actual Total Time": 371.6, "Actual Rows": 98214, "Actual Loops": 1, "Rows Removed by Filter": 1101786}
+    ]}]}]}, "Planning Time": 0.31, "Execution Time": 412.8}]"#;
+
 pub fn history() -> Vec<HistoryEntry> {
     let entry = |id: &str, title: &str, sql: &str, detail: &str, status| HistoryEntry {
         id: id.into(),
